@@ -67,11 +67,6 @@ enum Cmd {
         /// Endpoint id or hostname.
         endpoint: String,
     },
-    /// The pending Updates of an Endpoint, security first.
-    Updates {
-        /// Endpoint id or hostname.
-        endpoint: String,
-    },
     /// Run a Command on an Endpoint and wait for its result. Exits with the remote exit code.
     Run {
         /// Endpoint id or hostname.
@@ -94,7 +89,7 @@ enum Cmd {
         #[command(subcommand)]
         command: CommandCmd,
     },
-    /// Install pending Updates (Linux: apt, dnf). Never reboots.
+    /// Pending Updates and their installs (Linux install: apt, dnf). Never reboots.
     Updates {
         #[command(subcommand)]
         command: UpdatesCmd,
@@ -192,6 +187,11 @@ enum CommandCmd {
 
 #[derive(Subcommand)]
 enum UpdatesCmd {
+    /// The pending Updates of an Endpoint, security first.
+    List {
+        /// Endpoint id or hostname.
+        endpoint: String,
+    },
     /// Install all pending Updates on a Linux Endpoint, or only security ones.
     Install {
         /// Endpoint id or hostname.
@@ -590,17 +590,6 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             }
             println!("{}", t.render(json));
         }
-        Cmd::Updates { endpoint } => {
-            let mut api = Api::from_saved().await?;
-            let endpoint_id = endpoint_by_ref(&mut api, &endpoint).await?.id;
-            let r = api
-                .client
-                .list_pending_updates(api.req(ListPendingUpdatesRequest { endpoint_id }))
-                .await
-                .map_err(status)?
-                .into_inner();
-            println!("{}", render_updates(&r, json));
-        }
         Cmd::Run {
             endpoint,
             interpreter,
@@ -708,6 +697,16 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Cmd::Updates { command } => {
             let mut api = Api::from_saved().await?;
             match command {
+                UpdatesCmd::List { endpoint } => {
+                    let endpoint_id = endpoint_by_ref(&mut api, &endpoint).await?.id;
+                    let r = api
+                        .client
+                        .list_pending_updates(api.req(ListPendingUpdatesRequest { endpoint_id }))
+                        .await
+                        .map_err(status)?
+                        .into_inner();
+                    println!("{}", render_updates(&r, json));
+                }
                 UpdatesCmd::Install {
                     endpoint,
                     security,
