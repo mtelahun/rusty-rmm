@@ -71,6 +71,7 @@ service OperatorService {
   // Live request over the Endpoint's Session; nothing is stored.
   // UNAVAILABLE when Offline, DEADLINE_EXCEEDED after 10s without a reply.
   rpc GetProcessList(GetProcessListRequest) returns (GetProcessListResponse);
+  rpc CheckUpdates(CheckUpdatesRequest) returns (CheckUpdatesResponse);
 
   // UNAVAILABLE when the Endpoint is Offline; Commands are never queued.
   rpc RunCommand(RunCommandRequest) returns (RunCommandResponse);
@@ -410,6 +411,16 @@ message GetProcessListRequest {
 message GetProcessListResponse {
   repeated rustyrmm.common.v1.ProcessInfo processes = 1;
   google.protobuf.Timestamp received_at = 2;
+}
+
+message CheckUpdatesRequest {
+  string endpoint_id = 1;
+}
+
+message CheckUpdatesResponse {
+  uint32 regular = 1;
+  uint32 security = 2;
+  optional google.protobuf.Timestamp metadata_refreshed_at = 3;
 }
 
 // --- Commands ---

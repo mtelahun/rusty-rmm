@@ -155,6 +155,9 @@ pub async fn session_once(paired: &Paired, outbox: &Arc<Outbox>) -> anyhow::Resu
                             let _ = tx.send(message(agent_message::Message::ProcessList(list))).await;
                         });
                     }
+                    Some(server_message::Message::CheckUpdatesRequest(req)) => {
+                        tokio::spawn(telemetry::check_updates(tx.clone(), req.request_id));
+                    }
                     Some(server_message::Message::HelloAck(_)) | None => {}
                 },
             },

@@ -67,6 +67,11 @@ enum Cmd {
         /// Endpoint id or hostname.
         endpoint: String,
     },
+    /// Pending Updates.
+    Updates {
+        #[command(subcommand)]
+        command: UpdatesCmd,
+    },
     /// Run a Command on an Endpoint and wait for its result. Exits with the remote exit code.
     Run {
         /// Endpoint id or hostname.
@@ -129,6 +134,16 @@ enum MemberCmd {
         /// Environment name or id.
         environment: String,
         username: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum UpdatesCmd {
+    /// Check now: refresh the Endpoint's package metadata, re-check for Updates and print the
+    /// counts. The Endpoint must be Online.
+    Check {
+        /// Endpoint id or hostname.
+        endpoint: String,
     },
 }
 
@@ -559,6 +574,29 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 ]);
             }
             println!("{}", t.render(json));
+        }
+        Cmd::Updates {
+            command: UpdatesCmd::Check { endpoint },
+        } => {
+            let mut api = Api::from_saved().await?;
+            let endpoint_id = endpoint_by_ref(&mut api, &endpoint).await?.id;
+            let r = api
+                .client
+                .check_updates(api.req(CheckUpdatesRequest { endpoint_id }))
+                .await
+                .map_err(status)?
+                .into_inner();
+            println!(
+                "{}",
+                details(
+                    &[
+                        ("regular", r.regular.to_string()),
+                        ("security", r.security.to_string()),
+                        ("refreshed", time(r.metadata_refreshed_at.as_ref())),
+                    ],
+                    json,
+                )
+            );
         }
         Cmd::Run {
             endpoint,

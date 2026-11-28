@@ -209,7 +209,51 @@ function Inventory({ endpoint }: { endpoint: Endpoint }) {
           </Fragment>
         ))}
       </dl>
+      <CheckNow endpoint={endpoint} />
     </section>
+  );
+}
+
+function CheckNow({ endpoint }: { endpoint: Endpoint }) {
+  const [busy, setBusy] = useState(false);
+  const [result, setResult] = useState("");
+  const [error, setError] = useState("");
+
+  const check = () => {
+    setBusy(true);
+    setResult("");
+    setError("");
+    api
+      .checkUpdates({ endpointId: endpoint.id })
+      .then((r) => {
+        const refreshed = r.metadataRefreshedAt ? `Updates refreshed ${when(r.metadataRefreshedAt)}` : "refresh time unknown";
+        setResult(`${r.regular} regular, ${r.security} security; ${refreshed}`);
+      })
+      .catch((e: unknown) => {
+        setError(message(e));
+      })
+      .finally(() => {
+        setBusy(false);
+      });
+  };
+
+  return (
+    <p>
+      <button onClick={check} disabled={busy || endpoint.revoked || !endpoint.online}>
+        {busy ? "Checking…" : "Check now"}
+      </button>{" "}
+      {endpoint.revoked ? (
+        <span class="muted">The Endpoint is Revoked</span>
+      ) : (
+        !endpoint.online && <span class="muted">The Endpoint is Offline</span>
+      )}
+      {result && <span class="muted">{result}</span>}
+      {error && (
+        <span class="error" role="alert">
+          {error}
+        </span>
+      )}
+    </p>
   );
 }
 

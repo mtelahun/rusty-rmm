@@ -51,6 +51,7 @@ message AgentMessage {
     rustyrmm.common.v1.CommandResult command_result = 5;
     ProcessList process_list = 6;
     rustyrmm.common.v1.PendingUpdates pending_updates = 7;
+    CheckUpdatesDone check_updates_done = 8;
   }
 }
 
@@ -73,6 +74,7 @@ message ServerMessage {
     HelloAck hello_ack = 1;
     rustyrmm.common.v1.Command command = 2;
     ProcessListRequest process_list_request = 3;
+    CheckUpdatesRequest check_updates_request = 4;
   }
 }
 
@@ -84,4 +86,15 @@ message HelloAck {
 
 message ProcessListRequest {
   string request_id = 1;
+}
+
+// Check now: refresh package metadata and re-check. The Agent answers with Inventory and
+// PendingUpdates messages (when the check worked), then this.
+message CheckUpdatesRequest {
+  string request_id = 1;
+}
+
+message CheckUpdatesDone {
+  string request_id = 1;
+  bool ok = 2;
 }
