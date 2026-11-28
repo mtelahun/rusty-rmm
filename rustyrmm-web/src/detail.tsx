@@ -132,6 +132,7 @@ function Updates({ id, failed }: { id: string; failed: (e: unknown) => void }) {
   return (
     <section>
       <h3>Updates</h3>
+      {!result && <p class="muted">Loading…</p>}
       {result && (
         <>
           <p class="muted">{result.refreshedAt ? `Update lists refreshed ${ago(result.refreshedAt)}` : "Update lists unknown"}</p>
@@ -153,7 +154,7 @@ function Updates({ id, failed }: { id: string; failed: (e: unknown) => void }) {
                   {result.updates.map((u) => (
                     <tr key={`${u.title}\n${u.newVersion}`}>
                       <td>
-                        {u.title} {u.security && <span class="badge revoked">Security</span>}
+                        {u.title} {u.security && <span class="badge security">Security</span>}
                       </td>
                       <td>
                         {u.installedVersion ?? "-"} -&gt; {u.newVersion}
