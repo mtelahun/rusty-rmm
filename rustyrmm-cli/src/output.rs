@@ -1,5 +1,6 @@
 //! Tables for people, the same rows as JSON for scripts (`--json`).
 
+use rustyrmm_proto::operator::v1::ListPendingUpdatesResponse;
 use serde_json::{Map, Value};
 
 pub struct Table {
@@ -96,6 +97,42 @@ pub fn time(ts: Option<&prost_types::Timestamp>) -> String {
         .unwrap_or_else(|| "-".into())
 }
 
+/// The pending Updates as a refresh line and a table; JSON is the table rows alone.
+pub fn render_updates(r: &ListPendingUpdatesResponse, json: bool) -> String {
+    let dash = |s: Option<&String>| s.cloned().unwrap_or_else(|| "-".into());
+    let mut t = Table::new(&["title", "versions", "severity", "advisory", "first seen"]);
+    for u in &r.updates {
+        let security = if u.security == Some(true) {
+            " (security)"
+        } else {
+            ""
+        };
+        t.row(vec![
+            format!("{}{security}", u.title),
+            format!(
+                "{} -> {}",
+                dash(u.installed_version.as_ref()),
+                u.new_version
+            ),
+            dash(u.severity.as_ref()),
+            dash(u.advisory_id.as_ref()),
+            time(u.first_seen_at.as_ref()),
+        ]);
+    }
+    if json {
+        return t.render(true);
+    }
+    let refreshed = if r.known {
+        format!("Update lists refreshed {}", time(r.refreshed_at.as_ref()))
+    } else {
+        "Update lists unknown".into()
+    };
+    if r.updates.is_empty() {
+        return format!("{refreshed}\nNo pending Updates");
+    }
+    format!("{refreshed}\n{}", t.render(false))
+}
+
 /// "7d", "12h", "30m", "45s".
 pub fn parse_duration(s: &str) -> anyhow::Result<chrono::Duration> {
     let (num, unit) = s.split_at(s.len().saturating_sub(1));
@@ -124,6 +161,54 @@ mod tests {
         assert_eq!(t.render(false), "name    last seen\nweb-01  now\ndb      -");
         let json: Value = serde_json::from_str(&t.render(true)).unwrap();
         assert_eq!(json[0]["last_seen"], "now");
+    }
+
+    #[test]
+    fn pending_updates_render_as_text_and_json() {
+        use rustyrmm_proto::operator::v1::PendingUpdate;
+        let at = |seconds| Some(prost_types::Timestamp { seconds, nanos: 0 });
+        let mut r = ListPendingUpdatesResponse {
+            refreshed_at: at(1_767_323_045),
+            known: true,
+            updates: vec![
+                PendingUpdate {
+                    title: "Kernel".into(),
+                    installed_version: Some("1.0".into()),
+                    new_version: "1.1".into(),
+                    security: Some(true),
+                    severity: Some("high".into()),
+                    advisory_id: Some("KB1".into()),
+                    first_seen_at: at(1_767_225_600),
+                },
+                PendingUpdate {
+                    title: "Editor".into(),
+                    new_version: "2".into(),
+                    first_seen_at: at(1_767_225_600),
+                    ..Default::default()
+                },
+            ],
+        };
+        assert_eq!(
+            render_updates(&r, false),
+            "Update lists refreshed 2026-01-02 03:04:05Z\n\
+             title              versions    severity  advisory  first seen\n\
+             Kernel (security)  1.0 -> 1.1  high      KB1       2026-01-01 00:00:00Z\n\
+             Editor             - -> 2      -         -         2026-01-01 00:00:00Z"
+        );
+        let json: Value = serde_json::from_str(&render_updates(&r, true)).unwrap();
+        assert_eq!(json[0]["title"], "Kernel (security)");
+        assert_eq!(json[1]["versions"], "- -> 2");
+        assert_eq!(json[1]["first_seen"], "2026-01-01 00:00:00Z");
+
+        r.known = false;
+        r.refreshed_at = None;
+        assert!(render_updates(&r, false).starts_with("Update lists unknown\ntitle"));
+        r.updates.clear();
+        assert_eq!(
+            render_updates(&r, false),
+            "Update lists unknown\nNo pending Updates"
+        );
+        assert_eq!(render_updates(&r, true), "[]");
     }
 
     #[test]

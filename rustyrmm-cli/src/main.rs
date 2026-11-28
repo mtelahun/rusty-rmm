@@ -10,7 +10,7 @@ use rustyrmm_proto::common::v1::Interpreter;
 use rustyrmm_proto::operator::v1::*;
 use tonic::Status;
 
-use output::{bytes, details, parse_duration, time, Table};
+use output::{bytes, details, parse_duration, render_updates, time, Table};
 use session::{connect, server_url, Api, Saved};
 
 #[derive(Parser)]
@@ -64,6 +64,11 @@ enum Cmd {
     },
     /// The live process list of an Endpoint.
     Ps {
+        /// Endpoint id or hostname.
+        endpoint: String,
+    },
+    /// The pending Updates of an Endpoint, security first.
+    Updates {
         /// Endpoint id or hostname.
         endpoint: String,
     },
@@ -559,6 +564,17 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 ]);
             }
             println!("{}", t.render(json));
+        }
+        Cmd::Updates { endpoint } => {
+            let mut api = Api::from_saved().await?;
+            let endpoint_id = endpoint_by_ref(&mut api, &endpoint).await?.id;
+            let r = api
+                .client
+                .list_pending_updates(api.req(ListPendingUpdatesRequest { endpoint_id }))
+                .await
+                .map_err(status)?
+                .into_inner();
+            println!("{}", render_updates(&r, json));
         }
         Cmd::Run {
             endpoint,

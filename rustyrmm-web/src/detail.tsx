@@ -2,7 +2,7 @@ import { Fragment } from "preact";
 import { useEffect, useState } from "preact/hooks";
 import { timestampDate, timestampFromDate, type Timestamp } from "@bufbuild/protobuf/wkt";
 import { Interpreter, type ProcessInfo, type Sample } from "./gen/rustyrmm/common/v1/common_pb";
-import { CommandStatus, type CommandRecord, type Endpoint, type Environment } from "./gen/rustyrmm/operator/v1/operator_pb";
+import { CommandStatus, type CommandRecord, type Endpoint, type Environment, type ListPendingUpdatesResponse } from "./gen/rustyrmm/operator/v1/operator_pb";
 import { all, api, message, needsLogin, THRESHOLD_ERROR, thresholdMinutes, when } from "./api";
 
 const RANGES: [number, string][] = [
@@ -99,12 +99,77 @@ export function EndpointDetail({ id, onSessionEnded }: { id: string; onSessionEn
         </div>
       </div>
       {error && <p class="error" role="alert">{error}</p>}
+      <Updates id={id} failed={failed} />
       <AlertSettings key={endpoint.id} endpoint={endpoint} saved={load} failed={failed} />
       <Inventory endpoint={endpoint} />
       <Charts id={id} failed={failed} />
       <Processes id={id} failed={failed} />
       <Commands endpoint={endpoint} failed={failed} />
     </main>
+  );
+}
+
+function ago(ts: Timestamp): string {
+  const s = Math.max(0, Math.floor((Date.now() - ms(ts)) / 1000));
+  const [n, unit] = s < 60 ? [s, "second"] : s < 3600 ? [Math.floor(s / 60), "minute"] : s < 86400 ? [Math.floor(s / 3600), "hour"] : [Math.floor(s / 86400), "day"];
+  return `${n} ${unit}${n === 1 ? "" : "s"} ago`;
+}
+
+function Updates({ id, failed }: { id: string; failed: (e: unknown) => void }) {
+  const [result, setResult] = useState<ListPendingUpdatesResponse | undefined>(undefined);
+
+  useEffect(() => {
+    const load = () => {
+      api.listPendingUpdates({ endpointId: id }).then(setResult).catch(failed);
+    };
+    load();
+    const timer = setInterval(load, 30_000);
+    return () => {
+      clearInterval(timer);
+    };
+  }, [id]);
+
+  return (
+    <section>
+      <h3>Updates</h3>
+      {result && (
+        <>
+          <p class="muted">{result.refreshedAt ? `Update lists refreshed ${ago(result.refreshedAt)}` : "Update lists unknown"}</p>
+          {result.updates.length === 0 ? (
+            <p class="muted">No pending Updates</p>
+          ) : (
+            <div class="scroll">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Title</th>
+                    <th>Versions</th>
+                    <th>Severity</th>
+                    <th>Advisory / KB</th>
+                    <th>First seen</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {result.updates.map((u) => (
+                    <tr key={`${u.title}\n${u.newVersion}`}>
+                      <td>
+                        {u.title} {u.security && <span class="badge revoked">Security</span>}
+                      </td>
+                      <td>
+                        {u.installedVersion ?? "-"} -&gt; {u.newVersion}
+                      </td>
+                      <td>{u.severity ?? "-"}</td>
+                      <td>{u.advisoryId ?? "-"}</td>
+                      <td>{when(u.firstSeenAt)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </>
+      )}
+    </section>
   );
 }
 
