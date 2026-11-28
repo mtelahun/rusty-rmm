@@ -49,9 +49,10 @@ message AgentMessage {
     rustyrmm.common.v1.Sample sample = 4;
     rustyrmm.common.v1.CommandResult command_result = 5;
     ProcessList process_list = 6;
-    UpdateInstallStarted update_install_started = 7;
+    rustyrmm.common.v1.PendingUpdates pending_updates = 7;
+    UpdateInstallStarted update_install_started = 8;
     // Resent until the Server acknowledges it with UpdateInstallAck.
-    rustyrmm.common.v1.UpdateInstallOutcome update_install_outcome = 8;
+    rustyrmm.common.v1.UpdateInstallOutcome update_install_outcome = 9;
   }
 }
 
