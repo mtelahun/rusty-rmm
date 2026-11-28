@@ -494,7 +494,7 @@ impl Host for System {
     }
 
     async fn check(&self) -> UpdateStatus {
-        updates::check().await
+        updates::check().await.0
     }
 }
 
