@@ -2744,9 +2744,10 @@ mod tests {
     async fn update_installs_are_refused_offline_or_unsupported(pool: PgPool) {
         let (mut client, pool, _sessions) = start_with_sessions(pool).await;
         let token = login(&mut client, "admin", PASSWORD).await.unwrap();
-        let eps = env_and_endpoints(&pool, &["linux", "mac", "new"]).await;
+        let eps = env_and_endpoints(&pool, &["linux", "mac", "new", "win"]).await;
         set_os_family(&pool, eps[0], "linux").await;
         set_os_family(&pool, eps[1], "macos").await;
+        set_os_family(&pool, eps[3], "windows").await;
         let install = |ep: Uuid, reboot: i32| {
             authed(
                 InstallUpdatesRequest {
@@ -2779,11 +2780,17 @@ mod tests {
             code(client.install_updates(install(eps[0], 2)).await),
             tonic::Code::InvalidArgument
         );
+        let windows = client
+            .install_updates(install(eps[3], 0))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(windows.status, UpdateInstallStatus::SkippedOffline as i32);
         let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM update_installs")
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert_eq!(stored, 1, "only the Offline one");
+        assert_eq!(stored, 2, "the Linux and Windows ones, Offline");
 
         // The partial unique index allows one unfinished Update Install per Endpoint.
         let unfinished = |status: i16| {

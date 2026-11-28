@@ -18,7 +18,7 @@ use crate::sessions::Sessions;
 pub enum RequestError {
     #[error("no such Endpoint")]
     NotFound,
-    #[error("Update Install is only supported on Linux Endpoints (apt, dnf)")]
+    #[error("Update Install is only supported on Linux (apt, dnf) and Windows Endpoints")]
     Unsupported,
     #[error(transparent)]
     Db(#[from] sqlx::Error),
@@ -47,12 +47,12 @@ pub async fn request(
     .fetch_optional(pool)
     .await?
     .ok_or(RequestError::NotFound)?;
-    // An Endpoint that has not reported its OS yet is not known to be Linux.
-    let linux = inventory
+    // An Endpoint that has not reported its OS yet is not known to be supported.
+    let supported = inventory
         .and_then(|b| Inventory::decode(b.as_slice()).ok())
         .and_then(|i| i.os)
-        .is_some_and(|os| os.family == "linux");
-    if !linux {
+        .is_some_and(|os| matches!(os.family.as_str(), "linux" | "windows"));
+    if !supported {
         return Err(RequestError::Unsupported);
     }
 

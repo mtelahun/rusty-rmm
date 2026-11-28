@@ -89,7 +89,7 @@ enum Cmd {
         #[command(subcommand)]
         command: CommandCmd,
     },
-    /// Install pending Updates (Linux: apt, dnf). Never reboots.
+    /// Install pending Updates (Linux: apt, dnf; Windows). Never reboots.
     Updates {
         #[command(subcommand)]
         command: UpdatesCmd,
@@ -187,7 +187,7 @@ enum CommandCmd {
 
 #[derive(Subcommand)]
 enum UpdatesCmd {
-    /// Install all pending Updates on a Linux Endpoint, or only security ones.
+    /// Install all pending Updates on a Linux or Windows Endpoint, or only security ones.
     Install {
         /// Endpoint id or hostname.
         endpoint: String,

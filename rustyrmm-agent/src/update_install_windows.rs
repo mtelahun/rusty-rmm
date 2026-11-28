@@ -1,0 +1,277 @@
+//! Update Installs on Windows. The Agent registers a one-shot scheduled task that runs as SYSTEM
+//! and drives the Windows Update Agent through COM (`update_install.ps1`), apart from the Agent,
+//! so an Agent restart never stops it, and the Agent never ends the task. The script writes each
+//! Update's result to `update-<id>.json`; a restarted Agent reads it after the task is gone.
+//! Everything but `System` is plain logic that is tested on every OS.
+
+use std::path::Path;
+
+use rustyrmm_proto::common::v1::{UpdateResult, UpdateResultStatus};
+use serde::Deserialize;
+
+use crate::update_install::{result_path, valid_id, Record};
+
+/// `Security Updates` category GUID, as in `updates.rs`. Prints `<UpdateID> <0|1>` per Update.
+pub const SEARCH_SCRIPT: &str = "$r = (New-Object -ComObject Microsoft.Update.Session).CreateUpdateSearcher().Search(\"IsInstalled=0 and IsHidden=0 and Type='Software'\"); \
+    foreach ($u in $r.Updates) { $s = [int](@($u.Categories | Where-Object { $_.CategoryID -eq '0FA1201D-4330-4FA8-8AE9-B877473B6441' }).Count -gt 0); \"$($u.Identity.UpdateID) $s\" }";
+/// Prints `<IsBusy> <RebootRequired>`.
+pub const BUSY_SCRIPT: &str = "\"$((New-Object -ComObject Microsoft.Update.Installer).IsBusy) $((New-Object -ComObject Microsoft.Update.SystemInfo).RebootRequired)\"";
+pub const INSTALL_SCRIPT: &str = include_str!("update_install.ps1");
+
+/// The UpdateIDs from `SEARCH_SCRIPT` output; only the security ones if `security`.
+pub fn parse_pending(out: &str, security: bool) -> Vec<String> {
+    out.lines()
+        .filter_map(|l| l.split_once(' '))
+        .filter(|(_, sec)| !security || sec.trim() == "1")
+        .map(|(id, _)| id.to_string())
+        .collect()
+}
+
+/// Why no install can start, from `BUSY_SCRIPT` output; unreadable output counts as busy.
+pub fn busy_reason(out: &str) -> Option<String> {
+    match out.split_whitespace().collect::<Vec<_>>()[..] {
+        ["False", "False"] => None,
+        ["True", _] => Some("Windows Update is busy installing".into()),
+        [_, "True"] => Some("a reboot is pending".into()),
+        _ => Some("cannot tell whether Windows Update is busy".into()),
+    }
+}
+
+/// One Update's line in the result file the script writes.
+#[derive(Debug, Deserialize)]
+pub struct Wua {
+    #[serde(rename = "UpdateID")]
+    pub id: String,
+    #[serde(rename = "ResultCode")]
+    pub code: i32,
+}
+
+pub fn parse_results(json: &[u8]) -> Option<Vec<Wua>> {
+    serde_json::from_slice(json).ok()
+}
+
+/// WUA's `OperationResultCode` for a succeeded operation; 3 (succeeded with errors) is not.
+const SUCCEEDED: i32 = 2;
+
+/// Each selected Update's result: installed if its result code is 2, failed (with the code) for
+/// any other code or none at all, not pending if it wasn't pending at request time.
+pub fn windows_results(selection: &[String], before: &[String], wua: &[Wua]) -> Vec<UpdateResult> {
+    selection
+        .iter()
+        .map(|id| {
+            let code = wua.iter().find(|w| &w.id == id).map(|w| w.code);
+            let (status, exit_code) = match code {
+                _ if !before.contains(id) => (UpdateResultStatus::NotPending, None),
+                Some(SUCCEEDED) => (UpdateResultStatus::Installed, None),
+                code => (UpdateResultStatus::Failed, code),
+            };
+            UpdateResult {
+                package: id.clone(),
+                status: status as i32,
+                exit_code,
+            }
+        })
+        .collect()
+}
+
+/// The results of an ended install, from its result file; None if the task left none.
+pub fn read_results(record: &Record, dir: &Path) -> Option<Vec<UpdateResult>> {
+    let wua = parse_results(&std::fs::read(result_path(dir, &record.id)).ok()?)?;
+    Some(windows_results(&record.pending, &record.pending, &wua))
+}
+
+pub fn task_name(id: &str) -> Option<String> {
+    valid_id(id).then(|| format!("rustyrmm-update-{id}"))
+}
+
+/// `schtasks /Create` arguments: a one-shot task that runs the script as SYSTEM with the
+/// highest privileges. The id is the script's only argument.
+pub fn create_args(id: &str, script: &Path) -> Option<Vec<String>> {
+    let name = task_name(id)?;
+    let run = format!(
+        "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{}\" {id}",
+        script.display()
+    );
+    Some(
+        ["/Create", "/TN", &name, "/TR", &run]
+            .into_iter()
+            .chain([
+                "/SC", "ONCE", "/ST", "00:00", "/RU", "SYSTEM", "/RL", "HIGHEST", "/F",
+            ])
+            .map(String::from)
+            .collect(),
+    )
+}
+
+pub fn run_args(id: &str) -> Option<Vec<String>> {
+    Some(vec!["/Run".into(), "/TN".into(), task_name(id)?])
+}
+
+#[cfg(windows)]
+pub use host::System;
+
+#[cfg(windows)]
+mod host {
+    use super::*;
+    use crate::update_install::{script_path, Host, Manager, Unit};
+    use crate::updates;
+    use rustyrmm_proto::common::v1::UpdateStatus;
+
+    async fn powershell(script: &str) -> Option<String> {
+        let args = ["-NoProfile", "-NonInteractive", "-Command", script];
+        match updates::output("powershell", &args).await? {
+            (0, out) => Some(out),
+            _ => None,
+        }
+    }
+
+    async fn schtasks(args: &[String]) -> anyhow::Result<()> {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        match updates::output("schtasks", &args).await {
+            Some((0, _)) => Ok(()),
+            Some((code, _)) => anyhow::bail!("schtasks exit code {code}"),
+            None => anyhow::bail!("could not run schtasks"),
+        }
+    }
+
+    /// The real machine.
+    pub struct System;
+
+    impl Host for System {
+        async fn pending(&self, security: bool) -> Option<(Manager, Vec<String>)> {
+            let out = powershell(SEARCH_SCRIPT).await?;
+            Some((Manager::Windows, parse_pending(&out, security)))
+        }
+
+        async fn busy(&self, _: Manager) -> Option<String> {
+            match powershell(BUSY_SCRIPT).await {
+                Some(out) => busy_reason(&out),
+                None => busy_reason(""),
+            }
+        }
+
+        async fn start(&self, record: &Record, dir: &Path) -> anyhow::Result<()> {
+            let script = script_path(dir, &record.id);
+            std::fs::write(&script, INSTALL_SCRIPT)?;
+            let create = create_args(&record.id, &script)
+                .ok_or_else(|| anyhow::anyhow!("invalid Update Install id"))?;
+            schtasks(&create).await?;
+            schtasks(&run_args(&record.id).expect("valid id")).await
+        }
+
+        async fn unit(&self, unit: &str) -> Unit {
+            let script =
+                format!("(Get-ScheduledTask -TaskName {unit} -ErrorAction SilentlyContinue).State");
+            match powershell(&script).await.as_deref().map(str::trim) {
+                None | Some("Running" | "Queued") => Unit::Active,
+                Some("") => Unit::Gone,
+                Some(_) => Unit::Exited(None),
+            }
+        }
+
+        async fn finish(
+            &self,
+            record: &Record,
+            dir: &Path,
+            _ran: bool,
+        ) -> Option<Vec<UpdateResult>> {
+            read_results(record, dir)
+        }
+
+        async fn check(&self) -> UpdateStatus {
+            updates::check().await.0
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ID: &str = "0193a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b";
+
+    fn names(n: &[&str]) -> Vec<String> {
+        n.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn selection_is_all_or_security_only() {
+        let out = "aaa 0\r\nbbb 1\r\nccc 0\r\n";
+        assert_eq!(parse_pending(out, false), names(&["aaa", "bbb", "ccc"]));
+        assert_eq!(parse_pending(out, true), names(&["bbb"]));
+    }
+
+    #[test]
+    fn results_map_wua_codes() {
+        let wua = parse_results(
+            br#"[{"UpdateID":"a","ResultCode":2,"HResult":0},{"UpdateID":"b","ResultCode":4,"HResult":-1},{"UpdateID":"c","ResultCode":3,"HResult":0}]"#,
+        )
+        .unwrap();
+        let r = windows_results(
+            &names(&["a", "b", "c", "d", "e"]),
+            &names(&["a", "b", "c", "d"]),
+            &wua,
+        );
+        let got: Vec<_> = r.iter().map(|r| (r.status, r.exit_code)).collect();
+        let (installed, failed, not_pending) = (
+            UpdateResultStatus::Installed as i32,
+            UpdateResultStatus::Failed as i32,
+            UpdateResultStatus::NotPending as i32,
+        );
+        assert_eq!(
+            got,
+            [
+                (installed, None),
+                (failed, Some(4)),
+                (failed, Some(3)),
+                (failed, None),
+                (not_pending, None)
+            ]
+        );
+        assert!(parse_results(b"[]").unwrap().is_empty());
+    }
+
+    #[test]
+    fn busy_and_pending_reboot_are_reasons() {
+        assert_eq!(busy_reason("False False\r\n"), None);
+        assert!(busy_reason("True False").unwrap().contains("busy"));
+        assert!(busy_reason("False True").unwrap().contains("reboot"));
+        assert!(busy_reason("").is_some());
+    }
+
+    #[test]
+    fn the_task_runs_as_system_once_and_is_never_stopped() {
+        let script = Path::new("C:\\state\\update.ps1");
+        let create = create_args(ID, script).unwrap();
+        let has = |a: &[String], s: &str| a.iter().any(|x| x == s);
+        assert!(has(&create, &format!("rustyrmm-update-{ID}")));
+        assert!(has(&create, "SYSTEM") && has(&create, "HIGHEST") && has(&create, "ONCE"));
+        assert!(create
+            .iter()
+            .any(|a| a.ends_with(ID) && a.contains("-File")));
+        assert_eq!(run_args(ID).unwrap()[0], "/Run");
+        for banned in [
+            "/End",
+            "/Delete",
+            "Stop-ScheduledTask",
+            "Stop-Process",
+            "taskkill",
+        ] {
+            assert!(!create.iter().any(|a| a.contains(banned)), "{banned}");
+            assert!(!run_args(ID).unwrap().iter().any(|a| a.contains(banned)));
+        }
+        for banned in ["/End", "Stop-ScheduledTask", "Stop-Process", "taskkill"] {
+            assert!(!INSTALL_SCRIPT.contains(banned), "{banned}");
+        }
+        for bad in [
+            "",
+            "x",
+            "../../etc/passwd-0000000000000000000",
+            &format!("{ID}x"),
+        ] {
+            assert!(create_args(bad, script).is_none(), "{bad}");
+            assert!(run_args(bad).is_none());
+            assert!(task_name(bad).is_none());
+        }
+    }
+}
