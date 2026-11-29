@@ -10,7 +10,7 @@ use rustyrmm_proto::common::v1::{Interpreter, RebootPolicy, UpdateResultStatus, 
 use rustyrmm_proto::operator::v1::*;
 use tonic::Status;
 
-use output::{bytes, details, parse_duration, time, Table};
+use output::{bytes, details, parse_duration, render_updates, time, Table};
 use session::{connect, server_url, Api, Saved};
 
 #[derive(Parser)]
@@ -89,7 +89,7 @@ enum Cmd {
         #[command(subcommand)]
         command: CommandCmd,
     },
-    /// Install pending Updates (Linux: apt, dnf; Windows). Never reboots.
+    /// Pending Updates and their installs (Linux: apt, dnf; Windows). Never reboots.
     Updates {
         #[command(subcommand)]
         command: UpdatesCmd,
@@ -187,6 +187,11 @@ enum CommandCmd {
 
 #[derive(Subcommand)]
 enum UpdatesCmd {
+    /// The pending Updates of an Endpoint, security first.
+    List {
+        /// Endpoint id or hostname.
+        endpoint: String,
+    },
     /// Install all pending Updates on a Linux or Windows Endpoint, or only security ones.
     Install {
         /// Endpoint id or hostname.
@@ -692,6 +697,16 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Cmd::Updates { command } => {
             let mut api = Api::from_saved().await?;
             match command {
+                UpdatesCmd::List { endpoint } => {
+                    let endpoint_id = endpoint_by_ref(&mut api, &endpoint).await?.id;
+                    let r = api
+                        .client
+                        .list_pending_updates(api.req(ListPendingUpdatesRequest { endpoint_id }))
+                        .await
+                        .map_err(status)?
+                        .into_inner();
+                    println!("{}", render_updates(&r, json));
+                }
                 UpdatesCmd::Install {
                     endpoint,
                     security,

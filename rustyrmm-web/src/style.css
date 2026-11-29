@@ -355,3 +355,7 @@ tr.selected {
 tr.unread {
   font-weight: bold;
 }
+
+.security {
+  color: var(--accent);
+}
