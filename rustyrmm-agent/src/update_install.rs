@@ -1,4 +1,4 @@
-//! Update Installs (Linux: apt, dnf). The package manager runs in its own transient systemd
+//! Update Installs (Linux: apt, dnf; Windows: see `update_install_windows`). The package manager runs in its own transient systemd
 //! unit (`systemd-run --unit=… --collect`), apart from the Agent, so an Agent restart never
 //! stops it, and the Agent never kills it. Its output goes to a file in the state directory,
 //! never back through systemd-run. The id and unit name are kept in the state directory: a
@@ -18,6 +18,7 @@ use rustyrmm_proto::common::v1::{
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, Notify};
 
+#[cfg(not(windows))]
 use crate::updates;
 
 const STATE: &str = "update-install.json";
@@ -28,6 +29,8 @@ const POLL: Duration = Duration::from_secs(5);
 pub enum Manager {
     Apt,
     Dnf,
+    /// The Windows Update Agent.
+    Windows,
 }
 
 /// The on-disk record of the current Update Install, written before the unit starts.
@@ -65,11 +68,35 @@ pub trait Host: Send + Sync + 'static {
         &self,
         security: bool,
     ) -> impl Future<Output = Option<(Manager, Vec<String>)>> + Send;
-    /// Whether the package manager's lock is held.
-    fn locked(&self, manager: Manager) -> bool;
-    /// Runs `systemd-run` with these arguments; returns once the unit is started.
-    fn systemd_run(&self, args: &[String]) -> impl Future<Output = anyhow::Result<()>> + Send;
+    /// Why an install can't start now (the package manager's lock is held, a reboot is
+    /// pending), or None.
+    fn busy(&self, manager: Manager) -> impl Future<Output = Option<String>> + Send;
+    /// Starts the install apart from the Agent; returns once it is started.
+    fn start(&self, record: &Record, dir: &Path)
+        -> impl Future<Output = anyhow::Result<()>> + Send;
     fn unit(&self, unit: &str) -> impl Future<Output = Unit> + Send;
+    /// Each selected Update's result once the install has ended, or None if it can't be told
+    /// (Interrupted). `ran`: the install was seen running or ended. By default the fresh
+    /// pending list decides.
+    fn finish(
+        &self,
+        record: &Record,
+        _dir: &Path,
+        ran: bool,
+    ) -> impl Future<Output = Option<Vec<UpdateResult>>> + Send {
+        async move {
+            if !ran {
+                return None;
+            }
+            let (_, after) = self.pending(record.security).await?;
+            Some(results(
+                &record.pending,
+                &record.pending,
+                &after,
+                record.exit_code,
+            ))
+        }
+    }
     /// The read-only Update check (counts).
     fn check(&self) -> impl Future<Output = UpdateStatus> + Send;
 }
@@ -138,6 +165,8 @@ impl<H: Host> Installer<H> {
         if load(&self.dir).is_some_and(|r| r.id == id && r.outcome.is_some()) {
             let _ = std::fs::remove_file(self.dir.join(STATE));
             let _ = std::fs::remove_file(log_path(&self.dir, id));
+            let _ = std::fs::remove_file(result_path(&self.dir, id));
+            let _ = std::fs::remove_file(script_path(&self.dir, id));
         }
     }
 
@@ -162,9 +191,7 @@ impl<H: Host> Installer<H> {
             outcome: None,
         };
         // The id becomes part of a unit and file name: only a Server-made UUID is accepted.
-        let valid_id =
-            record.id.len() == 36 && record.id.chars().all(|c| c.is_ascii_hexdigit() || c == '-');
-        let pending = if valid_id {
+        let pending = if valid_id(&record.id) {
             self.host.pending(security).await
         } else {
             None
@@ -178,7 +205,9 @@ impl<H: Host> Installer<H> {
             );
         };
         (record.manager, record.pending) = (manager, pending);
-        if self.host.locked(manager) {
+        if let Some(reason) = self.host.busy(manager).await {
+            eprintln!("Update Install {}: busy: {reason}", record.id);
+            let _ = std::fs::write(log_path(&self.dir, &record.id), format!("{reason}\n"));
             return self.record(
                 record,
                 UpdateInstallOutcomeKind::RejectedBusy,
@@ -207,14 +236,8 @@ impl<H: Host> Installer<H> {
                 None,
             );
         }
-        let args = systemd_run_args(
-            &record.unit,
-            manager,
-            &record.pending,
-            &log_path(&self.dir, &record.id),
-        );
-        if let Err(e) = self.host.systemd_run(&args).await {
-            eprintln!("Update Install {}: systemd-run failed: {e:#}", record.id);
+        if let Err(e) = self.host.start(&record, &self.dir).await {
+            eprintln!("Update Install {}: cannot start: {e:#}", record.id);
             return self.record(
                 record,
                 UpdateInstallOutcomeKind::FailedToStart,
@@ -277,15 +300,9 @@ impl<H: Host> Installer<H> {
                 }
                 Unit::Gone => {}
             }
-            let after = if seen_active || record.exit_code.is_some() {
-                self.host.pending(record.security).await
-            } else {
-                None
-            };
-            match after {
-                Some((_, after)) => {
-                    let results =
-                        results(&record.pending, &record.pending, &after, record.exit_code);
+            let ran = seen_active || record.exit_code.is_some();
+            match self.host.finish(&record, &self.dir, ran).await {
+                Some(results) => {
                     let check = self.host.check().await;
                     self.record(
                         record,
@@ -367,6 +384,7 @@ pub fn systemd_run_args(
             "install",
         ],
         Manager::Dnf => &["dnf", "-y", "upgrade"],
+        Manager::Windows => unreachable!("Windows installs run through a scheduled task"),
     };
     args.extend(command.iter().map(|s| s.to_string()));
     args.extend(packages.iter().cloned());
@@ -412,8 +430,23 @@ fn log_path(dir: &Path, id: &str) -> PathBuf {
     dir.join(format!("update-{id}.log"))
 }
 
+pub(crate) fn result_path(dir: &Path, id: &str) -> PathBuf {
+    dir.join(format!("update-{id}.json"))
+}
+
+pub(crate) fn script_path(dir: &Path, id: &str) -> PathBuf {
+    dir.join(format!("update-{id}.ps1"))
+}
+
+/// The id becomes part of a unit, task and file name: only a Server-made UUID is accepted.
+pub(crate) fn valid_id(id: &str) -> bool {
+    id.len() == 36 && id.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+}
+
 pub fn load(dir: &Path) -> Option<Record> {
-    serde_json::from_slice(&std::fs::read(dir.join(STATE)).ok()?).ok()
+    let record: Record = serde_json::from_slice(&std::fs::read(dir.join(STATE)).ok()?).ok()?;
+    // The state directory may be writable by others: the id names files and a task.
+    valid_id(&record.id).then_some(record)
 }
 
 /// Atomic, so a crash never leaves the record half-written.
@@ -423,9 +456,14 @@ fn save(dir: &Path, record: &Record) -> std::io::Result<()> {
     std::fs::rename(tmp, dir.join(STATE))
 }
 
+#[cfg(windows)]
+pub use crate::update_install_windows::System;
+
 /// The real machine.
+#[cfg(not(windows))]
 pub struct System;
 
+#[cfg(not(windows))]
 impl Host for System {
     async fn pending(&self, security: bool) -> Option<(Manager, Vec<String>)> {
         if !cfg!(target_os = "linux") {
@@ -457,15 +495,25 @@ impl Host for System {
         ))
     }
 
-    fn locked(&self, manager: Manager) -> bool {
+    async fn busy(&self, manager: Manager) -> Option<String> {
         let paths: &[&str] = match manager {
             Manager::Apt => &["/var/lib/dpkg/lock-frontend", "/var/lib/dpkg/lock"],
             Manager::Dnf => &["/var/lib/rpm/.rpm.lock"],
+            Manager::Windows => &[],
         };
-        paths.iter().any(|p| lock_held(Path::new(p)))
+        paths
+            .iter()
+            .any(|p| lock_held(Path::new(p)))
+            .then(|| "the package manager's lock is held".into())
     }
 
-    async fn systemd_run(&self, args: &[String]) -> anyhow::Result<()> {
+    async fn start(&self, record: &Record, dir: &Path) -> anyhow::Result<()> {
+        let args = systemd_run_args(
+            &record.unit,
+            record.manager,
+            &record.pending,
+            &log_path(dir, &record.id),
+        );
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         match updates::output("systemd-run", &args).await {
             Some((0, _)) => Ok(()),
@@ -514,7 +562,7 @@ fn lock_held(path: &Path) -> bool {
     r == 0 && i32::from(lock.l_type) != libc::F_UNLCK
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
 fn lock_held(_: &Path) -> bool {
     false
 }
@@ -533,6 +581,7 @@ mod tests {
         pending: Mutex<VecDeque<Vec<String>>>,
         units: Mutex<VecDeque<Unit>>,
         locked: bool,
+        reason: Option<String>,
         runs: Mutex<Vec<Vec<String>>>,
     }
 
@@ -551,11 +600,13 @@ mod tests {
             let next = self.pending.lock().unwrap().pop_front()?;
             Some((Manager::Apt, next))
         }
-        fn locked(&self, _: Manager) -> bool {
-            self.locked
+        async fn busy(&self, _: Manager) -> Option<String> {
+            self.reason
+                .clone()
+                .or_else(|| self.locked.then(|| "locked".into()))
         }
-        async fn systemd_run(&self, args: &[String]) -> anyhow::Result<()> {
-            self.runs.lock().unwrap().push(args.to_vec());
+        async fn start(&self, record: &Record, _: &Path) -> anyhow::Result<()> {
+            self.runs.lock().unwrap().push(vec![record.unit.clone()]);
             Ok(())
         }
         async fn unit(&self, _: &str) -> Unit {
@@ -794,5 +845,103 @@ mod tests {
         // An outcome already recorded is left alone, to be resent.
         installer.clone().reattach().await;
         assert_eq!(installer.unsent(), Some(outcome));
+    }
+
+    /// A Windows-like host: the results come from the result file.
+    struct WinFake(Fake);
+
+    impl Host for WinFake {
+        async fn pending(&self, s: bool) -> Option<(Manager, Vec<String>)> {
+            let (_, p) = self.0.pending(s).await?;
+            Some((Manager::Windows, p))
+        }
+        async fn busy(&self, m: Manager) -> Option<String> {
+            self.0.busy(m).await
+        }
+        async fn start(&self, record: &Record, dir: &Path) -> anyhow::Result<()> {
+            self.0.start(record, dir).await
+        }
+        async fn unit(&self, unit: &str) -> Unit {
+            self.0.unit(unit).await
+        }
+        async fn finish(&self, r: &Record, dir: &Path, _: bool) -> Option<Vec<UpdateResult>> {
+            crate::update_install_windows::read_results(r, dir)
+        }
+        async fn check(&self) -> UpdateStatus {
+            self.0.check().await
+        }
+    }
+
+    #[tokio::test]
+    async fn busy_reasons_reject_without_starting() {
+        let dir = tempfile::tempdir().unwrap();
+        let busy = crate::update_install_windows::busy_reason("False True").unwrap();
+        let host = Fake {
+            reason: Some(busy),
+            ..Fake::new(&[&["u1"]], &[])
+        };
+        let installer = Installer::new(dir.path(), host);
+        installer.begin(request()).await;
+        assert_eq!(
+            kind(&installer.unsent().unwrap()),
+            UpdateInstallOutcomeKind::RejectedBusy
+        );
+        assert!(installer.host.runs.lock().unwrap().is_empty());
+        let log = std::fs::read_to_string(log_path(dir.path(), ID)).unwrap();
+        assert!(log.contains("reboot"), "{log}");
+    }
+
+    #[tokio::test]
+    async fn windows_reattach_reads_the_result_file() {
+        let record = Record {
+            id: ID.into(),
+            unit: format!("rustyrmm-update-{ID}"),
+            security: false,
+            manager: Manager::Windows,
+            pending: names(&["u1", "u2"]),
+            started_at: 0,
+            exit_code: None,
+            outcome: None,
+        };
+        let json = br#"[{"UpdateID":"u1","ResultCode":2,"HResult":0},{"UpdateID":"u2","ResultCode":4,"HResult":1}]"#;
+
+        // The task is gone, its result file is there: the outcome is resent until acknowledged.
+        let dir = tempfile::tempdir().unwrap();
+        save(dir.path(), &record).unwrap();
+        std::fs::write(result_path(dir.path(), ID), json).unwrap();
+        std::fs::write(log_path(dir.path(), ID), "log").unwrap();
+        let installer = Installer::new(dir.path(), WinFake(Fake::new(&[], &[Unit::Gone])));
+        installer.clone().reattach().await;
+        let outcome = installer.unsent().unwrap();
+        assert_eq!(kind(&outcome), UpdateInstallOutcomeKind::Finished);
+        let got: Vec<_> = outcome
+            .results
+            .iter()
+            .map(|r| (r.status, r.exit_code))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (UpdateResultStatus::Installed as i32, None),
+                (UpdateResultStatus::Failed as i32, Some(4))
+            ]
+        );
+        installer.clone().reattach().await;
+        assert_eq!(installer.unsent(), Some(outcome));
+        installer.acknowledge(ID);
+        assert_eq!(installer.unsent(), None);
+        assert!(!dir.path().join(STATE).exists());
+        assert!(!log_path(dir.path(), ID).exists());
+        assert!(!result_path(dir.path(), ID).exists());
+
+        // The task is gone and left no result file: Interrupted.
+        let dir = tempfile::tempdir().unwrap();
+        save(dir.path(), &record).unwrap();
+        let installer = Installer::new(dir.path(), WinFake(Fake::new(&[], &[Unit::Gone])));
+        installer.clone().reattach().await;
+        assert_eq!(
+            kind(&installer.unsent().unwrap()),
+            UpdateInstallOutcomeKind::Interrupted
+        );
     }
 }
