@@ -10,7 +10,7 @@ use rustyrmm_proto::common::v1::{Interpreter, RebootPolicy, UpdateResultStatus, 
 use rustyrmm_proto::operator::v1::*;
 use tonic::Status;
 
-use output::{bytes, details, parse_duration, render_updates, time, Table};
+use output::{bytes, details, parse_duration, parse_until, render_updates, time, Table};
 use session::{connect, server_url, Api, Saved};
 
 #[derive(Parser)]
@@ -214,6 +214,64 @@ enum UpdatesCmd {
         /// Only this Endpoint (id or hostname).
         endpoint: Option<String>,
     },
+    /// Holds on an Endpoint (with its Environment's, inherited) or on an Environment.
+    Holds {
+        /// Endpoint id or hostname.
+        #[arg(
+            long,
+            conflicts_with = "environment",
+            required_unless_present = "environment"
+        )]
+        endpoint: Option<String>,
+        /// Environment id.
+        #[arg(long)]
+        environment: Option<String>,
+        /// Also removed and expired Holds.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Keep matching Updates from being installed.
+    Hold {
+        #[command(subcommand)]
+        command: HoldCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum HoldCmd {
+    /// Add a Hold on an Endpoint or on a whole Environment.
+    Add {
+        /// Endpoint id or hostname.
+        #[arg(
+            long,
+            conflicts_with = "environment",
+            required_unless_present = "environment"
+        )]
+        endpoint: Option<String>,
+        /// Environment id.
+        #[arg(long)]
+        environment: Option<String>,
+        /// A glob (`*`, `?`) for apt and dnf, a KB number for windows.
+        #[arg(long = "match")]
+        pattern: String,
+        #[arg(long)]
+        os: HoldOsArg,
+        /// Why, on one line.
+        #[arg(long)]
+        note: String,
+        /// Expire at the end of this day (YYYY-MM-DD, UTC) or at this RFC 3339 time.
+        #[arg(long)]
+        until: Option<String>,
+    },
+    /// Remove a Hold; it stays on record.
+    Remove { id: String },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum HoldOsArg {
+    Apt,
+    Dnf,
+    Windows,
 }
 
 #[derive(Subcommand)]
@@ -791,6 +849,96 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                         ]);
                     }
                     println!("{}", t.render(json));
+                }
+                UpdatesCmd::Holds {
+                    endpoint,
+                    environment,
+                    all,
+                } => {
+                    let endpoint_id = match endpoint {
+                        Some(e) => Some(endpoint_by_ref(&mut api, &e).await?.id),
+                        None => None,
+                    };
+                    let inherits = endpoint_id.is_some();
+                    let req = api.req(ListHoldsRequest {
+                        environment_id: environment,
+                        endpoint_id,
+                        include_ended: all,
+                    });
+                    let r = api
+                        .client
+                        .list_holds(req)
+                        .await
+                        .map_err(status)?
+                        .into_inner();
+                    let mut t = Table::new(&[
+                        "id", "scope", "os", "match", "note", "until", "by", "created", "ended",
+                    ]);
+                    for h in r.holds {
+                        let scope = if h.endpoint_id.is_some() {
+                            "endpoint"
+                        } else if inherits {
+                            "environment (inherited)"
+                        } else {
+                            "environment"
+                        };
+                        let os = HoldOs::try_from(h.os).unwrap_or(HoldOs::Unspecified);
+                        t.row(vec![
+                            h.id,
+                            scope.into(),
+                            os.as_str_name()
+                                .trim_start_matches("HOLD_OS_")
+                                .to_lowercase(),
+                            h.r#match,
+                            h.note,
+                            time(h.expires_at.as_ref()),
+                            h.created_by,
+                            time(h.created_at.as_ref()),
+                            time(h.ended_at.as_ref()),
+                        ]);
+                    }
+                    println!("{}", t.render(json));
+                }
+                UpdatesCmd::Hold { command } => {
+                    let hold = match command {
+                        HoldCmd::Add {
+                            endpoint,
+                            environment,
+                            pattern,
+                            os,
+                            note,
+                            until,
+                        } => {
+                            let expires_at = until.as_deref().map(parse_until).transpose()?;
+                            let endpoint_id = match endpoint {
+                                Some(e) => Some(endpoint_by_ref(&mut api, &e).await?.id),
+                                None => None,
+                            };
+                            let req = api.req(CreateHoldRequest {
+                                environment_id: environment,
+                                endpoint_id,
+                                os: match os {
+                                    HoldOsArg::Apt => HoldOs::Apt,
+                                    HoldOsArg::Dnf => HoldOs::Dnf,
+                                    HoldOsArg::Windows => HoldOs::Windows,
+                                } as i32,
+                                r#match: pattern,
+                                note,
+                                expires_at: expires_at.map(|t| prost_types::Timestamp {
+                                    seconds: t.timestamp(),
+                                    nanos: 0,
+                                }),
+                            });
+                            api.client.create_hold(req).await
+                        }
+                        HoldCmd::Remove { id } => {
+                            let req = api.req(RemoveHoldRequest { id });
+                            api.client.remove_hold(req).await
+                        }
+                    }
+                    .map_err(status)?
+                    .into_inner();
+                    println!("{}", details(&[("id", hold.id)], json));
                 }
             }
         }
