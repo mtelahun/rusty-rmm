@@ -1116,7 +1116,7 @@ impl OperatorService for OperatorApi {
         .execute(&self.pool)
         .await
         .map_err(internal)?;
-        Ok(Response::new(self.hold(id).await?))
+        Ok(Response::new(self.hold(&operator, id).await?))
     }
 
     async fn list_holds(
@@ -1138,21 +1138,13 @@ impl OperatorService for OperatorApi {
     async fn remove_hold(&self, req: Request<RemoveHoldRequest>) -> Result<Response<Hold>, Status> {
         let operator = authenticate(&self.pool, &req).await?;
         let id = parse_id(&req.into_inner().id, "id")?;
-        let hold = self.hold(id).await?;
-        // Environment access covers the Hold's Endpoint too. A non-member gets the same
-        // NOT_FOUND as for an unknown id, so ids cannot be probed.
-        self.require_environment(&operator, parse_id(&hold.environment_id, "environment_id")?)
-            .await
-            .map_err(|e| match e.code() {
-                tonic::Code::PermissionDenied => Status::not_found("no such Hold"),
-                _ => e,
-            })?;
+        self.hold(&operator, id).await?;
         sqlx::query("UPDATE holds SET ended_at = now() WHERE id = $1 AND ended_at IS NULL")
             .bind(id)
             .execute(&self.pool)
             .await
             .map_err(internal)?;
-        Ok(Response::new(self.hold(id).await?))
+        Ok(Response::new(self.hold(&operator, id).await?))
     }
 
     async fn who_am_i(
@@ -1684,14 +1676,20 @@ impl OperatorApi {
         }
     }
 
-    async fn hold(&self, id: Uuid) -> Result<Hold, Status> {
-        sqlx::query_as::<_, HoldRow>(&format!("{HOLD_SELECT} WHERE id = $1"))
-            .bind(id)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(internal)?
-            .map(hold_from_row)
-            .ok_or_else(|| Status::not_found("no such Hold"))
+    /// The Hold, if it is in one of the Operator's Environments (or they are an Admin).
+    async fn hold(&self, operator: &Operator, id: Uuid) -> Result<Hold, Status> {
+        sqlx::query_as::<_, HoldRow>(&format!(
+            "{HOLD_SELECT} WHERE id = $1 AND ($2 OR environment_id IN
+             (SELECT environment_id FROM environment_members WHERE operator_id = $3))"
+        ))
+        .bind(id)
+        .bind(operator.is_admin)
+        .bind(operator.id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(internal)?
+        .map(hold_from_row)
+        .ok_or_else(|| Status::not_found("no such Hold"))
     }
 
     /// The Environment's Holds, plus the Endpoint's own when given; oldest first.
