@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import { timestampFromDate } from "@bufbuild/protobuf/wkt";
-import { AlertSeverity, type Alert, type Environment } from "./gen/rustyrmm/operator/v1/operator_pb";
+import { AlertKind, AlertSeverity, type Alert, type Environment } from "./gen/rustyrmm/operator/v1/operator_pb";
 import { all, api, message, needsLogin, when } from "./api";
 
 const SEVERITIES: [AlertSeverity, string][] = [
@@ -8,6 +8,12 @@ const SEVERITIES: [AlertSeverity, string][] = [
   [AlertSeverity.WARNING, "Warning"],
   [AlertSeverity.ERROR, "Error"],
 ];
+const KINDS: [AlertKind, string][] = [
+  [AlertKind.OFFLINE, "Offline"],
+  [AlertKind.BEHIND, "Behind"],
+  [AlertKind.NOT_BACK_AFTER_REBOOT, "Not back after reboot"],
+];
+const kindName = (k: AlertKind) => KINDS.find(([v]) => v === k)?.[1] ?? "";
 const severityName = (s: AlertSeverity) => SEVERITIES.find(([v]) => v === s)?.[1] ?? "";
 
 const TIMES = ["Today", "This week", "This month", "Last Three Months", "Last 6 Months", "This Year", "Everything"];
@@ -97,6 +103,7 @@ export function AlertsOverview({ onSessionEnded, onChanged }: { onSessionEnded: 
   const [environments, setEnvironments] = useState<Environment[]>([]);
   const [environmentId, setEnvironmentId] = useState("");
   const [severity, setSeverity] = useState(AlertSeverity.UNSPECIFIED);
+  const [kind, setKind] = useState(AlertKind.UNSPECIFIED);
   const [time, setTime] = useState("This month");
   const [includeSnoozed, setIncludeSnoozed] = useState(false);
   const [includeResolved, setIncludeResolved] = useState(false);
@@ -126,6 +133,7 @@ export function AlertsOverview({ onSessionEnded, onChanged }: { onSessionEnded: 
       const r = await api.listAlerts({
         environmentId: environmentId || undefined,
         severity: severity === AlertSeverity.UNSPECIFIED ? undefined : severity,
+        kind: kind === AlertKind.UNSPECIFIED ? undefined : kind,
         openedAfter: after && timestampFromDate(after),
         includeSnoozed,
         includeResolved,
@@ -139,7 +147,7 @@ export function AlertsOverview({ onSessionEnded, onChanged }: { onSessionEnded: 
       })
       .catch(failed);
   };
-  useEffect(load, [environmentId, severity, time, includeSnoozed, includeResolved]);
+  useEffect(load, [environmentId, severity, kind, time, includeSnoozed, includeResolved]);
 
   const act = (call: Promise<Alert>) => {
     call
@@ -186,6 +194,17 @@ export function AlertsOverview({ onSessionEnded, onChanged }: { onSessionEnded: 
           </select>
         </label>
         <label>
+          Kind{" "}
+          <select value={kind} onChange={(e) => setKind(Number(e.currentTarget.value))}>
+            <option value={AlertKind.UNSPECIFIED}>All</option>
+            {KINDS.map(([v, name]) => (
+              <option key={v} value={v}>
+                {name}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label>
           Time{" "}
           <select value={time} onChange={(e) => setTime(e.currentTarget.value)}>
             {TIMES.map((t) => (
@@ -213,7 +232,7 @@ export function AlertsOverview({ onSessionEnded, onChanged }: { onSessionEnded: 
               <th>Opened</th>
               <th>Environment</th>
               <th>Agent version</th>
-              <th>Type</th>
+              <th>Kind</th>
               <th>Severity</th>
               <th>Message</th>
               <th>Last action</th>
@@ -229,7 +248,7 @@ export function AlertsOverview({ onSessionEnded, onChanged }: { onSessionEnded: 
                 </td>
                 <td>{a.environmentName}</td>
                 <td>{a.agentVersion}</td>
-                <td>Offline</td>
+                <td>{kindName(a.kind)}</td>
                 <td>{severityName(a.severity)}</td>
                 <td>{a.message}</td>
                 <td>{a.lastAction ?? "None"}</td>
@@ -249,8 +268,8 @@ export function AlertsOverview({ onSessionEnded, onChanged }: { onSessionEnded: 
             <dd>{selected.environmentName}</dd>
             <dt>Agent version</dt>
             <dd>{selected.agentVersion}</dd>
-            <dt>Type</dt>
-            <dd>Offline</dd>
+            <dt>Kind</dt>
+            <dd>{kindName(selected.kind)}</dd>
             <dt>Severity</dt>
             <dd>{severityName(selected.severity)}</dd>
             <dt>Message</dt>

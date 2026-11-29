@@ -75,6 +75,8 @@ fn report(job: &str, r: sqlx::Result<u64>) {
 
 const WENT_OFFLINE: i16 = 1;
 const BACK_ONLINE: i16 = 2;
+/// `alerts.kind` of an offline Alert.
+const OFFLINE: i16 = 1;
 
 /// An Endpoint, its effective threshold in minutes, and its open Alert (id, last_seen_at), if any.
 #[derive(sqlx::FromRow)]
@@ -113,10 +115,10 @@ pub async fn check_offline_alerts(
                     AS threshold_minutes,
                 a.id AS alert_id, a.last_seen_at AS alert_last_seen_at,
                 EXISTS (SELECT 1 FROM alerts h
-                        WHERE h.endpoint_id = e.id AND h.resolved_by_hand) AS hand_resolved
+                        WHERE h.endpoint_id = e.id AND h.kind = 1 AND h.resolved_by_hand) AS hand_resolved
          FROM endpoints e
          JOIN environments env ON env.id = e.environment_id
-         LEFT JOIN alerts a ON a.endpoint_id = e.id AND a.resolved_at IS NULL
+         LEFT JOIN alerts a ON a.endpoint_id = e.id AND a.kind = 1 AND a.resolved_at IS NULL
          WHERE a.id IS NOT NULL
             OR (e.revoked_at IS NULL AND e.alerts_enabled AND e.last_seen_at IS NOT NULL)",
     )
@@ -147,7 +149,7 @@ pub async fn check_offline_alerts(
             (None, _) if c.hand_resolved => {
                 if online {
                     sqlx::query(
-                        "UPDATE alerts SET resolved_by_hand = false WHERE endpoint_id = $1",
+                        "UPDATE alerts SET resolved_by_hand = false WHERE endpoint_id = $1 AND kind = 1",
                     )
                     .bind(c.id)
                     .execute(&mut *tx)
@@ -160,13 +162,14 @@ pub async fn check_offline_alerts(
                 if !online && now - seen > threshold && now - started_at > threshold =>
             {
                 sqlx::query(
-                    "INSERT INTO alerts (id, endpoint_id, last_seen_at, opened_at)
-                     VALUES ($1, $2, $3, $4)",
+                    "INSERT INTO alerts (id, endpoint_id, last_seen_at, opened_at, kind)
+                     VALUES ($1, $2, $3, $4, $5)",
                 )
                 .bind(Uuid::now_v7())
                 .bind(c.id)
                 .bind(seen)
                 .bind(now)
+                .bind(OFFLINE)
                 .execute(&mut *tx)
                 .await?;
                 Some((WENT_OFFLINE, seen, None))

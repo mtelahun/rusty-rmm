@@ -331,6 +331,13 @@ enum AlertSeverity {
   ALERT_SEVERITY_ERROR = 3;
 }
 
+enum AlertKind {
+  ALERT_KIND_UNSPECIFIED = 0;
+  ALERT_KIND_OFFLINE = 1;
+  ALERT_KIND_BEHIND = 2;
+  ALERT_KIND_NOT_BACK_AFTER_REBOOT = 3;
+}
+
 message Alert {
   string id = 1;
   string endpoint_id = 2;
@@ -338,8 +345,7 @@ message Alert {
   string environment_id = 4;
   string environment_name = 5;
   string agent_version = 6;
-  // Always "offline" for now.
-  string kind = 7;
+  reserved 7;
   AlertSeverity severity = 8;
   string message = 9;
   google.protobuf.Timestamp opened_at = 10;
@@ -348,6 +354,7 @@ message Alert {
   optional google.protobuf.Timestamp snoozed_until = 12;
   // The latest action note.
   optional string last_action = 13;
+  AlertKind kind = 14;
 }
 
 message ListAlertsRequest {
@@ -359,6 +366,7 @@ message ListAlertsRequest {
   bool include_resolved = 5;
   uint32 page_size = 6;
   string page_token = 7;
+  optional AlertKind kind = 8;
 }
 
 message ListAlertsResponse {
