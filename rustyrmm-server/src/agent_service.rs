@@ -182,6 +182,9 @@ async fn run_session(
             Some(agent_message::Message::ProcessList(list)) => {
                 sessions.complete_process_list(endpoint_id, list)
             }
+            Some(agent_message::Message::CheckUpdatesDone(done)) => {
+                sessions.complete_check_updates(endpoint_id, done)
+            }
             Some(agent_message::Message::UpdateInstallStarted(started)) => {
                 log_err(update_installs::record_started(&pool, endpoint_id, &started.id).await)
             }
@@ -777,7 +780,7 @@ mod tests {
 
     use crate::commands::{dispatch, DispatchError, NewCommand};
     use crate::sessions::LiveError;
-    use rustyrmm_proto::agent::v1::ProcessList;
+    use rustyrmm_proto::agent::v1::{CheckUpdatesDone, ProcessList};
     use rustyrmm_proto::common::v1::{CommandResult, Interpreter, ProcessInfo};
 
     /// A paired Endpoint with an open Session, past the HelloAck.
@@ -918,6 +921,45 @@ mod tests {
         let err = h
             .sessions
             .request_process_list(offline, Duration::from_secs(5))
+            .await;
+        assert_eq!(err.unwrap_err(), LiveError::Offline);
+    }
+
+    #[sqlx::test]
+    async fn check_updates_is_relayed_live(pool: PgPool) {
+        let h = start(pool).await;
+        let (ep, tx, mut stream) = online(&h).await;
+
+        let sessions = h.sessions.clone();
+        let request = tokio::spawn(async move {
+            sessions
+                .request_check_updates(ep, Duration::from_secs(5))
+                .await
+        });
+        let sent = stream.message().await.unwrap().unwrap();
+        let Some(server_message::Message::CheckUpdatesRequest(req)) = sent.message else {
+            panic!("expected CheckUpdatesRequest, got {sent:?}");
+        };
+        tx.send(msg(agent_message::Message::CheckUpdatesDone(
+            CheckUpdatesDone {
+                request_id: req.request_id,
+                ok: true,
+            },
+        )))
+        .await
+        .unwrap();
+        assert!(request.await.unwrap().unwrap());
+
+        // A silent Agent times out; an Offline Endpoint fails at once and nothing is sent.
+        let silent = h
+            .sessions
+            .request_check_updates(ep, Duration::from_millis(200))
+            .await;
+        assert_eq!(silent.unwrap_err(), LiveError::Timeout);
+        let (offline, _) = paired_endpoint(&h).await;
+        let err = h
+            .sessions
+            .request_check_updates(offline, Duration::from_secs(5))
             .await;
         assert_eq!(err.unwrap_err(), LiveError::Offline);
     }

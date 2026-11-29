@@ -31,6 +31,8 @@ const MAX_SCRIPT_BYTES: usize = 64 * 1024;
 const DEFAULT_COMMAND_TIMEOUT_SECS: u32 = 300;
 const MAX_COMMAND_TIMEOUT_SECS: u32 = 3600;
 const PROCESS_LIST_WAIT: Duration = Duration::from_secs(10);
+/// Just over the Agent's refresh and check, which may each use its 300 s timeout.
+const CHECK_UPDATES_WAIT: Duration = Duration::from_secs(6 * 60);
 /// ListSamples ranges up to this long return raw Samples; longer ones return rollups.
 const RAW_SAMPLES_MAX_RANGE: chrono::Duration = chrono::Duration::hours(24);
 
@@ -785,6 +787,49 @@ impl OperatorService for OperatorApi {
             })),
             Err(e) => Err(self.live_error(id, e).await),
         }
+    }
+
+    async fn check_updates(
+        &self,
+        req: Request<CheckUpdatesRequest>,
+    ) -> Result<Response<CheckUpdatesResponse>, Status> {
+        let operator = authenticate(&self.pool, &req).await?;
+        let id = parse_id(&req.into_inner().endpoint_id, "endpoint_id")?;
+        self.require_endpoint(&operator, id).await?;
+        // A Revoked Endpoint has no Session, so it is refused as Offline, as for Commands.
+        match self
+            .sessions
+            .request_check_updates(id, CHECK_UPDATES_WAIT)
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(Status::failed_precondition(
+                    "the Endpoint could not check for Updates; the previous list is kept",
+                ))
+            }
+            Err(e) => return Err(self.live_error(id, e).await),
+        }
+        let (regular, security): (i64, i64) = sqlx::query_as(
+            "SELECT count(*) FILTER (WHERE security IS NOT TRUE),
+                    count(*) FILTER (WHERE security)
+             FROM pending_updates WHERE endpoint_id = $1",
+        )
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(internal)?;
+        let refreshed: Option<DateTime<Utc>> =
+            sqlx::query_scalar("SELECT update_metadata_refreshed_at FROM endpoints WHERE id = $1")
+                .bind(id)
+                .fetch_one(&self.pool)
+                .await
+                .map_err(internal)?;
+        Ok(Response::new(CheckUpdatesResponse {
+            regular: regular as u32,
+            security: security as u32,
+            metadata_refreshed_at: refreshed.map(ts),
+        }))
     }
 
     async fn list_pending_updates(
@@ -2301,7 +2346,7 @@ mod tests {
 
     // --- Endpoint, Monitoring and Command calls ---
 
-    use rustyrmm_proto::agent::v1::{server_message, ProcessList};
+    use rustyrmm_proto::agent::v1::{server_message, CheckUpdatesDone, ProcessList};
     use rustyrmm_proto::common::v1::ProcessInfo;
 
     async fn env_and_endpoints(pool: &PgPool, hostnames: &[&str]) -> Vec<Uuid> {
@@ -2917,6 +2962,110 @@ mod tests {
     }
 
     #[sqlx::test]
+    async fn check_updates_stores_the_new_list_and_errors_say_why(pool: PgPool) {
+        let (mut client, pool, sessions) = start_with_sessions(pool).await;
+        let token = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let ep = env_and_endpoints(&pool, &["a"]).await[0];
+        let ask = || {
+            authed(
+                CheckUpdatesRequest {
+                    endpoint_id: ep.to_string(),
+                },
+                &token,
+            )
+        };
+        let pending =
+            |keys: &[(&str, bool)], secs: i64| rustyrmm_proto::common::v1::PendingUpdates {
+                known: true,
+                updates: keys
+                    .iter()
+                    .map(|(k, sec)| rustyrmm_proto::common::v1::PendingUpdate {
+                        install_key: k.to_string(),
+                        title: k.to_string(),
+                        security: Some(*sec),
+                        ..Default::default()
+                    })
+                    .collect(),
+                metadata_refreshed_at: Some(prost_types::Timestamp {
+                    seconds: secs,
+                    nanos: 0,
+                }),
+            };
+        crate::ingest::pending_updates(&pool, ep, &pending(&[("old", false)], 1_000))
+            .await
+            .unwrap();
+
+        // Offline: refused, and there is no session to send to.
+        assert_eq!(
+            client.check_updates(ask()).await.unwrap_err().code(),
+            tonic::Code::Unavailable
+        );
+
+        // A failed check keeps the previous list and refresh time.
+        let (rx, _reg) = online(&sessions, ep);
+        type Rx =
+            tokio::sync::mpsc::Receiver<Result<rustyrmm_proto::agent::v1::ServerMessage, Status>>;
+        // Plays the Agent: takes the request, stores `list` as the Session would, then says Done.
+        async fn agent(
+            (sessions, pool, ep): (Arc<Sessions>, PgPool, Uuid),
+            mut rx: Rx,
+            ok: bool,
+            list: Option<rustyrmm_proto::common::v1::PendingUpdates>,
+        ) -> Rx {
+            let Some(server_message::Message::CheckUpdatesRequest(req)) =
+                rx.recv().await.unwrap().unwrap().message
+            else {
+                panic!("expected a CheckUpdatesRequest");
+            };
+            if let Some(list) = list {
+                crate::ingest::pending_updates(&pool, ep, &list)
+                    .await
+                    .unwrap();
+            }
+            let request_id = req.request_id;
+            sessions.complete_check_updates(ep, CheckUpdatesDone { request_id, ok });
+            rx
+        }
+        let world = (sessions.clone(), pool.clone(), ep);
+        let fake = tokio::spawn(agent(world.clone(), rx, false, None));
+        let err = client.check_updates(ask()).await.unwrap_err();
+        let rx = fake.await.unwrap();
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        let kept: (i64, Option<DateTime<Utc>>) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM pending_updates), update_metadata_refreshed_at
+             FROM endpoints WHERE id = $1",
+        )
+        .bind(ep)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(kept.0, 1);
+        assert_eq!(kept.1.unwrap().timestamp(), 1_000);
+
+        // A good check replaces both and returns the counts.
+        let fake = tokio::spawn(agent(
+            world,
+            rx,
+            true,
+            Some(pending(&[("a", true), ("b", false), ("c", false)], 2_000)),
+        ));
+        let got = client.check_updates(ask()).await.unwrap().into_inner();
+        fake.await.unwrap();
+        assert_eq!((got.regular, got.security), (2, 1));
+        assert_eq!(got.metadata_refreshed_at.unwrap().seconds, 2_000);
+        let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM pending_updates")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(stored, 3);
+        let commands: i64 = sqlx::query_scalar("SELECT count(*) FROM commands")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(commands, 0);
+    }
+
+    #[sqlx::test]
     async fn list_pending_updates_is_ordered_known_and_access_controlled(pool: PgPool) {
         let (mut client, pool) = start(pool).await;
         let admin = login(&mut client, "admin", PASSWORD).await.unwrap();
@@ -3192,6 +3341,20 @@ mod tests {
                     client
                         .get_process_list(authed(
                             GetProcessListRequest {
+                                endpoint_id: ep.clone(),
+                            },
+                            token,
+                        ))
+                        .await
+                        .map(drop),
+                ),
+            ),
+            (
+                "check_updates",
+                denied(
+                    client
+                        .check_updates(authed(
+                            CheckUpdatesRequest {
                                 endpoint_id: ep.clone(),
                             },
                             token,
