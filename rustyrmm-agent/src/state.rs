@@ -285,4 +285,65 @@ mod tests {
             assert_restricted(&child, false);
         }
     }
+
+    /// A directory outside the state directory, with its own grants, that `restrict_dir` must
+    /// never touch. Returns it and the SDDL of it and of a file in it.
+    #[cfg(windows)]
+    fn bystander(tmp: &Path) -> (PathBuf, Vec<(PathBuf, String)>) {
+        let target = tmp.join("bystander");
+        fs::create_dir(&target).unwrap();
+        let file = target.join("data.txt");
+        fs::write(&file, "data").unwrap();
+        let grant = |path: &Path, perm: &str| {
+            crate::service::run_cmd("icacls", &[&path.display().to_string(), "/grant", perm])
+                .unwrap()
+        };
+        grant(&target, "*S-1-5-32-545:(OI)(CI)M");
+        grant(&file, "*S-1-5-32-545:R");
+        let sddls = [target.clone(), file]
+            .into_iter()
+            .map(|p| (p.clone(), sddl(&p)))
+            .collect();
+        (target, sddls)
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn restrict_dir_refuses_junctions_and_leaves_their_targets_alone() {
+        // The state directory itself, a direct child, and one nested deeper.
+        for link in ["", "commands", r"commands\nested"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (target, before) = bystander(tmp.path());
+            let dir = tmp.path().join("state");
+            let link = dir.join(link);
+            fs::create_dir_all(link.parent().unwrap()).unwrap();
+            if link != dir {
+                fs::write(dir.join("agent.key"), "key").unwrap();
+            }
+            crate::service::run_cmd(
+                "cmd",
+                &[
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &link.display().to_string(),
+                    &target.display().to_string(),
+                ],
+            )
+            .unwrap();
+
+            let result = restrict_dir(&dir);
+
+            for (path, sddl_before) in &before {
+                assert_eq!(
+                    &sddl(path),
+                    sddl_before,
+                    "{} via {}",
+                    path.display(),
+                    link.display()
+                );
+            }
+            assert!(result.is_err(), "{} was accepted", link.display());
+        }
+    }
 }
