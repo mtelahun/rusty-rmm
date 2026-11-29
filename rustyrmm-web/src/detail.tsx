@@ -208,7 +208,7 @@ function InstallButton({ id, installed, failed }: { id: string; installed: () =>
     <>
       <button onClick={show}>Install</button>
       {open && (
-        <form class="install-panel" onSubmit={submit}>
+        <form class="stack" onSubmit={submit}>
           <label>
             <input type="radio" name="selection" checked={!securityOnly} onChange={() => setSecurityOnly(false)} /> All pending Updates
           </label>
@@ -217,7 +217,7 @@ function InstallButton({ id, installed, failed }: { id: string; installed: () =>
           </label>
           <p class="muted">The Endpoint will not be rebooted.</p>
           {error && <p class="error" role="alert">{error}</p>}
-          <button type="submit" disabled={busy}>Install</button>
+          <button type="submit" disabled={busy}>{busy ? "Installing…" : "Install"}</button>
           <button type="button" onClick={() => setOpen(false)}>Cancel</button>
         </form>
       )}
