@@ -82,32 +82,21 @@ impl Paired {
 pub const SYSTEM_SID: &str = "S-1-5-18";
 pub const ADMINS_SID: &str = "S-1-5-32-544";
 
-/// The commands that restrict `dir` on Windows, in order: Administrators owns it and everything
-/// in it, `dir` gets a protected DACL of only SYSTEM and Administrators, then (if `dir` has
-/// children) they are reset to inherit just that. The DACL is set before the reset so the
-/// children never inherit from the parent (e.g. ProgramData).
-pub fn restrict_dir_commands(dir: &Path, has_children: bool) -> Vec<(&'static str, Vec<String>)> {
+/// The commands that lock the state directory itself on Windows: Administrators owns it, and its
+/// DACL is protected (nothing inherited from e.g. ProgramData) and grants only SYSTEM and
+/// Administrators, inherited by everything in it.
+pub fn lock_dir_commands(dir: &Path) -> Vec<(&'static str, Vec<String>)> {
     let path = dir.display().to_string();
-    let owner = format!("*{ADMINS_SID}");
     let sddl = format!("D:PAI(A;OICI;FA;;;{SYSTEM_SID})(A;OICI;FA;;;{ADMINS_SID})");
     // .NET rather than Get-Acl/Set-Acl: their module fails to load when pwsh 7 launched us.
     let script = format!(
         "$ErrorActionPreference = 'Stop'; $p = '{}'; \
          $a = [System.IO.Directory]::GetAccessControl($p, 'Access'); \
          $a.SetSecurityDescriptorSddlForm('{sddl}', 'Access'); [System.IO.Directory]::SetAccessControl($p, $a)",
-        path.replace('\'', "''")
+        ps_escape(&path)
     );
-    let mut cmds = vec![
-        (
-            "icacls",
-            vec![
-                path.clone(),
-                "/setowner".into(),
-                owner,
-                "/T".into(),
-                "/Q".into(),
-            ],
-        ),
+    vec![
+        set_owner(&path),
         (
             "powershell",
             vec![
@@ -117,37 +106,129 @@ pub fn restrict_dir_commands(dir: &Path, has_children: bool) -> Vec<(&'static st
                 script,
             ],
         ),
-    ];
-    if has_children {
-        let children = dir.join("*").display().to_string();
-        cmds.push((
-            "icacls",
-            vec![children, "/reset".into(), "/T".into(), "/Q".into()],
-        ));
-    }
-    cmds
+    ]
 }
 
-/// Restricts `dir` (created if missing) to SYSTEM and Administrators on Windows, before it holds
-/// the key. Does nothing elsewhere: files in it are written owner-only on Unix.
+/// The commands that reset one entry inside the locked state directory: Administrators owns it,
+/// and it has no ACEs of its own, only those it inherits. `/L` acts on a link itself, never on
+/// its target.
+pub fn reset_entry_commands(entry: &Path) -> Vec<(&'static str, Vec<String>)> {
+    let path = entry.display().to_string();
+    vec![
+        set_owner(&path),
+        (
+            "icacls",
+            vec![path, "/reset".into(), "/L".into(), "/Q".into()],
+        ),
+    ]
+}
+
+fn set_owner(path: &str) -> (&'static str, Vec<String>) {
+    let owner = format!("*{ADMINS_SID}");
+    let args = [path, "/setowner", &owner, "/L", "/Q"];
+    ("icacls", args.map(String::from).to_vec())
+}
+
+/// Escapes `s` for a single-quoted PowerShell string, which also ends at typographic quotes.
+fn ps_escape(s: &str) -> String {
+    s.chars()
+        .flat_map(|c| match c {
+            '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' => vec![c, c],
+            _ => vec![c],
+        })
+        .collect()
+}
+
+/// Restricts `dir` (created if missing) and everything in it to SYSTEM and Administrators on
+/// Windows, before it holds the key. Refuses links and junctions anywhere in it: a standard user
+/// may have created `dir` and filled it. Does nothing elsewhere: files in it are written
+/// owner-only on Unix.
 pub fn restrict_dir(dir: &Path) -> anyhow::Result<()> {
     if !cfg!(windows) {
         return Ok(());
     }
     fs::create_dir_all(dir)?;
-    let has_children = fs::read_dir(dir)?.next().is_some();
-    for (program, args) in restrict_dir_commands(dir, has_children) {
+    // Held until `dir` is locked, so a user who owns it cannot swap it for a junction meanwhile.
+    let pin = pin_dir(dir)?;
+    refuse_links(dir, &pin.metadata()?)?;
+    run_all(lock_dir_commands(dir))?;
+    drop(pin);
+    reset_entries(dir)
+}
+
+/// Resets each entry of the already-locked `dir`, then descends. Checking for links after the
+/// reset means a user can no longer turn the entry into one.
+fn reset_entries(dir: &Path) -> anyhow::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        run_all(reset_entry_commands(&path))?;
+        let meta = fs::symlink_metadata(&path)?;
+        refuse_links(&path, &meta)?;
+        if meta.is_dir() {
+            reset_entries(&path)?;
+        }
+    }
+    Ok(())
+}
+
+fn run_all(cmds: Vec<(&str, Vec<String>)>) -> anyhow::Result<()> {
+    for (program, args) in cmds {
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         crate::service::run_cmd(program, &args)?;
     }
     Ok(())
 }
 
+fn refuse_links(path: &Path, meta: &fs::Metadata) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !is_reparse_point(meta),
+        "{} is a link or junction; remove it and try again",
+        path.display()
+    );
+    Ok(())
+}
+
+#[cfg(windows)]
+fn is_reparse_point(meta: &fs::Metadata) -> bool {
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    std::os::windows::fs::MetadataExt::file_attributes(meta) & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg(not(windows))]
+fn is_reparse_point(meta: &fs::Metadata) -> bool {
+    meta.file_type().is_symlink()
+}
+
+/// Opens `dir` itself (not a link's target) without delete sharing, so it cannot be renamed.
+#[cfg(windows)]
+fn pin_dir(dir: &Path) -> std::io::Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ_WRITE: u32 = 0x1 | 0x2;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(dir)
+}
+
+#[cfg(not(windows))]
+fn pin_dir(dir: &Path) -> std::io::Result<fs::File> {
+    fs::File::open(dir)
+}
+
 /// Writes a file readable only by its owner (root, as the Agent runs as a service). On Windows
 /// the state directory was already restricted by `restrict_dir` before the key is written.
 fn write_private(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     let mut opts = fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    // A new file, not one a user created earlier and may still hold open.
+    if let Err(e) = fs::remove_file(path) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            return Err(e);
+        }
+    }
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
     opts.open(path)?.write_all(contents)
@@ -158,47 +239,46 @@ mod tests {
     use super::*;
 
     #[test]
-    fn restrict_dir_commands_own_lock_down_and_reset() {
-        let dir = Path::new(r"C:\Data\Rusty's RMM");
-        let cmds = restrict_dir_commands(dir, true);
-        let owner = (
-            "icacls",
-            vec![
-                dir.display().to_string(),
-                "/setowner".into(),
-                "*S-1-5-32-544".into(),
-                "/T".into(),
-                "/Q".into(),
-            ],
-        );
+    fn lock_and_reset_commands_set_the_owner_and_never_follow_links() {
+        // A typographic quote also ends a PowerShell string, so it is doubled like `'`.
+        let dir = Path::new("C:\\Data\\Rusty's \u{2019}RMM");
+        let owner = |path: &str| {
+            (
+                "icacls",
+                [path, "/setowner", "*S-1-5-32-544", "/L", "/Q"]
+                    .map(String::from)
+                    .to_vec(),
+            )
+        };
         let script = format!(
             "$ErrorActionPreference = 'Stop'; $p = '{}'; \
              $a = [System.IO.Directory]::GetAccessControl($p, 'Access'); \
              $a.SetSecurityDescriptorSddlForm('D:PAI(A;OICI;FA;;;S-1-5-18)(A;OICI;FA;;;S-1-5-32-544)', 'Access'); \
              [System.IO.Directory]::SetAccessControl($p, $a)",
-            r"C:\Data\Rusty''s RMM"
+            "C:\\Data\\Rusty''s \u{2019}\u{2019}RMM"
         );
         let dacl = (
             "powershell",
-            vec![
-                "-NoProfile".into(),
-                "-NonInteractive".into(),
-                "-Command".into(),
-                script,
-            ],
+            ["-NoProfile", "-NonInteractive", "-Command", &script]
+                .map(String::from)
+                .to_vec(),
         );
+        assert_eq!(
+            lock_dir_commands(dir),
+            vec![owner("C:\\Data\\Rusty's \u{2019}RMM"), dacl]
+        );
+
+        let entry = Path::new(r"C:\Data\RustyRMM\commands");
         let reset = (
             "icacls",
-            vec![
-                dir.join("*").display().to_string(),
-                "/reset".into(),
-                "/T".into(),
-                "/Q".into(),
-            ],
+            [r"C:\Data\RustyRMM\commands", "/reset", "/L", "/Q"]
+                .map(String::from)
+                .to_vec(),
         );
-        assert_eq!(cmds, vec![owner.clone(), dacl.clone(), reset]);
-        // An empty directory has nothing to reset (and `icacls <dir>\*` would fail on it).
-        assert_eq!(restrict_dir_commands(dir, false), vec![owner, dacl]);
+        assert_eq!(
+            reset_entry_commands(entry),
+            vec![owner(r"C:\Data\RustyRMM\commands"), reset]
+        );
     }
 
     #[test]
@@ -345,5 +425,17 @@ mod tests {
             }
             assert!(result.is_err(), "{} was accepted", link.display());
         }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_pinned_directory_cannot_be_renamed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("state");
+        fs::create_dir(&dir).unwrap();
+        let pin = pin_dir(&dir).unwrap();
+        assert!(fs::rename(&dir, tmp.path().join("moved")).is_err());
+        drop(pin);
+        fs::rename(&dir, tmp.path().join("moved")).unwrap();
     }
 }
