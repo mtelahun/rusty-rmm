@@ -73,6 +73,9 @@ service OperatorService {
   rpc GetProcessList(GetProcessListRequest) returns (GetProcessListResponse);
   rpc CheckUpdates(CheckUpdatesRequest) returns (CheckUpdatesResponse);
 
+  // The last known pending Updates of an Endpoint, security first.
+  rpc ListPendingUpdates(ListPendingUpdatesRequest) returns (ListPendingUpdatesResponse);
+
   // UNAVAILABLE when the Endpoint is Offline; Commands are never queued.
   rpc RunCommand(RunCommandRequest) returns (RunCommandResponse);
   rpc GetCommand(GetCommandRequest) returns (CommandRecord);
@@ -409,6 +412,29 @@ message ListSamplesRequest {
 message ListSamplesResponse {
   repeated rustyrmm.common.v1.Sample samples = 1;
   string next_page_token = 2;
+}
+
+message ListPendingUpdatesRequest {
+  string endpoint_id = 1;
+}
+
+message ListPendingUpdatesResponse {
+  // Unset when unknown; the updates are then the last known list.
+  google.protobuf.Timestamp refreshed_at = 1;
+  // True iff refreshed_at is set.
+  bool known = 2;
+  repeated PendingUpdate updates = 3;
+}
+
+message PendingUpdate {
+  string title = 1;
+  optional string installed_version = 2;
+  string new_version = 3;
+  // Unset when unknown.
+  optional bool security = 4;
+  optional string severity = 5;
+  optional string advisory_id = 6;
+  google.protobuf.Timestamp first_seen_at = 7;
 }
 
 message GetProcessListRequest {

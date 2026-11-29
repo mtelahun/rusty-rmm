@@ -832,6 +832,61 @@ impl OperatorService for OperatorApi {
         }))
     }
 
+    async fn list_pending_updates(
+        &self,
+        req: Request<ListPendingUpdatesRequest>,
+    ) -> Result<Response<ListPendingUpdatesResponse>, Status> {
+        let operator = authenticate(&self.pool, &req).await?;
+        let id = parse_id(&req.into_inner().endpoint_id, "endpoint_id")?;
+        self.require_endpoint(&operator, id).await?;
+        let refreshed_at: Option<DateTime<Utc>> = sqlx::query_scalar::<_, Option<DateTime<Utc>>>(
+            "SELECT update_metadata_refreshed_at FROM endpoints WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(internal)?
+        .ok_or_else(no_endpoint)?;
+        let rows: Vec<(String, Option<String>, String, Option<bool>, Option<String>, Option<String>, DateTime<Utc>)> =
+            sqlx::query_as(
+                "SELECT title, installed_version, new_version, security, severity, advisory_id, first_seen_at
+                 FROM pending_updates WHERE endpoint_id = $1
+                 ORDER BY security IS TRUE DESC, title, install_key",
+            )
+            .bind(id)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(internal)?;
+        Ok(Response::new(ListPendingUpdatesResponse {
+            refreshed_at: refreshed_at.map(ts),
+            known: refreshed_at.is_some(),
+            updates: rows
+                .into_iter()
+                .map(
+                    |(
+                        title,
+                        installed_version,
+                        new_version,
+                        security,
+                        severity,
+                        advisory_id,
+                        first,
+                    )| {
+                        PendingUpdate {
+                            title,
+                            installed_version,
+                            new_version,
+                            security,
+                            severity,
+                            advisory_id,
+                            first_seen_at: Some(ts(first)),
+                        }
+                    },
+                )
+                .collect(),
+        }))
+    }
+
     async fn run_command(
         &self,
         req: Request<RunCommandRequest>,
@@ -3008,6 +3063,115 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(commands, 0);
+    }
+
+    #[sqlx::test]
+    async fn list_pending_updates_is_ordered_known_and_access_controlled(pool: PgPool) {
+        let (mut client, pool) = start(pool).await;
+        let admin = login(&mut client, "admin", PASSWORD).await.unwrap();
+        add_user(&mut client, &admin, "bob").await;
+        add_user(&mut client, &admin, "eve").await;
+        let (env, ep) = (Uuid::now_v7(), Uuid::now_v7());
+        sqlx::query("INSERT INTO environments (id, name) VALUES ($1, 'lab')")
+            .bind(env)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO endpoints (id, environment_id, hostname) VALUES ($1, $2, 'h')")
+            .bind(ep)
+            .bind(env)
+            .execute(&pool)
+            .await
+            .unwrap();
+        for (key, title, security) in [
+            ("a", "Alpha", Some(false)),
+            ("b", "Beta", Some(false)),
+            ("z", "Zed", Some(true)),
+            ("n", "Aardvark", None),
+        ] {
+            sqlx::query(
+                "INSERT INTO pending_updates (endpoint_id, install_key, title, security, new_version)
+                 VALUES ($1, $2, $3, $4, '2')",
+            )
+            .bind(ep)
+            .bind(key)
+            .bind(title)
+            .bind(security)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        client
+            .add_environment_member(authed(
+                EnvironmentMemberRequest {
+                    environment_id: env.to_string(),
+                    username: "bob".into(),
+                },
+                &admin,
+            ))
+            .await
+            .unwrap();
+        let bob = login(&mut client, "bob", PASSWORD).await.unwrap();
+        let eve = login(&mut client, "eve", PASSWORD).await.unwrap();
+        let ask = |id: Uuid, t: &str| {
+            authed(
+                ListPendingUpdatesRequest {
+                    endpoint_id: id.to_string(),
+                },
+                t,
+            )
+        };
+
+        // Unknown list: last known rows, security first, then by title.
+        for token in [&admin, &bob] {
+            let r = client
+                .list_pending_updates(ask(ep, token))
+                .await
+                .unwrap()
+                .into_inner();
+            assert!(!r.known);
+            assert!(r.refreshed_at.is_none());
+            let titles: Vec<_> = r.updates.iter().map(|u| u.title.as_str()).collect();
+            assert_eq!(titles, ["Zed", "Aardvark", "Alpha", "Beta"]);
+            assert_eq!(r.updates[0].security, Some(true));
+            assert_eq!(r.updates[1].security, None);
+        }
+
+        sqlx::query("UPDATE endpoints SET update_metadata_refreshed_at = '2026-01-02T03:04:05Z'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let r = client
+            .list_pending_updates(ask(ep, &admin))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(r.known);
+        assert_eq!(r.refreshed_at.unwrap().seconds, 1_767_323_045);
+
+        let get_process_list_code = code(
+            client
+                .get_process_list(authed(
+                    GetProcessListRequest {
+                        endpoint_id: ep.to_string(),
+                    },
+                    &eve,
+                ))
+                .await,
+        );
+        assert_eq!(get_process_list_code, tonic::Code::PermissionDenied);
+        assert_eq!(
+            code(client.list_pending_updates(ask(ep, &eve)).await),
+            get_process_list_code
+        );
+        assert_eq!(
+            code(
+                client
+                    .list_pending_updates(ask(Uuid::now_v7(), &admin))
+                    .await
+            ),
+            tonic::Code::NotFound
+        );
     }
 
     fn code<T>(r: Result<Response<T>, Status>) -> tonic::Code {
