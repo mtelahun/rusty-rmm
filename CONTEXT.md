@@ -72,6 +72,12 @@ _Avoid_: Patch, package
 An Operator's request to install Updates on one Endpoint, ending in a result per Update. Runs apart from the Agent so it outlives an Agent restart, and is never killed. Installing across an Environment creates one Update Install per Endpoint.
 _Avoid_: Patch job, deployment
 
+**Update policy**:
+The one rule per Environment for when Updates may be installed: whether it is on, the days of the week, a start time, a length in whole hours (1 to 8), which Updates (all or security only), a reboot policy (never or if required) and a fallback timezone. Every change is audited. Nothing starts an Update Install from it yet.
+
+**Update window**:
+One span of time allowed by an Update policy. It opens at the policy's start time on each chosen day in each Endpoint's own local time (its Inventory timezone, else the policy's fallback), lasts the policy's length in elapsed time, and belongs to the day it opened even across midnight. A start time skipped by a clock change opens at the first valid time after it; one that occurs twice opens at the first.
+
 **Hold**:
 A rule that stops RustyRMM installing matching Updates on an Environment's Endpoints or on one Endpoint, until it is removed or expires. An Operator can still install a held Update by name.
 _Avoid_: Exclusion, deferral, pin
