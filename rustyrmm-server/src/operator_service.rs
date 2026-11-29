@@ -177,6 +177,13 @@ impl OperatorService for OperatorApi {
         let operator = authenticate(&self.pool, &req).await?;
         let id = parse_id(&req.into_inner().environment_id, "environment_id")?;
         self.require_environment(&operator, id).await?;
+        // Admins pass require_environment for any id, so check existence here.
+        sqlx::query_scalar::<_, Uuid>("SELECT id FROM environments WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(internal)?
+            .ok_or_else(|| Status::not_found("no such Environment"))?;
         Ok(Response::new(
             load_update_policy(&self.pool, id).await.map_err(internal)?,
         ))
