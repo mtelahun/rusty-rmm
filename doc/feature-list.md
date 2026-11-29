@@ -17,7 +17,7 @@ Get information about the Endpoint:
 - Per Disk - total, usage, io usage
 - IP addresses
 - Update status - normal updates, security updates
-- Update Install (Linux: apt, dnf) - install all pending or security Updates on one Endpoint, never rebooting
+- Update Install (Linux: apt, dnf; Windows) - install all pending or security Updates on one Endpoint, never rebooting
 - Update policy per Environment - days, start time, length, selection and reboot policy; set with `rustyrmm env policy show|set` (windows are computed, not yet scheduled)
 - client version
 

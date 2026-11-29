@@ -90,7 +90,7 @@ enum Cmd {
         #[command(subcommand)]
         command: CommandCmd,
     },
-    /// Pending Updates and their installs (Linux install: apt, dnf). Never reboots.
+    /// Pending Updates and their installs (Linux: apt, dnf; Windows). Never reboots.
     Updates {
         #[command(subcommand)]
         command: UpdatesCmd,
@@ -277,12 +277,18 @@ enum CommandCmd {
 
 #[derive(Subcommand)]
 enum UpdatesCmd {
+    /// Check now: refresh the Endpoint's package metadata, re-check for Updates and print the
+    /// counts. The Endpoint must be Online.
+    Check {
+        /// Endpoint id or hostname.
+        endpoint: String,
+    },
     /// The pending Updates of an Endpoint, security first.
     List {
         /// Endpoint id or hostname.
         endpoint: String,
     },
-    /// Install all pending Updates on a Linux Endpoint, or only security ones.
+    /// Install all pending Updates on a Linux or Windows Endpoint, or only security ones.
     Install {
         /// Endpoint id or hostname.
         endpoint: String,
@@ -841,6 +847,26 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Cmd::Updates { command } => {
             let mut api = Api::from_saved().await?;
             match command {
+                UpdatesCmd::Check { endpoint } => {
+                    let endpoint_id = endpoint_by_ref(&mut api, &endpoint).await?.id;
+                    let r = api
+                        .client
+                        .check_updates(api.req(CheckUpdatesRequest { endpoint_id }))
+                        .await
+                        .map_err(status)?
+                        .into_inner();
+                    println!(
+                        "{}",
+                        details(
+                            &[
+                                ("regular", r.regular.to_string()),
+                                ("security", r.security.to_string()),
+                                ("refreshed", time(r.metadata_refreshed_at.as_ref())),
+                            ],
+                            json,
+                        )
+                    );
+                }
                 UpdatesCmd::List { endpoint } => {
                     let endpoint_id = endpoint_by_ref(&mut api, &endpoint).await?.id;
                     let r = api

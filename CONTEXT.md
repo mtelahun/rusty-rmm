@@ -68,6 +68,10 @@ _Avoid_: Disabled, banned, blocked
 One pending operating-system update on an Endpoint (a Linux package upgrade or a Windows update), which may be a security Update. Patch management is the feature that shows and installs them.
 _Avoid_: Patch, package
 
+**Check now**:
+An Operator's request that an Online Endpoint refresh its package metadata and re-check for Updates at once, instead of waiting for the next periodic check. Not a Command: it is refused when the Endpoint is Offline and never queued, and a failed check keeps the previous list.
+_Avoid_: Scan, refresh job
+
 **Update Install**:
 An Operator's request to install Updates on one Endpoint, ending in a result per Update. Runs apart from the Agent so it outlives an Agent restart, and is never killed. Installing across an Environment creates one Update Install per Endpoint.
 _Avoid_: Patch job, deployment

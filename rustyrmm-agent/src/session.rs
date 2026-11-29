@@ -168,6 +168,9 @@ pub async fn session_once(
                             let _ = tx.send(message(agent_message::Message::ProcessList(list))).await;
                         });
                     }
+                    Some(server_message::Message::CheckUpdatesRequest(req)) => {
+                        tokio::spawn(telemetry::check_updates(tx.clone(), req.request_id));
+                    }
                     // Runs apart from the Session; the outcome is recorded and resent.
                     Some(server_message::Message::UpdateInstall(req)) => {
                         tokio::spawn(installer.clone().request(req, tx.clone()));

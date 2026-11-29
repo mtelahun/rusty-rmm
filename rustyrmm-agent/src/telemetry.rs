@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant, SystemTime};
 
-use rustyrmm_proto::agent::v1::{agent_message, AgentMessage};
+use rustyrmm_proto::agent::v1::{agent_message, AgentMessage, CheckUpdatesDone};
 use rustyrmm_proto::common::v1::{
     CpuInfo, DiskInfo, DiskSample, InterfaceSample, Inventory, NetworkInterface, OsInfo,
     PendingUpdates, ProcessInfo, Sample,
@@ -327,6 +327,31 @@ pub async fn send_inventory(tx: mpsc::Sender<AgentMessage>, every: Duration) {
             last_pending = Some(pending);
         }
     }
+}
+
+/// Check now: refreshes metadata, re-checks, and sends Inventory and PendingUpdates if the
+/// check worked, then Done. Sent in this order on one Session, so the Server has stored the
+/// list before it sees Done.
+pub async fn check_updates(tx: mpsc::Sender<AgentMessage>, request_id: String) {
+    crate::updates::refresh().await;
+    let ok = match inventory().await {
+        Ok((inv, pending)) if pending.known => {
+            let _ = tx
+                .send(message(agent_message::Message::Inventory(inv)))
+                .await;
+            let m = message(agent_message::Message::PendingUpdates(pending));
+            tx.send(m).await.is_ok()
+        }
+        Ok(_) => false,
+        Err(e) => {
+            eprintln!("cannot collect Inventory: {e:#}");
+            false
+        }
+    };
+    let done = CheckUpdatesDone { request_id, ok };
+    let _ = tx
+        .send(message(agent_message::Message::CheckUpdatesDone(done)))
+        .await;
 }
 
 fn same_apart_from_time(a: &Inventory, b: &Inventory) -> bool {
