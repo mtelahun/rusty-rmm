@@ -82,30 +82,29 @@ impl Paired {
 pub const SYSTEM_SID: &str = "S-1-5-18";
 pub const ADMINS_SID: &str = "S-1-5-32-544";
 
-/// The commands that lock the state directory itself on Windows: Administrators owns it, and its
-/// DACL is protected (nothing inherited from e.g. ProgramData) and grants only SYSTEM and
-/// Administrators, inherited by everything in it.
-pub fn lock_dir_commands(dir: &Path) -> Vec<(&'static str, Vec<String>)> {
-    let path = dir.display().to_string();
-    let sddl = format!("D:PAI(A;OICI;FA;;;{SYSTEM_SID})(A;OICI;FA;;;{ADMINS_SID})");
-    // .NET rather than Get-Acl/Set-Acl: their module fails to load when pwsh 7 launched us.
-    let script = format!(
-        "$ErrorActionPreference = 'Stop'; $p = '{}'; \
-         $a = [System.IO.Directory]::GetAccessControl($p, 'Access'); \
-         $a.SetSecurityDescriptorSddlForm('{sddl}', 'Access'); [System.IO.Directory]::SetAccessControl($p, $a)",
-        ps_escape(&path)
-    );
+/// The ACL file that `lock_dir_commands` restores onto the state directory `dir` (the format of
+/// `icacls /save`): a protected DACL (nothing inherited from e.g. ProgramData) granting only
+/// SYSTEM and Administrators, inherited by everything in it.
+pub fn lock_dir_acl(dir: &Path) -> String {
+    let name = dir.file_name().unwrap_or_default().to_string_lossy();
+    format!("{name}\r\nD:PAI(A;OICI;FA;;;{SYSTEM_SID})(A;OICI;FA;;;{ADMINS_SID})\r\n")
+}
+
+/// The commands that lock the state directory itself on Windows: Administrators owns it, then
+/// its DACL is replaced by the one in `acl_file`. `/L` acts on `dir` even if it has meanwhile
+/// become a junction, never on its target.
+pub fn lock_dir_commands(dir: &Path, acl_file: &Path) -> Vec<(&'static str, Vec<String>)> {
+    let parent = dir.parent().unwrap_or(dir).display().to_string();
+    let restore = [
+        &parent,
+        "/restore",
+        &acl_file.display().to_string(),
+        "/L",
+        "/Q",
+    ];
     vec![
-        set_owner(&path),
-        (
-            "powershell",
-            vec![
-                "-NoProfile".into(),
-                "-NonInteractive".into(),
-                "-Command".into(),
-                script,
-            ],
-        ),
+        set_owner(&dir.display().to_string()),
+        ("icacls", restore.map(String::from).to_vec()),
     ]
 }
 
@@ -129,16 +128,6 @@ fn set_owner(path: &str) -> (&'static str, Vec<String>) {
     ("icacls", args.map(String::from).to_vec())
 }
 
-/// Escapes `s` for a single-quoted PowerShell string, which also ends at typographic quotes.
-fn ps_escape(s: &str) -> String {
-    s.chars()
-        .flat_map(|c| match c {
-            '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' => vec![c, c],
-            _ => vec![c],
-        })
-        .collect()
-}
-
 /// Restricts `dir` (created if missing) and everything in it to SYSTEM and Administrators on
 /// Windows, before it holds the key. Refuses links and junctions anywhere in it: a standard user
 /// may have created `dir` and filled it. Does nothing elsewhere: files in it are written
@@ -148,16 +137,41 @@ pub fn restrict_dir(dir: &Path) -> anyhow::Result<()> {
         return Ok(());
     }
     fs::create_dir_all(dir)?;
-    // Held until `dir` is locked, so a user who owns it cannot swap it for a junction meanwhile.
+    let dir = &std::path::absolute(dir)?;
+    // Held while `dir` is locked, so it cannot be renamed. Its owner could still turn it into a
+    // junction in place until the lock, so it is checked again, through the handle, after.
     let pin = pin_dir(dir)?;
     refuse_links(dir, &pin.metadata()?)?;
-    run_all(lock_dir_commands(dir))?;
+    lock_dir(dir)?;
+    refuse_links(dir, &pin.metadata()?)?;
     drop(pin);
     reset_entries(dir)
 }
 
-/// Resets each entry of the already-locked `dir`, then descends. Checking for links after the
-/// reset means a user can no longer turn the entry into one.
+fn lock_dir(dir: &Path) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        dir.file_name().is_some(),
+        "{} is not a subdirectory",
+        dir.display()
+    );
+    // In the Administrator's own temp directory, which other users cannot write to.
+    let acl_file = std::env::temp_dir().join(format!("rustyrmm-agent-{}.acl", std::process::id()));
+    let utf16: Vec<u8> = lock_dir_acl(dir)
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&acl_file)?
+        .write_all(&utf16)?;
+    let result = run_all(lock_dir_commands(dir, &acl_file));
+    let _ = fs::remove_file(&acl_file);
+    result
+}
+
+/// Resets each entry of the already-locked `dir`, then descends. Links are checked for after the
+/// reset, once a user can no longer open the entry to turn it into one.
 fn reset_entries(dir: &Path) -> anyhow::Result<()> {
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
@@ -240,8 +254,9 @@ mod tests {
 
     #[test]
     fn lock_and_reset_commands_set_the_owner_and_never_follow_links() {
-        // A typographic quote also ends a PowerShell string, so it is doubled like `'`.
-        let dir = Path::new("C:\\Data\\Rusty's \u{2019}RMM");
+        // Built with `join` so `parent()` splits it on every OS.
+        let parent = Path::new(r"C:\Data");
+        let dir = parent.join("RustyRMM");
         let owner = |path: &str| {
             (
                 "icacls",
@@ -250,22 +265,19 @@ mod tests {
                     .to_vec(),
             )
         };
-        let script = format!(
-            "$ErrorActionPreference = 'Stop'; $p = '{}'; \
-             $a = [System.IO.Directory]::GetAccessControl($p, 'Access'); \
-             $a.SetSecurityDescriptorSddlForm('D:PAI(A;OICI;FA;;;S-1-5-18)(A;OICI;FA;;;S-1-5-32-544)', 'Access'); \
-             [System.IO.Directory]::SetAccessControl($p, $a)",
-            "C:\\Data\\Rusty''s \u{2019}\u{2019}RMM"
+        assert_eq!(
+            lock_dir_acl(&dir),
+            "RustyRMM\r\nD:PAI(A;OICI;FA;;;S-1-5-18)(A;OICI;FA;;;S-1-5-32-544)\r\n"
         );
-        let dacl = (
-            "powershell",
-            ["-NoProfile", "-NonInteractive", "-Command", &script]
+        let restore = (
+            "icacls",
+            [r"C:\Data", "/restore", r"C:\Temp\x.acl", "/L", "/Q"]
                 .map(String::from)
                 .to_vec(),
         );
         assert_eq!(
-            lock_dir_commands(dir),
-            vec![owner("C:\\Data\\Rusty's \u{2019}RMM"), dacl]
+            lock_dir_commands(&dir, Path::new(r"C:\Temp\x.acl")),
+            vec![owner(&dir.display().to_string()), restore]
         );
 
         let entry = Path::new(r"C:\Data\RustyRMM\commands");
@@ -437,5 +449,32 @@ mod tests {
         assert!(fs::rename(&dir, tmp.path().join("moved")).is_err());
         drop(pin);
         fs::rename(&dir, tmp.path().join("moved")).unwrap();
+    }
+
+    /// The lock runs by path while the user may still turn `dir` into a junction in place, so it
+    /// must not reach a junction's target. (`restrict_dir` then refuses it through the pin.)
+    #[test]
+    #[cfg(windows)]
+    fn locking_a_junction_leaves_its_target_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (target, before) = bystander(tmp.path());
+        let link = tmp.path().join("state");
+        crate::service::run_cmd(
+            "cmd",
+            &[
+                "/C",
+                "mklink",
+                "/J",
+                &link.display().to_string(),
+                &target.display().to_string(),
+            ],
+        )
+        .unwrap();
+
+        let _ = lock_dir(&link);
+
+        for (path, sddl_before) in &before {
+            assert_eq!(&sddl(path), sddl_before, "{}", path.display());
+        }
     }
 }
