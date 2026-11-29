@@ -90,9 +90,11 @@ pub fn restrict_dir_commands(dir: &Path, has_children: bool) -> Vec<(&'static st
     let path = dir.display().to_string();
     let owner = format!("*{ADMINS_SID}");
     let sddl = format!("D:PAI(A;OICI;FA;;;{SYSTEM_SID})(A;OICI;FA;;;{ADMINS_SID})");
+    // .NET rather than Get-Acl/Set-Acl: their module fails to load when pwsh 7 launched us.
     let script = format!(
-        "$ErrorActionPreference = 'Stop'; $p = '{}'; $a = Get-Acl -LiteralPath $p; \
-         $a.SetSecurityDescriptorSddlForm('{sddl}', 'Access'); Set-Acl -LiteralPath $p -AclObject $a",
+        "$ErrorActionPreference = 'Stop'; $p = '{}'; \
+         $a = [System.IO.Directory]::GetAccessControl($p, 'Access'); \
+         $a.SetSecurityDescriptorSddlForm('{sddl}', 'Access'); [System.IO.Directory]::SetAccessControl($p, $a)",
         path.replace('\'', "''")
     );
     let mut cmds = vec![
@@ -170,9 +172,10 @@ mod tests {
             ],
         );
         let script = format!(
-            "$ErrorActionPreference = 'Stop'; $p = '{}'; $a = Get-Acl -LiteralPath $p; \
+            "$ErrorActionPreference = 'Stop'; $p = '{}'; \
+             $a = [System.IO.Directory]::GetAccessControl($p, 'Access'); \
              $a.SetSecurityDescriptorSddlForm('D:PAI(A;OICI;FA;;;S-1-5-18)(A;OICI;FA;;;S-1-5-32-544)', 'Access'); \
-             Set-Acl -LiteralPath $p -AclObject $a",
+             [System.IO.Directory]::SetAccessControl($p, $a)",
             r"C:\Data\Rusty''s RMM"
         );
         let dacl = (
@@ -210,7 +213,8 @@ mod tests {
     #[cfg(windows)]
     fn sddl(path: &Path) -> String {
         let script = format!(
-            "(Get-Acl -LiteralPath '{}').Sddl",
+            "[System.IO.{}]::GetAccessControl('{}').Sddl",
+            if path.is_dir() { "Directory" } else { "File" },
             path.display().to_string().replace('\'', "''")
         );
         let out = std::process::Command::new("powershell")
