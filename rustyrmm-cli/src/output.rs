@@ -8,6 +8,11 @@ pub struct Table {
     pub rows: Vec<Vec<String>>,
 }
 
+/// Drops control characters so stored text cannot drive the terminal.
+pub fn safe(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).collect()
+}
+
 impl Table {
     pub fn new(headers: &[&'static str]) -> Self {
         Self {
@@ -124,9 +129,9 @@ pub fn render_updates(r: &ListPendingUpdatesResponse, json: bool) -> String {
             dash(u.severity.as_ref()),
             dash(u.advisory_id.as_ref()),
             time(u.first_seen_at.as_ref()),
-            u.hold
-                .as_ref()
-                .map_or("-".into(), |h| format!("held by {}: {}", h.r#match, h.note)),
+            u.hold.as_ref().map_or("-".into(), |h| {
+                format!("held by {}: {}", safe(&h.r#match), safe(&h.note))
+            }),
         ]);
     }
     if json {
@@ -196,6 +201,30 @@ mod tests {
         assert_eq!(t.render(false), "name    last seen\nweb-01  now\ndb      -");
         let json: Value = serde_json::from_str(&t.render(true)).unwrap();
         assert_eq!(json[0]["last_seen"], "now");
+    }
+
+    #[test]
+    fn safe_drops_control_characters() {
+        assert_eq!(safe("a\x1b[31mb"), "a[31mb");
+        assert_eq!(safe("plain text"), "plain text");
+    }
+
+    #[test]
+    fn held_by_text_has_no_escape() {
+        let r = ListPendingUpdatesResponse {
+            known: true,
+            updates: vec![rustyrmm_proto::operator::v1::PendingUpdate {
+                hold: Some(rustyrmm_proto::operator::v1::Hold {
+                    r#match: "k\x1b*".into(),
+                    note: "a\x1b[31mb".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(!render_updates(&r, false).contains('\x1b'));
+        assert!(!render_updates(&r, true).contains("\\u001b"));
     }
 
     #[test]
