@@ -592,6 +592,7 @@ impl OperatorService for OperatorApi {
              WHERE ($1::uuid IS NULL OR a.id < $1)
                AND ($2::uuid IS NULL OR e.environment_id = $2)
                AND ($3::smallint IS NULL OR a.severity = $3)
+               AND ($10::smallint IS NULL OR a.kind = $10)
                AND ($4::timestamptz IS NULL OR a.opened_at >= $4)
                AND ($5 OR a.resolved_at IS NOT NULL OR {UNSNOOZED})
                AND ($6 OR a.resolved_at IS NULL)
@@ -608,6 +609,7 @@ impl OperatorService for OperatorApi {
         .bind(operator.is_admin)
         .bind(page.fetch())
         .bind(operator.id)
+        .bind(req.kind.map(|k| k as i16))
         .fetch_all(&self.pool)
         .await
         .map_err(internal)?;
@@ -1223,7 +1225,7 @@ fn threshold(minutes: u32) -> Result<i32, Status> {
 const ALERT_SELECT: &str = "SELECT a.id, a.endpoint_id, e.hostname, e.environment_id, env.name,
         (SELECT i.inventory FROM inventories i WHERE i.endpoint_id = e.id
          ORDER BY i.received_at DESC, i.id DESC LIMIT 1),
-        a.severity, a.last_seen_at, a.opened_at, a.resolved_at, a.snoozed_until,
+        a.severity, a.kind, a.last_seen_at, a.opened_at, a.resolved_at, a.snoozed_until,
         (SELECT x.text FROM alert_actions x WHERE x.alert_id = a.id ORDER BY x.id DESC LIMIT 1)
      FROM alerts a
      JOIN endpoints e ON e.id = a.endpoint_id
@@ -1246,6 +1248,7 @@ type AlertRow = (
     String,
     Option<Vec<u8>>,
     i16,
+    i16,
     DateTime<Utc>,
     DateTime<Utc>,
     Option<DateTime<Utc>>,
@@ -1262,6 +1265,7 @@ fn alert(
         environment_name,
         inventory,
         severity,
+        kind,
         last_seen_at,
         opened_at,
         resolved_at,
@@ -1283,7 +1287,7 @@ fn alert(
             .and_then(|b| Inventory::decode(b.as_slice()).ok())
             .map(|i| i.agent_version)
             .unwrap_or_default(),
-        kind: "offline".into(),
+        kind: kind.into(),
         severity: severity.into(),
         opened_at: Some(ts(opened_at)),
         resolved_at: resolved_at.map(ts),
@@ -3970,6 +3974,69 @@ mod tests {
     }
 
     #[sqlx::test]
+    async fn alerts_filter_by_kind_and_allow_one_open_per_kind(pool: PgPool) {
+        let (mut client, pool) = start(pool).await;
+        let admin = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let ep = env_and_endpoints(&pool, &["h"]).await[0];
+        let first = insert_alert(&pool, ep).await;
+        // The kind defaults to offline, and a second open Alert of a kind is refused.
+        let kind: i16 = sqlx::query_scalar("SELECT kind FROM alerts WHERE id = $1")
+            .bind(first)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(kind, 1);
+        let insert = |kind: i16| {
+            sqlx::query(
+                "INSERT INTO alerts (id, endpoint_id, last_seen_at, kind) VALUES ($1, $2, now(), $3)",
+            )
+            .bind(Uuid::now_v7())
+            .bind(ep)
+            .bind(kind)
+            .execute(&pool)
+        };
+        match insert(1).await {
+            Err(sqlx::Error::Database(e)) => assert!(e.is_unique_violation()),
+            r => panic!("expected a unique violation, got {r:?}"),
+        }
+        insert(2).await.unwrap();
+        sqlx::query("UPDATE alerts SET resolved_at = now() WHERE id = $1")
+            .bind(first)
+            .execute(&pool)
+            .await
+            .unwrap();
+        insert(1).await.unwrap();
+
+        let kinds = |kind: Option<AlertKind>| {
+            let mut c = client.clone();
+            let admin = admin.clone();
+            async move {
+                let mut k: Vec<i32> = c
+                    .list_alerts(authed(
+                        ListAlertsRequest {
+                            kind: kind.map(|k| k as i32),
+                            ..Default::default()
+                        },
+                        &admin,
+                    ))
+                    .await
+                    .unwrap()
+                    .into_inner()
+                    .alerts
+                    .into_iter()
+                    .map(|a| a.kind)
+                    .collect();
+                k.sort();
+                k
+            }
+        };
+        assert_eq!(kinds(None).await, [1, 2]);
+        assert_eq!(kinds(Some(AlertKind::Offline)).await, [1]);
+        assert_eq!(kinds(Some(AlertKind::Behind)).await, [2]);
+        assert!(kinds(Some(AlertKind::NotBackAfterReboot)).await.is_empty());
+    }
+
+    #[sqlx::test]
     async fn alerts_follow_access_and_can_be_snoozed_resolved_and_annotated(pool: PgPool) {
         let (mut client, pool) = start(pool).await;
         let admin = login(&mut client, "admin", PASSWORD).await.unwrap();
@@ -4047,8 +4114,12 @@ mod tests {
         }
         let a = list(client.clone(), bob.clone(), false).await.remove(0);
         assert_eq!(
-            (a.environment_name.as_str(), a.severity, a.kind.as_str()),
-            ("lab", AlertSeverity::Warning as i32, "offline")
+            (a.environment_name.as_str(), a.severity, a.kind),
+            (
+                "lab",
+                AlertSeverity::Warning as i32,
+                AlertKind::Offline as i32
+            )
         );
         assert!(a.message.starts_with("h has been offline since"));
 
