@@ -155,7 +155,10 @@ fn lock_dir(dir: &Path) -> anyhow::Result<()> {
         dir.display()
     );
     // In the Administrator's own temp directory, which other users cannot write to.
-    let acl_file = std::env::temp_dir().join(format!("rustyrmm-agent-{}.acl", std::process::id()));
+    static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let acl_file =
+        std::env::temp_dir().join(format!("rustyrmm-agent-{}-{seq}.acl", std::process::id()));
     let utf16: Vec<u8> = lock_dir_acl(dir)
         .encode_utf16()
         .flat_map(u16::to_le_bytes)
