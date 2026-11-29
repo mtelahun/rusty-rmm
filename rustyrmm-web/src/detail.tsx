@@ -99,7 +99,7 @@ export function EndpointDetail({ id, onSessionEnded }: { id: string; onSessionEn
         </div>
       </div>
       {error && <p class="error" role="alert">{error}</p>}
-      <Updates id={id} macos={endpoint.inventory?.os?.family === "macos"} failed={failed} />
+      <Updates endpoint={endpoint} failed={failed} />
       <AlertSettings key={endpoint.id} endpoint={endpoint} saved={load} failed={failed} />
       <Inventory endpoint={endpoint} />
       <Charts id={id} failed={failed} />
@@ -115,9 +115,33 @@ function ago(ts: Timestamp): string {
   return `${n} ${unit}${n === 1 ? "" : "s"} ago`;
 }
 
-function Updates({ id, macos, failed }: { id: string; macos: boolean; failed: (e: unknown) => void }) {
+function Updates({ endpoint, failed }: { endpoint: Endpoint; failed: (e: unknown) => void }) {
+  const id = endpoint.id;
+  const macos = endpoint.inventory?.os?.family === "macos";
   const [result, setResult] = useState<ListPendingUpdatesResponse | undefined>(undefined);
-  const [reloads, setReloads] = useState(0);
+  const [checks, setChecks] = useState(0); // Bumped after a Check now to reload the list at once.
+  const [checking, setChecking] = useState(false);
+  const [checked, setChecked] = useState("");
+  const [checkError, setCheckError] = useState("");
+
+  const checkNow = () => {
+    setChecking(true);
+    setChecked("");
+    setCheckError("");
+    api
+      .checkUpdates({ endpointId: id })
+      .then((r) => {
+        const refreshed = r.metadataRefreshedAt ? `Updates refreshed ${when(r.metadataRefreshedAt)}` : "refresh time unknown";
+        setChecked(`${r.regular} regular, ${r.security} security; ${refreshed}`);
+        setChecks((n) => n + 1);
+      })
+      .catch((e: unknown) => {
+        setCheckError(message(e));
+      })
+      .finally(() => {
+        setChecking(false);
+      });
+  };
 
   useEffect(() => {
     const load = () => {
@@ -128,12 +152,32 @@ function Updates({ id, macos, failed }: { id: string; macos: boolean; failed: (e
     return () => {
       clearInterval(timer);
     };
-  }, [id, reloads]);
+  }, [id, checks]);
 
   return (
     <section>
-      <h3>Updates</h3>
-      {!macos && <InstallButton id={id} installed={() => setReloads((n) => n + 1)} failed={failed} />}
+      <div class="toolbar">
+        <h3>Updates</h3>
+        <button onClick={checkNow} disabled={checking || endpoint.revoked || !endpoint.online}>
+          {checking ? "Checking…" : "Check now"}
+        </button>
+        {!macos && <InstallButton id={id} installed={() => setChecks((n) => n + 1)} failed={failed} />}
+        {endpoint.revoked ? (
+          <span class="muted">The Endpoint is Revoked</span>
+        ) : (
+          !endpoint.online && <span class="muted">The Endpoint is Offline</span>
+        )}
+      </div>
+      {checked && (
+        <p class="muted" role="status">
+          {checked}
+        </p>
+      )}
+      {checkError && (
+        <p class="error" role="alert">
+          {checkError}
+        </p>
+      )}
       {!result && <p class="muted">Loading…</p>}
       {result && (
         <>
@@ -172,7 +216,7 @@ function Updates({ id, macos, failed }: { id: string; macos: boolean; failed: (e
           )}
         </>
       )}
-      <UpdateInstalls id={id} macos={macos} reloads={reloads} failed={failed} />
+      <UpdateInstalls id={id} macos={macos} reloads={checks} failed={failed} />
     </section>
   );
 }
@@ -206,7 +250,7 @@ function InstallButton({ id, installed, failed }: { id: string; installed: () =>
 
   return (
     <>
-      <button onClick={show}>Install</button>
+      {!open && <button onClick={show}>Install</button>}
       {open && (
         <form class="stack" onSubmit={submit}>
           <label class="check">

@@ -6,7 +6,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use rustyrmm_proto::agent::v1::{server_message, ProcessList, ProcessListRequest, ServerMessage};
+use rustyrmm_proto::agent::v1::{
+    server_message, CheckUpdatesDone, CheckUpdatesRequest, ProcessList, ProcessListRequest,
+    ServerMessage,
+};
 use rustyrmm_proto::common::v1::ProcessInfo;
 use tokio::sync::{mpsc, oneshot, Notify};
 use tonic::Status;
@@ -14,6 +17,7 @@ use uuid::Uuid;
 
 pub type Outbound = mpsc::Sender<Result<ServerMessage, Status>>;
 type ProcessListReply = oneshot::Sender<Vec<ProcessInfo>>;
+type CheckUpdatesReply = oneshot::Sender<bool>;
 
 /// Session timing, sent to Agents in HelloAck where relevant.
 #[derive(Clone, Copy, Debug)]
@@ -51,6 +55,7 @@ pub struct Sessions {
     next_id: AtomicU64,
     /// Process-list requests awaiting the Agent's reply, keyed by (Endpoint, request id).
     pending_process_lists: Mutex<HashMap<(Uuid, String), ProcessListReply>>,
+    pending_update_checks: Mutex<HashMap<(Uuid, String), CheckUpdatesReply>>,
 }
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -130,6 +135,46 @@ impl Sessions {
         let key = (endpoint_id, list.request_id);
         if let Some(tx) = self.pending_process_lists.lock().unwrap().remove(&key) {
             let _ = tx.send(list.processes);
+        }
+    }
+
+    /// Asks the Endpoint to refresh its Update metadata and re-check, and waits up to `wait`
+    /// for its Done. Returns whether the Agent's check worked; the new list arrives (and is
+    /// stored) on the Session before Done. No Command is created.
+    pub async fn request_check_updates(
+        &self,
+        endpoint_id: Uuid,
+        wait: Duration,
+    ) -> Result<bool, LiveError> {
+        let outbound = self.sender(endpoint_id).ok_or(LiveError::Offline)?;
+        let request_id = Uuid::now_v7().to_string();
+        let key = (endpoint_id, request_id.clone());
+        let (tx, rx) = oneshot::channel();
+        self.pending_update_checks
+            .lock()
+            .unwrap()
+            .insert(key.clone(), tx);
+        let request = ServerMessage {
+            message: Some(server_message::Message::CheckUpdatesRequest(
+                CheckUpdatesRequest { request_id },
+            )),
+        };
+        let result = match outbound.send(Ok(request)).await {
+            Err(_) => Err(LiveError::Offline),
+            Ok(()) => match tokio::time::timeout(wait, rx).await {
+                Ok(Ok(ok)) => Ok(ok),
+                Ok(Err(_)) | Err(_) => Err(LiveError::Timeout),
+            },
+        };
+        self.pending_update_checks.lock().unwrap().remove(&key);
+        result
+    }
+
+    /// Delivers an Agent's Done to the check waiting for it, if any.
+    pub fn complete_check_updates(&self, endpoint_id: Uuid, done: CheckUpdatesDone) {
+        let key = (endpoint_id, done.request_id);
+        if let Some(tx) = self.pending_update_checks.lock().unwrap().remove(&key) {
+            let _ = tx.send(done.ok);
         }
     }
 
