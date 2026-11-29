@@ -276,7 +276,10 @@ def cost_usd(job):
                 continue
             usage_by_message = {}
             for line in f:
-                entry = json.loads(line)
+                try:
+                    entry = json.loads(line)
+                except json.JSONDecodeError:
+                    continue  # a line cut short (e.g. disk full) only loses its own cost
                 msg = entry.get("message")
                 if entry.get("type") == "assistant" and isinstance(msg, dict) and msg.get("usage"):
                     usage_by_message[msg["id"]] = (msg["model"], msg["usage"])
