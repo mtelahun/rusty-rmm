@@ -4600,6 +4600,11 @@ mod tests {
         );
 
         // The policy goes with the Environment; the audit stays.
+        sqlx::query("DELETE FROM endpoints WHERE id = $1")
+            .bind(ep)
+            .execute(&pool)
+            .await
+            .unwrap();
         sqlx::query("DELETE FROM environments WHERE id = $1")
             .bind(env)
             .execute(&pool)
