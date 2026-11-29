@@ -359,3 +359,11 @@ tr.unread {
 .security {
   color: var(--accent);
 }
+
+.install-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  align-items: flex-start;
+  margin: 0.5rem 0;
+}

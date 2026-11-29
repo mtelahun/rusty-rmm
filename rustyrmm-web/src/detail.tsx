@@ -1,8 +1,8 @@
 import { Fragment } from "preact";
 import { useEffect, useState } from "preact/hooks";
 import { timestampDate, timestampFromDate, type Timestamp } from "@bufbuild/protobuf/wkt";
-import { Interpreter, type ProcessInfo, type Sample } from "./gen/rustyrmm/common/v1/common_pb";
-import { CommandStatus, type CommandRecord, type Endpoint, type Environment, type ListPendingUpdatesResponse } from "./gen/rustyrmm/operator/v1/operator_pb";
+import { Interpreter, RebootPolicy, UpdateResultStatus, UpdateSelection, type ProcessInfo, type Sample } from "./gen/rustyrmm/common/v1/common_pb";
+import { CommandStatus, UpdateInstallStatus, type CommandRecord, type Endpoint, type Environment, type ListPendingUpdatesResponse, type UpdateInstallRecord } from "./gen/rustyrmm/operator/v1/operator_pb";
 import { all, api, message, needsLogin, THRESHOLD_ERROR, thresholdMinutes, when } from "./api";
 
 const RANGES: [number, string][] = [
@@ -99,7 +99,7 @@ export function EndpointDetail({ id, onSessionEnded }: { id: string; onSessionEn
         </div>
       </div>
       {error && <p class="error" role="alert">{error}</p>}
-      <Updates id={id} failed={failed} />
+      <Updates id={id} macos={endpoint.inventory?.os?.family === "macos"} failed={failed} />
       <AlertSettings key={endpoint.id} endpoint={endpoint} saved={load} failed={failed} />
       <Inventory endpoint={endpoint} />
       <Charts id={id} failed={failed} />
@@ -115,8 +115,9 @@ function ago(ts: Timestamp): string {
   return `${n} ${unit}${n === 1 ? "" : "s"} ago`;
 }
 
-function Updates({ id, failed }: { id: string; failed: (e: unknown) => void }) {
+function Updates({ id, macos, failed }: { id: string; macos: boolean; failed: (e: unknown) => void }) {
   const [result, setResult] = useState<ListPendingUpdatesResponse | undefined>(undefined);
+  const [reloads, setReloads] = useState(0);
 
   useEffect(() => {
     const load = () => {
@@ -127,11 +128,12 @@ function Updates({ id, failed }: { id: string; failed: (e: unknown) => void }) {
     return () => {
       clearInterval(timer);
     };
-  }, [id]);
+  }, [id, reloads]);
 
   return (
     <section>
       <h3>Updates</h3>
+      {!macos && <InstallButton id={id} installed={() => setReloads((n) => n + 1)} failed={failed} />}
       {!result && <p class="muted">Loading…</p>}
       {result && (
         <>
@@ -170,7 +172,131 @@ function Updates({ id, failed }: { id: string; failed: (e: unknown) => void }) {
           )}
         </>
       )}
+      <UpdateInstalls id={id} macos={macos} reloads={reloads} failed={failed} />
     </section>
+  );
+}
+
+function InstallButton({ id, installed, failed }: { id: string; installed: () => void; failed: (e: unknown) => void }) {
+  const [open, setOpen] = useState(false);
+  const [securityOnly, setSecurityOnly] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  async function submit(e: Event) {
+    e.preventDefault();
+    setBusy(true);
+    try {
+      await api.installUpdates({ endpointId: id, securityOnly, reboot: RebootPolicy.NEVER });
+      setOpen(false);
+      installed();
+    } catch (err) {
+      if (needsLogin(err)) failed(err);
+      else setError(message(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function show() {
+    setSecurityOnly(false);
+    setError("");
+    setOpen(true);
+  }
+
+  return (
+    <>
+      <button onClick={show}>Install</button>
+      {open && (
+        <form class="install-panel" onSubmit={submit}>
+          <label>
+            <input type="radio" name="selection" checked={!securityOnly} onChange={() => setSecurityOnly(false)} /> All pending Updates
+          </label>
+          <label>
+            <input type="radio" name="selection" checked={securityOnly} onChange={() => setSecurityOnly(true)} /> Security Updates only
+          </label>
+          <p class="muted">The Endpoint will not be rebooted.</p>
+          {error && <p class="error" role="alert">{error}</p>}
+          <button type="submit" disabled={busy}>Install</button>
+          <button type="button" onClick={() => setOpen(false)}>Cancel</button>
+        </form>
+      )}
+    </>
+  );
+}
+
+const INSTALL_STATE: Record<number, string> = {
+  [UpdateInstallStatus.REQUESTED]: "Requested",
+  [UpdateInstallStatus.RUNNING]: "Running",
+  [UpdateInstallStatus.SUCCEEDED]: "Succeeded",
+  [UpdateInstallStatus.FAILED]: "Failed",
+  [UpdateInstallStatus.INTERRUPTED]: "Interrupted",
+  [UpdateInstallStatus.REJECTED_BUSY]: "Rejected (busy)",
+  [UpdateInstallStatus.SKIPPED_OFFLINE]: "Skipped (Offline)",
+};
+
+function UpdateInstalls({ id, macos, reloads, failed }: { id: string; macos: boolean; reloads: number; failed: (e: unknown) => void }) {
+  const [installs, setInstalls] = useState<UpdateInstallRecord[] | undefined>(undefined);
+  const active = installs?.some((i) => i.status === UpdateInstallStatus.REQUESTED || i.status === UpdateInstallStatus.RUNNING) ?? false;
+
+  useEffect(() => {
+    const load = () => {
+      // shortcut: first page only, no paging; add a "more" control when histories outgrow a page.
+      api
+        .listUpdateInstalls({ endpointId: id })
+        .then((r) => setInstalls(r.updateInstalls))
+        .catch(failed);
+    };
+    load();
+    if (!active) return;
+    const timer = setInterval(load, 5000);
+    return () => {
+      clearInterval(timer);
+    };
+  }, [id, reloads, active]);
+
+  if (!installs || (macos && installs.length === 0)) return null;
+  return (
+    <>
+      <h4>Update Installs</h4>
+      {installs.length === 0 ? (
+        <p class="muted">No Update Installs</p>
+      ) : (
+        <div class="scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>State</th>
+                <th>Requested</th>
+                <th>Selection</th>
+                <th>Results</th>
+              </tr>
+            </thead>
+            <tbody>
+              {installs.map((i) => (
+                <tr key={i.id}>
+                  <td>{INSTALL_STATE[i.status] ?? "Unknown"}</td>
+                  <td>{when(i.createdAt)}</td>
+                  <td>{i.selection === UpdateSelection.SECURITY ? "Security" : "All"}</td>
+                  <td>
+                    {i.results.map((r) => (
+                      <div key={r.package}>
+                        {r.package}{" "}
+                        {r.status === UpdateResultStatus.INSTALLED
+                          ? "installed"
+                          : r.status === UpdateResultStatus.FAILED
+                            ? `failed${r.exitCode === undefined ? "" : ` (exit code ${r.exitCode})`}`
+                            : "not pending"}
+                      </div>
+                    ))}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </>
   );
 }
 
