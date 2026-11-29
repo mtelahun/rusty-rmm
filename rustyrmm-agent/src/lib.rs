@@ -8,4 +8,6 @@ pub mod state;
 pub mod telemetry;
 pub mod tls;
 pub mod update_install;
+#[cfg_attr(not(windows), allow(dead_code))]
+pub mod update_install_windows;
 pub mod updates;

@@ -99,7 +99,7 @@ export function EndpointDetail({ id, onSessionEnded }: { id: string; onSessionEn
         </div>
       </div>
       {error && <p class="error" role="alert">{error}</p>}
-      <Updates id={id} failed={failed} />
+      <Updates endpoint={endpoint} failed={failed} />
       <AlertSettings key={endpoint.id} endpoint={endpoint} saved={load} failed={failed} />
       <Inventory endpoint={endpoint} />
       <Charts id={id} failed={failed} />
@@ -115,8 +115,32 @@ function ago(ts: Timestamp): string {
   return `${n} ${unit}${n === 1 ? "" : "s"} ago`;
 }
 
-function Updates({ id, failed }: { id: string; failed: (e: unknown) => void }) {
+function Updates({ endpoint, failed }: { endpoint: Endpoint; failed: (e: unknown) => void }) {
+  const id = endpoint.id;
   const [result, setResult] = useState<ListPendingUpdatesResponse | undefined>(undefined);
+  const [checks, setChecks] = useState(0); // Bumped after a Check now to reload the list at once.
+  const [checking, setChecking] = useState(false);
+  const [checked, setChecked] = useState("");
+  const [checkError, setCheckError] = useState("");
+
+  const checkNow = () => {
+    setChecking(true);
+    setChecked("");
+    setCheckError("");
+    api
+      .checkUpdates({ endpointId: id })
+      .then((r) => {
+        const refreshed = r.metadataRefreshedAt ? `Updates refreshed ${when(r.metadataRefreshedAt)}` : "refresh time unknown";
+        setChecked(`${r.regular} regular, ${r.security} security; ${refreshed}`);
+        setChecks((n) => n + 1);
+      })
+      .catch((e: unknown) => {
+        setCheckError(message(e));
+      })
+      .finally(() => {
+        setChecking(false);
+      });
+  };
 
   useEffect(() => {
     const load = () => {
@@ -127,11 +151,31 @@ function Updates({ id, failed }: { id: string; failed: (e: unknown) => void }) {
     return () => {
       clearInterval(timer);
     };
-  }, [id]);
+  }, [id, checks]);
 
   return (
     <section>
-      <h3>Updates</h3>
+      <div class="toolbar">
+        <h3>Updates</h3>
+        <button onClick={checkNow} disabled={checking || endpoint.revoked || !endpoint.online}>
+          {checking ? "Checking…" : "Check now"}
+        </button>
+        {endpoint.revoked ? (
+          <span class="muted">The Endpoint is Revoked</span>
+        ) : (
+          !endpoint.online && <span class="muted">The Endpoint is Offline</span>
+        )}
+      </div>
+      {checked && (
+        <p class="muted" role="status">
+          {checked}
+        </p>
+      )}
+      {checkError && (
+        <p class="error" role="alert">
+          {checkError}
+        </p>
+      )}
       {!result && <p class="muted">Loading…</p>}
       {result && (
         <>
