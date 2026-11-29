@@ -444,7 +444,9 @@ pub(crate) fn valid_id(id: &str) -> bool {
 }
 
 pub fn load(dir: &Path) -> Option<Record> {
-    serde_json::from_slice(&std::fs::read(dir.join(STATE)).ok()?).ok()
+    let record: Record = serde_json::from_slice(&std::fs::read(dir.join(STATE)).ok()?).ok()?;
+    // The state directory may be writable by others: the id names files and a task.
+    valid_id(&record.id).then_some(record)
 }
 
 /// Atomic, so a crash never leaves the record half-written.

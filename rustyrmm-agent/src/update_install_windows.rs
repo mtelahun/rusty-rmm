@@ -84,6 +84,11 @@ pub fn task_name(id: &str) -> Option<String> {
     valid_id(id).then(|| format!("rustyrmm-update-{id}"))
 }
 
+/// Whether `unit`, read back from the state file, is a task name this module made.
+pub fn is_task_name(unit: &str) -> bool {
+    unit.strip_prefix("rustyrmm-update-").is_some_and(valid_id)
+}
+
 /// `schtasks /Create` arguments: a one-shot task that runs the script as SYSTEM with the
 /// highest privileges. The id is the script's only argument.
 pub fn create_args(id: &str, script: &Path) -> Option<Vec<String>> {
@@ -160,6 +165,10 @@ mod host {
         }
 
         async fn unit(&self, unit: &str) -> Unit {
+            // The name goes into a SYSTEM PowerShell command: never from unchecked disk text.
+            if !is_task_name(unit) {
+                return Unit::Gone;
+            }
             let script =
                 format!("(Get-ScheduledTask -TaskName {unit} -ErrorAction SilentlyContinue).State");
             match powershell(&script).await.as_deref().map(str::trim) {
@@ -192,6 +201,14 @@ mod tests {
 
     fn names(n: &[&str]) -> Vec<String> {
         n.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn only_made_task_names_are_queried() {
+        assert!(is_task_name(&task_name(ID).unwrap()));
+        assert!(!is_task_name("x; calc"));
+        assert!(!is_task_name(&format!("rustyrmm-update-{ID}; calc")));
+        assert!(!is_task_name(ID));
     }
 
     #[test]
