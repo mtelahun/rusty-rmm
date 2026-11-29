@@ -90,10 +90,22 @@ pub fn validate(
             format!("KB{digits}")
         }
         _ if pattern.is_empty() => return Err("match must not be empty"),
+        _ if pattern.chars().any(char::is_control) => {
+            return Err("match must not contain control characters")
+        }
         _ => pattern.to_owned(),
     };
+    if pattern.chars().count() > 200 {
+        return Err("match must be at most 200 characters");
+    }
     if note.is_empty() || note.contains(['\n', '\r']) {
         return Err("note must be one non-empty line");
+    }
+    if note.chars().any(char::is_control) {
+        return Err("note must not contain control characters");
+    }
+    if note.chars().count() > 500 {
+        return Err("note must be at most 500 characters");
     }
     if expires_at.is_some_and(|e| e <= now) {
         return Err("expires_at is in the past");
@@ -116,6 +128,27 @@ mod tests {
             }),
             ..Default::default()
         }
+    }
+
+    fn check(m: &str, n: &str) -> Result<(String, String), &'static str> {
+        validate(HoldOs::Apt, m, n, None, now())
+    }
+
+    #[test]
+    fn match_and_note_length_limits() {
+        assert!(check(&"a".repeat(200), "n").is_ok());
+        assert!(check(&"a".repeat(201), "n").is_err());
+        assert!(check("m", &"é".repeat(500)).is_ok());
+        assert!(check("m", &format!("  {}  ", "a".repeat(500))).is_ok());
+        assert!(check("m", &"a".repeat(501)).is_err());
+    }
+
+    #[test]
+    fn control_characters_are_refused() {
+        assert!(check("m", "a\x1b[31mb").is_err());
+        assert!(check("m", "a\tb").is_err());
+        assert!(check("m", "a\0b").is_err());
+        assert!(check("a\x1bb", "n").is_err());
     }
 
     fn now() -> DateTime<Utc> {

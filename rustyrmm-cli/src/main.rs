@@ -10,7 +10,7 @@ use rustyrmm_proto::common::v1::{Interpreter, RebootPolicy, UpdateResultStatus, 
 use rustyrmm_proto::operator::v1::*;
 use tonic::Status;
 
-use output::{bytes, details, parse_duration, parse_until, render_updates, time, Table};
+use output::{bytes, details, parse_duration, parse_until, render_updates, safe, time, Table};
 use session::{connect, server_url, Api, Saved};
 
 #[derive(Parser)]
@@ -1033,8 +1033,8 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                             os.as_str_name()
                                 .trim_start_matches("HOLD_OS_")
                                 .to_lowercase(),
-                            h.r#match,
-                            h.note,
+                            safe(&h.r#match),
+                            safe(&h.note),
                             time(h.expires_at.as_ref()),
                             h.created_by,
                             time(h.created_at.as_ref()),
