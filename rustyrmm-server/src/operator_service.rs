@@ -1139,9 +1139,14 @@ impl OperatorService for OperatorApi {
         let operator = authenticate(&self.pool, &req).await?;
         let id = parse_id(&req.into_inner().id, "id")?;
         let hold = self.hold(id).await?;
-        // Environment access covers the Hold's Endpoint too.
+        // Environment access covers the Hold's Endpoint too. A non-member gets the same
+        // NOT_FOUND as for an unknown id, so ids cannot be probed.
         self.require_environment(&operator, parse_id(&hold.environment_id, "environment_id")?)
-            .await?;
+            .await
+            .map_err(|e| match e.code() {
+                tonic::Code::PermissionDenied => Status::not_found("no such Hold"),
+                _ => e,
+            })?;
         sqlx::query("UPDATE holds SET ended_at = now() WHERE id = $1 AND ended_at IS NULL")
             .bind(id)
             .execute(&self.pool)
@@ -4656,7 +4661,7 @@ mod tests {
         let remove = |t: &str, id: &str| authed(RemoveHoldRequest { id: id.into() }, t);
         assert_eq!(
             code(client.remove_hold(remove(&bob, &e_hold.id)).await),
-            tonic::Code::PermissionDenied
+            tonic::Code::NotFound
         );
         assert_eq!(
             code(
