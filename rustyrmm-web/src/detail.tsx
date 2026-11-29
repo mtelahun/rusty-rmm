@@ -209,10 +209,10 @@ function InstallButton({ id, installed, failed }: { id: string; installed: () =>
       <button onClick={show}>Install</button>
       {open && (
         <form class="stack" onSubmit={submit}>
-          <label>
+          <label class="check">
             <input type="radio" name="selection" checked={!securityOnly} onChange={() => setSecurityOnly(false)} /> All pending Updates
           </label>
-          <label>
+          <label class="check">
             <input type="radio" name="selection" checked={securityOnly} onChange={() => setSecurityOnly(true)} /> Security Updates only
           </label>
           <p class="muted">The Endpoint will not be rebooted.</p>
