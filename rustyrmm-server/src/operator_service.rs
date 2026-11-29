@@ -18,6 +18,7 @@ use uuid::Uuid;
 
 use crate::auth::{self, authenticate, internal, Operator};
 use crate::commands::{self, DispatchError, NewCommand};
+use crate::holds::{self, matching_hold};
 use crate::operators::{self, AddOperatorError, SetAdminError, SetEmailError};
 use crate::pairing;
 use crate::sessions::{LiveError, Sessions};
@@ -914,17 +915,17 @@ impl OperatorService for OperatorApi {
         let operator = authenticate(&self.pool, &req).await?;
         let id = parse_id(&req.into_inner().endpoint_id, "endpoint_id")?;
         self.require_endpoint(&operator, id).await?;
-        let refreshed_at: Option<DateTime<Utc>> = sqlx::query_scalar::<_, Option<DateTime<Utc>>>(
-            "SELECT update_metadata_refreshed_at FROM endpoints WHERE id = $1",
+        let (refreshed_at, environment_id): (Option<DateTime<Utc>>, Uuid) = sqlx::query_as(
+            "SELECT update_metadata_refreshed_at, environment_id FROM endpoints WHERE id = $1",
         )
         .bind(id)
         .fetch_optional(&self.pool)
         .await
         .map_err(internal)?
         .ok_or_else(no_endpoint)?;
-        let rows: Vec<(String, Option<String>, String, Option<bool>, Option<String>, Option<String>, DateTime<Utc>)> =
+        let rows: Vec<(String, String, Option<String>, String, Option<bool>, Option<String>, Option<String>, DateTime<Utc>)> =
             sqlx::query_as(
-                "SELECT title, installed_version, new_version, security, severity, advisory_id, first_seen_at
+                "SELECT install_key, title, installed_version, new_version, security, severity, advisory_id, first_seen_at
                  FROM pending_updates WHERE endpoint_id = $1
                  ORDER BY security IS TRUE DESC, title, install_key",
             )
@@ -932,6 +933,8 @@ impl OperatorService for OperatorApi {
             .fetch_all(&self.pool)
             .await
             .map_err(internal)?;
+        let holds = self.holds_for(environment_id, Some(id), false).await?;
+        let now = Utc::now();
         Ok(Response::new(ListPendingUpdatesResponse {
             refreshed_at: refreshed_at.map(ts),
             known: refreshed_at.is_some(),
@@ -939,6 +942,7 @@ impl OperatorService for OperatorApi {
                 .into_iter()
                 .map(
                     |(
+                        install_key,
                         title,
                         installed_version,
                         new_version,
@@ -955,6 +959,7 @@ impl OperatorService for OperatorApi {
                             severity,
                             advisory_id,
                             first_seen_at: Some(ts(first)),
+                            hold: matching_hold(&holds, &install_key, now).cloned(),
                         }
                     },
                 )
@@ -1152,6 +1157,69 @@ impl OperatorService for OperatorApi {
             update_installs: rows.into_iter().map(update_install_from_row).collect(),
             next_page_token,
         }))
+    }
+
+    async fn create_hold(&self, req: Request<CreateHoldRequest>) -> Result<Response<Hold>, Status> {
+        let operator = authenticate(&self.pool, &req).await?;
+        let r = req.into_inner();
+        let (environment_id, endpoint_id) = self
+            .hold_scope(&operator, r.environment_id, r.endpoint_id)
+            .await?;
+        let now = Utc::now();
+        let expires_at = match r.expires_at {
+            Some(t) => Some(
+                from_ts(t).ok_or_else(|| Status::invalid_argument("expires_at is out of range"))?,
+            ),
+            None => None,
+        };
+        let os = HoldOs::try_from(r.os).unwrap_or(HoldOs::Unspecified);
+        let (pattern, note) = holds::validate(os, &r.r#match, &r.note, expires_at, now)
+            .map_err(Status::invalid_argument)?;
+        let id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO holds (id, environment_id, endpoint_id, os, match_pattern, note, expires_at, created_by)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+        )
+        .bind(id)
+        .bind(environment_id)
+        .bind(endpoint_id)
+        .bind(os as i32 as i16)
+        .bind(pattern)
+        .bind(note)
+        .bind(expires_at)
+        .bind(&operator.username)
+        .execute(&self.pool)
+        .await
+        .map_err(internal)?;
+        Ok(Response::new(self.hold(&operator, id).await?))
+    }
+
+    async fn list_holds(
+        &self,
+        req: Request<ListHoldsRequest>,
+    ) -> Result<Response<ListHoldsResponse>, Status> {
+        let operator = authenticate(&self.pool, &req).await?;
+        let r = req.into_inner();
+        let (environment_id, endpoint_id) = self
+            .hold_scope(&operator, r.environment_id, r.endpoint_id)
+            .await?;
+        Ok(Response::new(ListHoldsResponse {
+            holds: self
+                .holds_for(environment_id, endpoint_id, r.include_ended)
+                .await?,
+        }))
+    }
+
+    async fn remove_hold(&self, req: Request<RemoveHoldRequest>) -> Result<Response<Hold>, Status> {
+        let operator = authenticate(&self.pool, &req).await?;
+        let id = parse_id(&req.into_inner().id, "id")?;
+        self.hold(&operator, id).await?;
+        sqlx::query("UPDATE holds SET ended_at = now() WHERE id = $1 AND ended_at IS NULL")
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(internal)?;
+        Ok(Response::new(self.hold(&operator, id).await?))
     }
 
     async fn who_am_i(
@@ -1686,6 +1754,115 @@ fn no_endpoint() -> Status {
 
 fn from_ts(t: prost_types::Timestamp) -> Option<DateTime<Utc>> {
     DateTime::from_timestamp(t.seconds, u32::try_from(t.nanos).ok()?)
+}
+
+const HOLD_SELECT: &str = "SELECT id, environment_id, endpoint_id, os, match_pattern, note, expires_at, created_by, created_at, ended_at FROM holds";
+
+type HoldRow = (
+    Uuid,
+    Uuid,
+    Option<Uuid>,
+    i16,
+    String,
+    String,
+    Option<DateTime<Utc>>,
+    String,
+    DateTime<Utc>,
+    Option<DateTime<Utc>>,
+);
+
+fn hold_from_row(r: HoldRow) -> Hold {
+    Hold {
+        id: r.0.to_string(),
+        environment_id: r.1.to_string(),
+        endpoint_id: r.2.map(|e| e.to_string()),
+        os: i32::from(r.3),
+        r#match: r.4,
+        note: r.5,
+        expires_at: r.6.map(ts),
+        created_by: r.7,
+        created_at: Some(ts(r.8)),
+        ended_at: r.9.map(ts),
+    }
+}
+
+impl OperatorApi {
+    /// The Environment and optional Endpoint a Hold request names (exactly one is given), after
+    /// the access check.
+    async fn hold_scope(
+        &self,
+        operator: &Operator,
+        environment_id: Option<String>,
+        endpoint_id: Option<String>,
+    ) -> Result<(Uuid, Option<Uuid>), Status> {
+        match (environment_id, endpoint_id) {
+            (Some(env), None) => {
+                let env = parse_id(&env, "environment_id")?;
+                self.require_environment(operator, env).await?;
+                let exists: bool =
+                    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM environments WHERE id = $1)")
+                        .bind(env)
+                        .fetch_one(&self.pool)
+                        .await
+                        .map_err(internal)?;
+                if !exists {
+                    return Err(Status::not_found("no such Environment"));
+                }
+                Ok((env, None))
+            }
+            (None, Some(ep)) => {
+                let ep = parse_id(&ep, "endpoint_id")?;
+                self.require_endpoint(operator, ep).await?;
+                let env = sqlx::query_scalar("SELECT environment_id FROM endpoints WHERE id = $1")
+                    .bind(ep)
+                    .fetch_optional(&self.pool)
+                    .await
+                    .map_err(internal)?
+                    .ok_or_else(no_endpoint)?;
+                Ok((env, Some(ep)))
+            }
+            _ => Err(Status::invalid_argument(
+                "give exactly one of environment_id and endpoint_id",
+            )),
+        }
+    }
+
+    /// The Hold, if it is in one of the Operator's Environments (or they are an Admin).
+    async fn hold(&self, operator: &Operator, id: Uuid) -> Result<Hold, Status> {
+        sqlx::query_as::<_, HoldRow>(&format!(
+            "{HOLD_SELECT} WHERE id = $1 AND ($2 OR environment_id IN
+             (SELECT environment_id FROM environment_members WHERE operator_id = $3))"
+        ))
+        .bind(id)
+        .bind(operator.is_admin)
+        .bind(operator.id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(internal)?
+        .map(hold_from_row)
+        .ok_or_else(|| Status::not_found("no such Hold"))
+    }
+
+    /// The Environment's Holds, plus the Endpoint's own when given; oldest first.
+    async fn holds_for(
+        &self,
+        environment_id: Uuid,
+        endpoint_id: Option<Uuid>,
+        include_ended: bool,
+    ) -> Result<Vec<Hold>, Status> {
+        let rows = sqlx::query_as::<_, HoldRow>(&format!(
+            "{HOLD_SELECT} WHERE environment_id = $1 AND (endpoint_id IS NULL OR endpoint_id = $2)
+             AND ($3 OR (ended_at IS NULL AND (expires_at IS NULL OR expires_at > now())))
+             ORDER BY created_at, id"
+        ))
+        .bind(environment_id)
+        .bind(endpoint_id)
+        .bind(include_ended)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(internal)?;
+        Ok(rows.into_iter().map(hold_from_row).collect())
+    }
 }
 
 type TokenRow = (Uuid, Uuid, DateTime<Utc>, DateTime<Utc>, bool);
@@ -4617,5 +4794,291 @@ mod tests {
         .await
         .unwrap();
         assert_eq!((policies, audits), (0, 2));
+    }
+
+    // --- Holds ---
+
+    #[allow(clippy::too_many_arguments)]
+    async fn add_hold(
+        client: &mut OperatorServiceClient<Channel>,
+        token: &str,
+        env: Option<Uuid>,
+        ep: Option<Uuid>,
+        os: HoldOs,
+        pattern: &str,
+        note: &str,
+        expires_in: Option<i64>,
+    ) -> Result<Response<Hold>, Status> {
+        client
+            .create_hold(authed(
+                CreateHoldRequest {
+                    environment_id: env.map(|e| e.to_string()),
+                    endpoint_id: ep.map(|e| e.to_string()),
+                    os: os as i32,
+                    r#match: pattern.into(),
+                    note: note.into(),
+                    expires_at: expires_in.map(|s| ts(Utc::now() + chrono::Duration::seconds(s))),
+                },
+                token,
+            ))
+            .await
+    }
+
+    async fn holds_of(
+        client: &mut OperatorServiceClient<Channel>,
+        token: &str,
+        env: Option<Uuid>,
+        ep: Option<Uuid>,
+        include_ended: bool,
+    ) -> Result<Vec<Hold>, Status> {
+        Ok(client
+            .list_holds(authed(
+                ListHoldsRequest {
+                    environment_id: env.map(|e| e.to_string()),
+                    endpoint_id: ep.map(|e| e.to_string()),
+                    include_ended,
+                },
+                token,
+            ))
+            .await?
+            .into_inner()
+            .holds)
+    }
+
+    #[sqlx::test]
+    async fn holds_validate_inherit_expire_remove_and_are_access_controlled(pool: PgPool) {
+        let (mut client, pool) = start(pool).await;
+        let admin = login(&mut client, "admin", PASSWORD).await.unwrap();
+        add_user(&mut client, &admin, "bob").await;
+        let eps = env_and_endpoints(&pool, &["a", "b"]).await;
+        let (a, b) = (eps[0], eps[1]);
+        let env: Uuid = sqlx::query_scalar("SELECT environment_id FROM endpoints WHERE id = $1")
+            .bind(a)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let bob = login(&mut client, "bob", PASSWORD).await.unwrap();
+
+        // Non-members are denied create, list and remove.
+        assert_eq!(
+            code(
+                add_hold(
+                    &mut client,
+                    &bob,
+                    Some(env),
+                    None,
+                    HoldOs::Apt,
+                    "x",
+                    "n",
+                    None
+                )
+                .await
+            ),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            code(
+                holds_of(&mut client, &bob, Some(env), None, false)
+                    .await
+                    .map(Response::new)
+            ),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            code(
+                holds_of(&mut client, &bob, None, Some(a), false)
+                    .await
+                    .map(Response::new)
+            ),
+            tonic::Code::PermissionDenied
+        );
+
+        // Validation.
+        let bad = |os, m: &'static str, n: &'static str, exp, env, ep| (os, m, n, exp, env, ep);
+        for (os, m, n, exp, e, ep) in [
+            bad(HoldOs::Apt, "  ", "n", None, Some(env), None),
+            bad(HoldOs::Windows, "5034441", "n", None, Some(env), None),
+            bad(HoldOs::Windows, "KB", "n", None, Some(env), None),
+            bad(HoldOs::Apt, "x", "", None, Some(env), None),
+            bad(HoldOs::Apt, "x", "a\nb", None, Some(env), None),
+            bad(HoldOs::Apt, "x", "n", Some(-60), Some(env), None),
+            bad(HoldOs::Apt, "x", "n", None, Some(env), Some(a)),
+            bad(HoldOs::Apt, "x", "n", None, None, None),
+        ] {
+            assert_eq!(
+                code(add_hold(&mut client, &admin, e, ep, os, m, n, exp).await),
+                tonic::Code::InvalidArgument,
+                "{m:?} {n:?}"
+            );
+        }
+
+        // Inheritance: an Endpoint sees the Environment's Holds and its own, not a sibling's.
+        let e_hold = add_hold(
+            &mut client,
+            &admin,
+            Some(env),
+            None,
+            HoldOs::Apt,
+            " open* ",
+            " pin ",
+            None,
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(
+            (e_hold.r#match.as_str(), e_hold.note.as_str()),
+            ("open*", "pin")
+        );
+        assert_eq!(e_hold.created_by, "admin");
+        let a_hold = add_hold(
+            &mut client,
+            &admin,
+            None,
+            Some(a),
+            HoldOs::Windows,
+            "kb12",
+            "n",
+            Some(3600),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(a_hold.r#match, "KB12");
+        let on_a = holds_of(&mut client, &admin, None, Some(a), false)
+            .await
+            .unwrap();
+        assert_eq!(
+            on_a.iter()
+                .map(|h| h.endpoint_id.is_some())
+                .collect::<Vec<_>>(),
+            [false, true]
+        );
+        let on_b = holds_of(&mut client, &admin, None, Some(b), false)
+            .await
+            .unwrap();
+        assert_eq!(on_b.len(), 1);
+        assert!(on_b[0].endpoint_id.is_none());
+        assert_eq!(
+            holds_of(&mut client, &admin, Some(env), None, false)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Expired Holds drop out of the default list.
+        sqlx::query("UPDATE holds SET expires_at = now() - interval '1 minute' WHERE id = $1")
+            .bind(a_hold.id.parse::<Uuid>().unwrap())
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            holds_of(&mut client, &admin, None, Some(a), false)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            holds_of(&mut client, &admin, None, Some(a), true)
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+
+        // Removing keeps the row, is idempotent, and is refused to non-members.
+        let remove = |t: &str, id: &str| authed(RemoveHoldRequest { id: id.into() }, t);
+        assert_eq!(
+            code(client.remove_hold(remove(&bob, &e_hold.id)).await),
+            tonic::Code::NotFound
+        );
+        assert_eq!(
+            code(
+                client
+                    .remove_hold(remove(&admin, &Uuid::now_v7().to_string()))
+                    .await
+            ),
+            tonic::Code::NotFound
+        );
+        let removed = client
+            .remove_hold(remove(&admin, &e_hold.id))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(removed.ended_at.is_some());
+        let again = client
+            .remove_hold(remove(&admin, &e_hold.id))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(again.ended_at, removed.ended_at);
+        let ended: Option<DateTime<Utc>> =
+            sqlx::query_scalar("SELECT ended_at FROM holds WHERE id = $1")
+                .bind(e_hold.id.parse::<Uuid>().unwrap())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(ended.is_some());
+        assert!(holds_of(&mut client, &admin, Some(env), None, false)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[sqlx::test]
+    async fn pending_updates_carry_the_matching_hold(pool: PgPool) {
+        let (mut client, pool) = start(pool).await;
+        let admin = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let eps = env_and_endpoints(&pool, &["a"]).await;
+        let ep = eps[0];
+        let env: Uuid = sqlx::query_scalar("SELECT environment_id FROM endpoints WHERE id = $1")
+            .bind(ep)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        for key in ["openssl", "curl"] {
+            sqlx::query(
+                "INSERT INTO pending_updates (endpoint_id, install_key, title, new_version)
+                 VALUES ($1, $2, $2, '2')",
+            )
+            .bind(ep)
+            .bind(key)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        add_hold(
+            &mut client,
+            &admin,
+            Some(env),
+            None,
+            HoldOs::Apt,
+            "open*",
+            "pinned",
+            None,
+        )
+        .await
+        .unwrap();
+        let ask = |t: &str| {
+            authed(
+                ListPendingUpdatesRequest {
+                    endpoint_id: ep.to_string(),
+                },
+                t,
+            )
+        };
+        let updates = client
+            .list_pending_updates(ask(&admin))
+            .await
+            .unwrap()
+            .into_inner()
+            .updates;
+        let held: Vec<_> = updates
+            .iter()
+            .map(|u| (u.title.as_str(), u.hold.as_ref().map(|h| h.note.as_str())))
+            .collect();
+        assert_eq!(held, [("curl", None), ("openssl", Some("pinned"))]);
     }
 }

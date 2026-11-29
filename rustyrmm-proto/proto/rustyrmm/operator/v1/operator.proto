@@ -95,6 +95,14 @@ service OperatorService {
   rpc InstallUpdates(InstallUpdatesRequest) returns (UpdateInstallRecord);
   rpc GetUpdateInstall(GetUpdateInstallRequest) returns (UpdateInstallRecord);
   rpc ListUpdateInstalls(ListUpdateInstallsRequest) returns (ListUpdateInstallsResponse);
+
+  // Exactly one of environment_id and endpoint_id. INVALID_ARGUMENT for an empty glob, a
+  // Windows match that is not a KB number, an empty or multi-line note, or an expiry in the past.
+  rpc CreateHold(CreateHoldRequest) returns (Hold);
+  // For an Endpoint: its own Holds and its Environment's (Hold.endpoint_id unset).
+  rpc ListHolds(ListHoldsRequest) returns (ListHoldsResponse);
+  // Keeps the row and sets ended_at; removing an ended Hold returns it unchanged.
+  rpc RemoveHold(RemoveHoldRequest) returns (Hold);
 }
 
 // --- Operators ---
@@ -472,6 +480,8 @@ message PendingUpdate {
   optional string severity = 5;
   optional string advisory_id = 6;
   google.protobuf.Timestamp first_seen_at = 7;
+  // The active Hold that matches this Update, if any.
+  optional Hold hold = 8;
 }
 
 message GetProcessListRequest {
@@ -596,4 +606,52 @@ message ListUpdateInstallsRequest {
 message ListUpdateInstallsResponse {
   repeated UpdateInstallRecord update_installs = 1;
   string next_page_token = 2;
+}
+
+// --- Holds ---
+
+enum HoldOs {
+  HOLD_OS_UNSPECIFIED = 0;
+  HOLD_OS_APT = 1;
+  HOLD_OS_DNF = 2;
+  HOLD_OS_WINDOWS = 3;
+}
+
+message Hold {
+  string id = 1;
+  string environment_id = 2;
+  // Unset for a Hold on the whole Environment.
+  optional string endpoint_id = 3;
+  HoldOs os = 4;
+  // A glob (apt, dnf) or a KB number (windows).
+  string match = 5;
+  string note = 6;
+  optional google.protobuf.Timestamp expires_at = 7;
+  string created_by = 8;
+  google.protobuf.Timestamp created_at = 9;
+  optional google.protobuf.Timestamp ended_at = 10;
+}
+
+message CreateHoldRequest {
+  optional string environment_id = 1;
+  optional string endpoint_id = 2;
+  HoldOs os = 3;
+  string match = 4;
+  string note = 5;
+  optional google.protobuf.Timestamp expires_at = 6;
+}
+
+message ListHoldsRequest {
+  optional string environment_id = 1;
+  optional string endpoint_id = 2;
+  // Also return removed and expired Holds.
+  bool include_ended = 3;
+}
+
+message ListHoldsResponse {
+  repeated Hold holds = 1;
+}
+
+message RemoveHoldRequest {
+  string id = 1;
 }

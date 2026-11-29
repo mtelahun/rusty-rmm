@@ -100,7 +100,14 @@ pub fn time(ts: Option<&prost_types::Timestamp>) -> String {
 /// The pending Updates as a refresh line and a table; JSON is the table rows alone.
 pub fn render_updates(r: &ListPendingUpdatesResponse, json: bool) -> String {
     let dash = |s: Option<&String>| s.cloned().unwrap_or_else(|| "-".into());
-    let mut t = Table::new(&["title", "versions", "severity", "advisory", "first seen"]);
+    let mut t = Table::new(&[
+        "title",
+        "versions",
+        "severity",
+        "advisory",
+        "first seen",
+        "held",
+    ]);
     for u in &r.updates {
         let security = if u.security == Some(true) {
             " (security)"
@@ -117,6 +124,9 @@ pub fn render_updates(r: &ListPendingUpdatesResponse, json: bool) -> String {
             dash(u.severity.as_ref()),
             dash(u.advisory_id.as_ref()),
             time(u.first_seen_at.as_ref()),
+            u.hold
+                .as_ref()
+                .map_or("-".into(), |h| format!("held by {}: {}", h.r#match, h.note)),
         ]);
     }
     if json {
@@ -131,6 +141,16 @@ pub fn render_updates(r: &ListPendingUpdatesResponse, json: bool) -> String {
         return format!("{refreshed}\nNo pending Updates");
     }
     format!("{refreshed}\n{}", t.render(false))
+}
+
+/// "YYYY-MM-DD" (the end of that day, UTC) or an RFC 3339 time.
+pub fn parse_until(s: &str) -> anyhow::Result<chrono::DateTime<chrono::Utc>> {
+    if let Ok(d) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
+        return Ok(d.and_hms_opt(23, 59, 59).expect("valid time").and_utc());
+    }
+    Ok(chrono::DateTime::parse_from_rfc3339(s)
+        .map_err(|_| anyhow::anyhow!("invalid time {s:?}; use YYYY-MM-DD or RFC 3339"))?
+        .to_utc())
 }
 
 /// "7d", "12h", "30m", "45s".
@@ -152,6 +172,21 @@ pub fn parse_duration(s: &str) -> anyhow::Result<chrono::Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn until_is_a_day_or_a_time() {
+        assert_eq!(
+            parse_until("2030-01-02").unwrap().to_rfc3339(),
+            "2030-01-02T23:59:59+00:00"
+        );
+        assert_eq!(
+            parse_until("2030-01-02T03:04:05+02:00")
+                .unwrap()
+                .to_rfc3339(),
+            "2030-01-02T01:04:05+00:00"
+        );
+        assert!(parse_until("soon").is_err());
+    }
 
     #[test]
     fn table_aligns_and_json_uses_the_headers() {
@@ -179,6 +214,11 @@ mod tests {
                     severity: Some("high".into()),
                     advisory_id: Some("KB1".into()),
                     first_seen_at: at(1_767_225_600),
+                    hold: Some(rustyrmm_proto::operator::v1::Hold {
+                        r#match: "kern*".into(),
+                        note: "pinned".into(),
+                        ..Default::default()
+                    }),
                 },
                 PendingUpdate {
                     title: "Editor".into(),
@@ -191,9 +231,9 @@ mod tests {
         assert_eq!(
             render_updates(&r, false),
             "Update lists refreshed 2026-01-02 03:04:05Z\n\
-             title              versions    severity  advisory  first seen\n\
-             Kernel (security)  1.0 -> 1.1  high      KB1       2026-01-01 00:00:00Z\n\
-             Editor             - -> 2      -         -         2026-01-01 00:00:00Z"
+             title              versions    severity  advisory  first seen            held\n\
+             Kernel (security)  1.0 -> 1.1  high      KB1       2026-01-01 00:00:00Z  held by kern*: pinned\n\
+             Editor             - -> 2      -         -         2026-01-01 00:00:00Z  -"
         );
         let json: Value = serde_json::from_str(&render_updates(&r, true)).unwrap();
         assert_eq!(json[0]["title"], "Kernel (security)");
