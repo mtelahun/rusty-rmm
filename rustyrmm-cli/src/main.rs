@@ -41,6 +41,7 @@ enum Cmd {
     /// End the saved session.
     Logout,
     /// Environments.
+    #[command(alias = "environments")]
     Env {
         #[command(subcommand)]
         command: EnvCmd,
@@ -121,6 +122,95 @@ enum EnvCmd {
         #[command(subcommand)]
         command: MemberCmd,
     },
+    /// The Environment's Update policy: when Updates may be installed.
+    Policy {
+        #[command(subcommand)]
+        command: PolicyCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum PolicyCmd {
+    Show {
+        /// Environment name or id.
+        environment: String,
+    },
+    /// Replace the policy. It is saved enabled unless --off.
+    Set {
+        /// Environment name or id.
+        environment: String,
+        /// Comma-separated weekdays, e.g. mon,wed,fri.
+        #[arg(long, value_parser = parse_days)]
+        days: Days,
+        /// Window start, HH:MM in each Endpoint's local time.
+        #[arg(long, value_parser = parse_start)]
+        start: String,
+        /// Window length in hours.
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=8))]
+        length: u32,
+        /// Only security Updates.
+        #[arg(long)]
+        security: bool,
+        #[arg(long, value_parser = ["never", "if-required"], default_value = "if-required")]
+        reboot: String,
+        /// Save the policy disabled.
+        #[arg(long)]
+        off: bool,
+        /// IANA timezone for Endpoints that report none (default: keep the stored one).
+        #[arg(long)]
+        timezone: Option<String>,
+    },
+}
+
+#[derive(Clone)]
+struct Days(Vec<u32>);
+
+const WEEKDAYS: [&str; 7] = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+
+fn parse_days(s: &str) -> Result<Days, String> {
+    s.split(',')
+        .map(|d| {
+            let d = d.trim().to_lowercase();
+            WEEKDAYS
+                .iter()
+                .position(|w| *w == d)
+                .map(|i| i as u32 + 1)
+                .ok_or_else(|| format!("unknown day {d:?}; use mon,tue,wed,thu,fri,sat,sun"))
+        })
+        .collect::<Result<_, _>>()
+        .map(Days)
+}
+
+fn parse_start(s: &str) -> Result<String, String> {
+    chrono::NaiveTime::parse_from_str(s, "%H:%M")
+        .ok()
+        .filter(|_| s.len() == 5)
+        .map(|_| s.to_owned())
+        .ok_or_else(|| format!("invalid start {s:?}; use HH:MM"))
+}
+
+fn render_policy(p: &UpdatePolicy, json: bool) -> String {
+    let days: Vec<&str> = p.days.iter().map(|d| WEEKDAYS[*d as usize - 1]).collect();
+    let selection = match UpdateSelection::try_from(p.selection) {
+        Ok(UpdateSelection::Security) => "security",
+        _ => "all",
+    };
+    let reboot = match UpdateRebootPolicy::try_from(p.reboot) {
+        Ok(UpdateRebootPolicy::Never) => "never",
+        _ => "if-required",
+    };
+    details(
+        &[
+            ("enabled", p.enabled.to_string()),
+            ("days", days.join(",")),
+            ("start", p.start_time.clone()),
+            ("length_hours", p.length_hours.to_string()),
+            ("selection", selection.into()),
+            ("reboot", reboot.into()),
+            ("timezone", p.timezone.clone()),
+        ],
+        json,
+    )
 }
 
 #[derive(Subcommand)]
@@ -400,6 +490,60 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                         details(&[("name", e.name), ("id", e.id), ("owner", e.owner)], json)
                     );
                 }
+                EnvCmd::Policy { command } => match command {
+                    PolicyCmd::Show { environment } => {
+                        let environment_id = environment_id(&mut api, &environment).await?;
+                        let req = api.req(GetUpdatePolicyRequest { environment_id });
+                        let p = api.client.get_update_policy(req).await.map_err(status)?;
+                        println!("{}", render_policy(&p.into_inner(), json));
+                    }
+                    PolicyCmd::Set {
+                        environment,
+                        days,
+                        start,
+                        length,
+                        security,
+                        reboot,
+                        off,
+                        timezone,
+                    } => {
+                        let environment_id = environment_id(&mut api, &environment).await?;
+                        let timezone = match timezone {
+                            Some(tz) => tz,
+                            None => {
+                                let req = api.req(GetUpdatePolicyRequest {
+                                    environment_id: environment_id.clone(),
+                                });
+                                let p = api.client.get_update_policy(req).await.map_err(status)?;
+                                p.into_inner().timezone
+                            }
+                        };
+                        let selection = if security {
+                            UpdateSelection::Security
+                        } else {
+                            UpdateSelection::All
+                        };
+                        let reboot = if reboot == "never" {
+                            UpdateRebootPolicy::Never
+                        } else {
+                            UpdateRebootPolicy::IfRequired
+                        };
+                        let req = api.req(SetUpdatePolicyRequest {
+                            environment_id,
+                            policy: Some(UpdatePolicy {
+                                enabled: !off,
+                                days: days.0,
+                                start_time: start,
+                                length_hours: length,
+                                selection: selection.into(),
+                                reboot: reboot.into(),
+                                timezone,
+                            }),
+                        });
+                        let p = api.client.set_update_policy(req).await.map_err(status)?;
+                        println!("{}", render_policy(&p.into_inner(), json));
+                    }
+                },
                 EnvCmd::Member { command } => {
                     let (add, environment, username) = match command {
                         MemberCmd::Add {
@@ -1354,5 +1498,36 @@ fn password(from_stdin: bool, label: &str) -> anyhow::Result<String> {
         Ok(s.trim_end_matches(['\r', '\n']).to_owned())
     } else {
         Ok(rpassword::prompt_password(label)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn policy_arguments() {
+        assert_eq!(parse_days("mon,wed,FRI").unwrap().0, [1, 3, 5]);
+        assert!(parse_days("mon,funday").is_err());
+        assert!(parse_start("02:30").is_ok());
+        assert!(parse_start("25:00").is_err());
+        assert!(parse_start("2:30").is_err());
+        let try_set = |len: &str| {
+            Cli::try_parse_from([
+                "rustyrmm",
+                "environments",
+                "policy",
+                "set",
+                "e",
+                "--days",
+                "mon",
+                "--start",
+                "01:00",
+                "--length",
+                len,
+            ])
+        };
+        assert!(try_set("8").is_ok());
+        assert!(try_set("9").is_err());
     }
 }

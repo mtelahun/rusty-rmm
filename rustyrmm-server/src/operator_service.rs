@@ -23,6 +23,7 @@ use crate::operators::{self, AddOperatorError, SetAdminError, SetEmailError};
 use crate::pairing;
 use crate::sessions::{LiveError, Sessions};
 use crate::update_installs::{self, NewUpdateInstall, RequestError};
+use crate::update_window;
 
 pub const DEFAULT_PAIRING_TOKEN_TTL: chrono::Duration = chrono::Duration::days(7);
 const DEFAULT_PAGE_SIZE: u32 = 100;
@@ -168,6 +169,80 @@ impl OperatorService for OperatorApi {
             .await
             .map_err(internal)?;
         Ok(Response::new(environment(row)))
+    }
+
+    async fn get_update_policy(
+        &self,
+        req: Request<GetUpdatePolicyRequest>,
+    ) -> Result<Response<UpdatePolicy>, Status> {
+        let operator = authenticate(&self.pool, &req).await?;
+        let id = parse_id(&req.into_inner().environment_id, "environment_id")?;
+        self.require_environment(&operator, id).await?;
+        // Admins pass require_environment for any id, so check existence here.
+        sqlx::query_scalar::<_, Uuid>("SELECT id FROM environments WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(internal)?
+            .ok_or_else(|| Status::not_found("no such Environment"))?;
+        Ok(Response::new(
+            load_update_policy(&self.pool, id).await.map_err(internal)?,
+        ))
+    }
+
+    async fn set_update_policy(
+        &self,
+        req: Request<SetUpdatePolicyRequest>,
+    ) -> Result<Response<UpdatePolicy>, Status> {
+        let operator = authenticate(&self.pool, &req).await?;
+        let req = req.into_inner();
+        let id = parse_id(&req.environment_id, "environment_id")?;
+        self.require_environment(&operator, id).await?;
+        let policy = req
+            .policy
+            .ok_or_else(|| Status::invalid_argument("policy is required"))?;
+        let start = validate_update_policy(&policy)?;
+        let mut tx = self.pool.begin().await.map_err(internal)?;
+        // The row lock serialises concurrent writers so the audit's old policy is right.
+        sqlx::query("SELECT id FROM environments WHERE id = $1 FOR UPDATE")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(internal)?
+            .ok_or_else(|| Status::not_found("no such Environment"))?;
+        let old = load_update_policy(&mut *tx, id).await.map_err(internal)?;
+        sqlx::query(
+            "INSERT INTO update_policies
+                 (environment_id, enabled, days, start_time, length_hours, selection, reboot, timezone)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+             ON CONFLICT (environment_id) DO UPDATE SET
+                 enabled = $2, days = $3, start_time = $4, length_hours = $5,
+                 selection = $6, reboot = $7, timezone = $8",
+        )
+        .bind(id)
+        .bind(policy.enabled)
+        .bind(policy.days.iter().map(|d| *d as i16).collect::<Vec<_>>())
+        .bind(start)
+        .bind(policy.length_hours as i16)
+        .bind(policy.selection as i16)
+        .bind(policy.reboot as i16)
+        .bind(&policy.timezone)
+        .execute(&mut *tx)
+        .await
+        .map_err(internal)?;
+        sqlx::query(
+            "INSERT INTO update_policy_audit (environment_id, operator_username, old_policy, new_policy)
+             VALUES ($1, $2, $3, $4)",
+        )
+        .bind(id)
+        .bind(&operator.username)
+        .bind(update_policy_json(&old))
+        .bind(update_policy_json(&policy))
+        .execute(&mut *tx)
+        .await
+        .map_err(internal)?;
+        tx.commit().await.map_err(internal)?;
+        Ok(Response::new(policy))
     }
 
     async fn set_environment_alert_settings(
@@ -1321,6 +1396,82 @@ fn environment(
             })
             .collect(),
     }
+}
+
+/// Checks an Update policy and returns its start time.
+fn validate_update_policy(p: &UpdatePolicy) -> Result<chrono::NaiveTime, Status> {
+    let bad = Status::invalid_argument;
+    let start = update_window::parse_start_time(&p.start_time)
+        .ok_or_else(|| bad("start time must be HH:MM"))?;
+    if !(1..=8).contains(&p.length_hours) {
+        return Err(bad("window length must be 1 to 8 hours"));
+    }
+    let mut seen = [false; 8];
+    for &d in &p.days {
+        if !(1..=7).contains(&d) || std::mem::replace(&mut seen[d as usize], true) {
+            return Err(bad(
+                "days must be distinct weekdays 1 (Monday) to 7 (Sunday)",
+            ));
+        }
+    }
+    if p.enabled && p.days.is_empty() {
+        return Err(bad("an enabled policy needs at least one day"));
+    }
+    if UpdateSelection::try_from(p.selection).map_or(true, |s| s == UpdateSelection::Unspecified) {
+        return Err(bad("selection must be set"));
+    }
+    if UpdateRebootPolicy::try_from(p.reboot).map_or(true, |r| r == UpdateRebootPolicy::Unspecified)
+    {
+        return Err(bad("reboot must be set"));
+    }
+    if p.timezone.parse::<chrono_tz::Tz>().is_err() {
+        return Err(bad("timezone must be an IANA name"));
+    }
+    Ok(start)
+}
+
+fn update_policy_json(p: &UpdatePolicy) -> serde_json::Value {
+    serde_json::json!({
+        "enabled": p.enabled, "days": p.days, "start_time": p.start_time,
+        "length_hours": p.length_hours, "selection": p.selection, "reboot": p.reboot,
+        "timezone": p.timezone,
+    })
+}
+
+type UpdatePolicyRow = (bool, Vec<i16>, chrono::NaiveTime, i16, i16, i16, String);
+
+/// The stored policy, or the defaults when the Environment has none.
+async fn load_update_policy<'e>(
+    db: impl sqlx::PgExecutor<'e>,
+    id: Uuid,
+) -> Result<UpdatePolicy, sqlx::Error> {
+    let row: Option<UpdatePolicyRow> = sqlx::query_as(
+        "SELECT enabled, days, start_time, length_hours, selection, reboot, timezone
+         FROM update_policies WHERE environment_id = $1",
+    )
+    .bind(id)
+    .fetch_optional(db)
+    .await?;
+    Ok(match row {
+        Some((enabled, days, start, hours, selection, reboot, timezone)) => UpdatePolicy {
+            enabled,
+            days: days.into_iter().map(|d| d as u32).collect(),
+            start_time: start.format("%H:%M").to_string(),
+            length_hours: hours as u32,
+            selection: selection.into(),
+            reboot: reboot.into(),
+            timezone,
+        },
+        None => UpdatePolicy {
+            enabled: false,
+            days: Vec::new(),
+            start_time: "00:00".into(),
+            length_hours: 1,
+            selection: UpdateSelection::All.into(),
+            reboot: UpdateRebootPolicy::IfRequired.into(),
+            timezone: "UTC".into(),
+        },
+    })
 }
 
 /// An offline threshold is 5 minutes to 30 days.
@@ -4532,6 +4683,188 @@ mod tests {
             .into_inner()
             .alerts;
         assert_eq!(resolved[0].last_action.as_deref(), Some("done"));
+    }
+
+    #[sqlx::test]
+    async fn update_policy_is_stored_validated_audited_and_access_controlled(pool: PgPool) {
+        let (mut client, pool) = start(pool).await;
+        let admin = login(&mut client, "admin", PASSWORD).await.unwrap();
+        for u in ["bob", "carol"] {
+            add_user(&mut client, &admin, u).await;
+        }
+        let bob = login(&mut client, "bob", PASSWORD).await.unwrap();
+        let carol = login(&mut client, "carol", PASSWORD).await.unwrap();
+        let ep = env_and_endpoints(&pool, &["h"]).await[0];
+        let env: Uuid = sqlx::query_scalar("SELECT environment_id FROM endpoints WHERE id = $1")
+            .bind(ep)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        client
+            .add_environment_member(authed(
+                EnvironmentMemberRequest {
+                    environment_id: env.to_string(),
+                    username: "bob".into(),
+                },
+                &admin,
+            ))
+            .await
+            .unwrap();
+        let get = |token: &str, id: Uuid| {
+            authed(
+                GetUpdatePolicyRequest {
+                    environment_id: id.to_string(),
+                },
+                token,
+            )
+        };
+        let good = UpdatePolicy {
+            enabled: true,
+            days: vec![1, 3, 5],
+            start_time: "02:30".into(),
+            length_hours: 4,
+            selection: UpdateSelection::Security.into(),
+            reboot: UpdateRebootPolicy::Never.into(),
+            timezone: "Europe/Berlin".into(),
+        };
+        let set = |token: &str, id: Uuid, policy: UpdatePolicy| {
+            authed(
+                SetUpdatePolicyRequest {
+                    environment_id: id.to_string(),
+                    policy: Some(policy),
+                },
+                token,
+            )
+        };
+
+        // Never configured: the defaults.
+        let p = client
+            .get_update_policy(get(&bob, env))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!p.enabled && p.days.is_empty());
+        assert_eq!(p.selection, UpdateSelection::All as i32);
+        assert_eq!(p.reboot, UpdateRebootPolicy::IfRequired as i32);
+        assert_eq!(p.timezone, "UTC");
+        assert!((1..=8).contains(&p.length_hours));
+
+        // Rejections store nothing.
+        let with = |f: &dyn Fn(&mut UpdatePolicy)| {
+            let mut p = good.clone();
+            f(&mut p);
+            p
+        };
+        for bad in [
+            with(&|p| p.length_hours = 0),
+            with(&|p| p.length_hours = 9),
+            with(&|p| p.start_time = "25:00".into()),
+            with(&|p| p.days.clear()),
+            with(&|p| p.days = vec![1, 1]),
+            with(&|p| p.days = vec![8]),
+            with(&|p| p.timezone = "Mars/Base".into()),
+            with(&|p| p.selection = 0),
+            with(&|p| p.reboot = 0),
+        ] {
+            assert_eq!(
+                code(client.set_update_policy(set(&bob, env, bad)).await),
+                tonic::Code::InvalidArgument
+            );
+        }
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM update_policies")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, 0);
+
+        // A member sets and reads it back, then disables it keeping the days.
+        let got = client
+            .set_update_policy(set(&bob, env, good.clone()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(got, good);
+        assert_eq!(
+            client
+                .get_update_policy(get(&bob, env))
+                .await
+                .unwrap()
+                .into_inner(),
+            good
+        );
+        let off = with(&|p| p.enabled = false);
+        client
+            .set_update_policy(set(&bob, env, off.clone()))
+            .await
+            .unwrap();
+        assert_eq!(
+            client
+                .get_update_policy(get(&admin, env))
+                .await
+                .unwrap()
+                .into_inner(),
+            off
+        );
+
+        // Each change is audited.
+        let audit: Vec<(String, Uuid, serde_json::Value, serde_json::Value)> = sqlx::query_as(
+            "SELECT operator_username, environment_id, old_policy, new_policy
+             FROM update_policy_audit ORDER BY id",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(audit.len(), 2);
+        assert_eq!((audit[0].0.as_str(), audit[0].1), ("bob", env));
+        assert_eq!(audit[0].2["enabled"], false);
+        assert_eq!(audit[0].3["start_time"], "02:30");
+        assert_eq!(audit[1].2["enabled"], true);
+        assert_eq!(audit[1].3["enabled"], false);
+
+        // Access control.
+        assert_eq!(
+            code(client.get_update_policy(get(&carol, env)).await),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            code(
+                client
+                    .set_update_policy(set(&carol, env, good.clone()))
+                    .await
+            ),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            code(client.get_update_policy(get(&admin, Uuid::now_v7())).await),
+            tonic::Code::NotFound
+        );
+        assert_eq!(
+            code(
+                client
+                    .set_update_policy(set(&admin, Uuid::now_v7(), good))
+                    .await
+            ),
+            tonic::Code::NotFound
+        );
+
+        // The policy goes with the Environment; the audit stays.
+        sqlx::query("DELETE FROM endpoints WHERE id = $1")
+            .bind(ep)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM environments WHERE id = $1")
+            .bind(env)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let (policies, audits): (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM update_policies), (SELECT count(*) FROM update_policy_audit)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!((policies, audits), (0, 2));
     }
 
     // --- Holds ---

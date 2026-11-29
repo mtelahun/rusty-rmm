@@ -45,6 +45,14 @@ service OperatorService {
   // recipients must be Operators with access to the Environment (INVALID_ARGUMENT otherwise).
   rpc SetEnvironmentAlertSettings(SetEnvironmentAlertSettingsRequest) returns (Environment);
 
+  // The Environment's Update policy; one never configured reads as the defaults (disabled).
+  // NOT_FOUND (unknown id), PERMISSION_DENIED (not a member).
+  rpc GetUpdatePolicy(GetUpdatePolicyRequest) returns (UpdatePolicy);
+  // Replaces the Update policy; any Operator with access to the Environment. NOT_FOUND,
+  // PERMISSION_DENIED, INVALID_ARGUMENT (length not 1..=8, bad start time, bad or duplicate
+  // day, no days when enabled, unspecified selection or reboot, unknown timezone).
+  rpc SetUpdatePolicy(SetUpdatePolicyRequest) returns (UpdatePolicy);
+
   rpc ListEndpoints(ListEndpointsRequest) returns (ListEndpointsResponse);
   rpc GetEndpoint(GetEndpointRequest) returns (Endpoint);
   rpc RevokeEndpoint(RevokeEndpointRequest) returns (RevokeEndpointResponse);
@@ -190,6 +198,35 @@ message SetEnvironmentAlertSettingsRequest {
   string environment_id = 1;
   uint32 offline_threshold_minutes = 2;
   repeated AlertRecipient alert_recipients = 3;
+}
+
+enum UpdateRebootPolicy {
+  UPDATE_REBOOT_POLICY_UNSPECIFIED = 0;
+  UPDATE_REBOOT_POLICY_NEVER = 1;
+  UPDATE_REBOOT_POLICY_IF_REQUIRED = 2;
+}
+
+message UpdatePolicy {
+  bool enabled = 1;
+  // ISO weekdays, 1 = Monday .. 7 = Sunday.
+  repeated uint32 days = 2;
+  // Local `HH:MM` in the Endpoint's timezone.
+  string start_time = 3;
+  // Window length in whole hours, 1..=8.
+  uint32 length_hours = 4;
+  rustyrmm.common.v1.UpdateSelection selection = 5;
+  UpdateRebootPolicy reboot = 6;
+  // IANA name, used for Endpoints that report no valid timezone.
+  string timezone = 7;
+}
+
+message GetUpdatePolicyRequest {
+  string environment_id = 1;
+}
+
+message SetUpdatePolicyRequest {
+  string environment_id = 1;
+  UpdatePolicy policy = 2;
 }
 
 message CreateEnvironmentRequest {
