@@ -6,6 +6,7 @@ pub mod ca;
 pub mod commands;
 pub mod db;
 pub mod email;
+pub mod holds;
 pub mod ingest;
 pub mod jobs;
 pub mod operator_service;
