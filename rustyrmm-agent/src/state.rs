@@ -78,12 +78,207 @@ impl Paired {
     }
 }
 
-/// Writes a file readable only by its owner (root, as the Agent runs as a service).
-// shortcut: on Windows this relies on ProgramData's default ACLs; tighten in Task: Agent service install.
+// Well-known SIDs (locale-independent): LocalSystem and Administrators.
+pub const SYSTEM_SID: &str = "S-1-5-18";
+pub const ADMINS_SID: &str = "S-1-5-32-544";
+
+/// The commands that restrict `dir` on Windows, in order: Administrators owns it and everything
+/// in it, `dir` gets a protected DACL of only SYSTEM and Administrators, then (if `dir` has
+/// children) they are reset to inherit just that. The DACL is set before the reset so the
+/// children never inherit from the parent (e.g. ProgramData).
+pub fn restrict_dir_commands(dir: &Path, has_children: bool) -> Vec<(&'static str, Vec<String>)> {
+    let path = dir.display().to_string();
+    let owner = format!("*{ADMINS_SID}");
+    let sddl = format!("D:PAI(A;OICI;FA;;;{SYSTEM_SID})(A;OICI;FA;;;{ADMINS_SID})");
+    let script = format!(
+        "$ErrorActionPreference = 'Stop'; $p = '{}'; $a = Get-Acl -LiteralPath $p; \
+         $a.SetSecurityDescriptorSddlForm('{sddl}', 'Access'); Set-Acl -LiteralPath $p -AclObject $a",
+        path.replace('\'', "''")
+    );
+    let mut cmds = vec![
+        (
+            "icacls",
+            vec![
+                path.clone(),
+                "/setowner".into(),
+                owner,
+                "/T".into(),
+                "/Q".into(),
+            ],
+        ),
+        (
+            "powershell",
+            vec![
+                "-NoProfile".into(),
+                "-NonInteractive".into(),
+                "-Command".into(),
+                script,
+            ],
+        ),
+    ];
+    if has_children {
+        let children = dir.join("*").display().to_string();
+        cmds.push((
+            "icacls",
+            vec![children, "/reset".into(), "/T".into(), "/Q".into()],
+        ));
+    }
+    cmds
+}
+
+/// Restricts `dir` (created if missing) to SYSTEM and Administrators on Windows, before it holds
+/// the key. Does nothing elsewhere: files in it are written owner-only on Unix.
+pub fn restrict_dir(dir: &Path) -> anyhow::Result<()> {
+    if !cfg!(windows) {
+        return Ok(());
+    }
+    fs::create_dir_all(dir)?;
+    let has_children = fs::read_dir(dir)?.next().is_some();
+    for (program, args) in restrict_dir_commands(dir, has_children) {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        crate::service::run_cmd(program, &args)?;
+    }
+    Ok(())
+}
+
+/// Writes a file readable only by its owner (root, as the Agent runs as a service). On Windows
+/// the state directory was already restricted by `restrict_dir` before the key is written.
 fn write_private(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     let mut opts = fs::OpenOptions::new();
     opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
     opts.open(path)?.write_all(contents)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restrict_dir_commands_own_lock_down_and_reset() {
+        let dir = Path::new(r"C:\Data\Rusty's RMM");
+        let cmds = restrict_dir_commands(dir, true);
+        let owner = (
+            "icacls",
+            vec![
+                dir.display().to_string(),
+                "/setowner".into(),
+                "*S-1-5-32-544".into(),
+                "/T".into(),
+                "/Q".into(),
+            ],
+        );
+        let script = format!(
+            "$ErrorActionPreference = 'Stop'; $p = '{}'; $a = Get-Acl -LiteralPath $p; \
+             $a.SetSecurityDescriptorSddlForm('D:PAI(A;OICI;FA;;;S-1-5-18)(A;OICI;FA;;;S-1-5-32-544)', 'Access'); \
+             Set-Acl -LiteralPath $p -AclObject $a",
+            r"C:\Data\Rusty''s RMM"
+        );
+        let dacl = (
+            "powershell",
+            vec![
+                "-NoProfile".into(),
+                "-NonInteractive".into(),
+                "-Command".into(),
+                script,
+            ],
+        );
+        let reset = (
+            "icacls",
+            vec![
+                dir.join("*").display().to_string(),
+                "/reset".into(),
+                "/T".into(),
+                "/Q".into(),
+            ],
+        );
+        assert_eq!(cmds, vec![owner.clone(), dacl.clone(), reset]);
+        // An empty directory has nothing to reset (and `icacls <dir>\*` would fail on it).
+        assert_eq!(restrict_dir_commands(dir, false), vec![owner, dacl]);
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn restrict_dir_does_nothing_off_windows() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("state");
+        restrict_dir(&missing).unwrap();
+        assert!(!missing.exists());
+    }
+
+    #[cfg(windows)]
+    fn sddl(path: &Path) -> String {
+        let script = format!(
+            "(Get-Acl -LiteralPath '{}').Sddl",
+            path.display().to_string().replace('\'', "''")
+        );
+        let out = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
+
+    /// Asserts owner BA, a DACL that is protected only if `protected`, and SY/BA-only ACEs.
+    #[cfg(windows)]
+    fn assert_restricted(path: &Path, protected: bool) {
+        let sddl = sddl(path);
+        assert!(sddl.starts_with("O:BA"), "{}: {sddl}", path.display());
+        let dacl = &sddl[sddl.find("D:").expect("no DACL") + 2..];
+        let dacl = &dacl[..dacl.find("S:").unwrap_or(dacl.len())];
+        let flags = &dacl[..dacl.find('(').unwrap_or(dacl.len())];
+        assert_eq!(flags.contains('P'), protected, "{}: {sddl}", path.display());
+        let aces: Vec<&str> = dacl.trim_matches(['(', ')']).split(")(").collect();
+        assert!(!aces.is_empty(), "{}: {sddl}", path.display());
+        for ace in aces {
+            let sid = ace.rsplit(';').next().unwrap();
+            assert!(sid == "SY" || sid == "BA", "{}: {sddl}", path.display());
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn restrict_dir_locks_down_a_fresh_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("state");
+        restrict_dir(&dir).unwrap();
+        assert_restricted(&dir, true);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn restrict_dir_locks_down_an_existing_directory_and_its_contents() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("state");
+        let commands = dir.join("commands");
+        fs::create_dir_all(&commands).unwrap();
+        fs::write(dir.join("agent.key"), "key").unwrap();
+        fs::write(commands.join("script.ps1"), "echo hi").unwrap();
+        crate::service::run_cmd(
+            "icacls",
+            &[
+                &dir.display().to_string(),
+                "/grant",
+                "*S-1-5-32-545:(OI)(CI)F",
+            ],
+        )
+        .unwrap();
+
+        restrict_dir(&dir).unwrap();
+
+        assert_restricted(&dir, true);
+        for child in [
+            dir.join("agent.key"),
+            commands.clone(),
+            commands.join("script.ps1"),
+        ] {
+            assert_restricted(&child, false);
+        }
+    }
 }

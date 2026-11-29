@@ -3,12 +3,13 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use anyhow::Context;
 use rcgen::{CertificateParams, KeyPair};
 use rustyrmm_proto::agent::v1::agent_service_client::AgentServiceClient;
 use rustyrmm_proto::agent::v1::PairRequest;
 use tonic::transport::{Channel, ClientTlsConfig};
 
-use crate::state::{Config, Paired};
+use crate::state::{self, Config, Paired};
 use crate::tls::PinnedCaVerifier;
 
 /// Pairs with the Server at `server` (`host:port`), trusting only a CA whose SHA-256 matches
@@ -20,6 +21,13 @@ pub async fn pair(
     pairing_token: &str,
     ca_fingerprint: &str,
 ) -> anyhow::Result<String> {
+    // Before the Pairing Token is used, so a failure leaves nothing to clean up.
+    state::restrict_dir(dir).with_context(|| {
+        format!(
+            "cannot restrict {} to SYSTEM and Administrators; run as Administrator",
+            dir.display()
+        )
+    })?;
     let verifier = Arc::new(PinnedCaVerifier::new(ca_fingerprint)?);
     let channel = Channel::from_shared(format!("https://{server}"))?
         .tls_config_with_verifier(

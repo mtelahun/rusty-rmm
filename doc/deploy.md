@@ -146,7 +146,7 @@ rustyrmm env create "Home"   # optionally: --owner "<customer or site>"
 rustyrmm pairing-token create Home
 ```
 
-The command prints one-liners for Linux/macOS and Windows. Run the right one on the Endpoint; it installs the Agent, pairs it and installs its service. The web UI shows the Endpoint in its Environment within a minute. The token is shown only once.
+The command prints one-liners for Linux/macOS and Windows. Run the right one on the Endpoint; it installs the Agent, pairs it and installs its service. On Windows, run it in PowerShell as Administrator: Pairing restricts the state directory (`C:\ProgramData\RustyRMM`) to SYSTEM and Administrators, and fails otherwise. The web UI shows the Endpoint in its Environment within a minute. The token is shown only once.
 
 ## 11. Upgrading
 
