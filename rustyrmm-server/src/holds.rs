@@ -67,6 +67,12 @@ fn has_kb(key: &str, kb: &str) -> bool {
     })
 }
 
+/// Control characters plus bidi and zero-width formatting characters.
+fn is_invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{61C}' | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}')
+}
+
 /// The trimmed, normalised match and note, or why they are refused.
 pub fn validate(
     os: HoldOs,
@@ -90,8 +96,8 @@ pub fn validate(
             format!("KB{digits}")
         }
         _ if pattern.is_empty() => return Err("match must not be empty"),
-        _ if pattern.chars().any(char::is_control) => {
-            return Err("match must not contain control characters")
+        _ if pattern.chars().any(is_invisible) => {
+            return Err("match must not contain control or invisible formatting characters")
         }
         _ => pattern.to_owned(),
     };
@@ -101,8 +107,8 @@ pub fn validate(
     if note.is_empty() || note.contains(['\n', '\r']) {
         return Err("note must be one non-empty line");
     }
-    if note.chars().any(char::is_control) {
-        return Err("note must not contain control characters");
+    if note.chars().any(is_invisible) {
+        return Err("note must not contain control or invisible formatting characters");
     }
     if note.chars().count() > 500 {
         return Err("note must be at most 500 characters");
@@ -149,6 +155,24 @@ mod tests {
         assert!(check("m", "a\tb").is_err());
         assert!(check("m", "a\0b").is_err());
         assert!(check("a\x1bb", "n").is_err());
+    }
+
+    #[test]
+    fn invisible_formatting_characters_are_refused() {
+        for c in [
+            '\u{61C}', '\u{180E}', '\u{200B}', '\u{200F}', '\u{202A}', '\u{202E}', '\u{2060}',
+            '\u{2066}', '\u{2069}', '\u{206F}', '\u{FEFF}',
+        ] {
+            assert_eq!(
+                check(&format!("a{c}b"), "n"),
+                Err("match must not contain control or invisible formatting characters")
+            );
+            assert_eq!(
+                check("m", &format!("a{c}b")),
+                Err("note must not contain control or invisible formatting characters")
+            );
+        }
+        assert!(check("caf\u{e9}", "caf\u{e9}").is_ok());
     }
 
     fn now() -> DateTime<Utc> {
