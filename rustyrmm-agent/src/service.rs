@@ -130,7 +130,7 @@ fn xml_escape(s: &str) -> String {
 }
 
 /// Runs a system command, failing with its output if it exits non-zero.
-fn run_cmd(program: &str, args: &[&str]) -> anyhow::Result<()> {
+pub(crate) fn run_cmd(program: &str, args: &[&str]) -> anyhow::Result<()> {
     let out = std::process::Command::new(program).args(args).output()?;
     anyhow::ensure!(
         out.status.success(),
@@ -205,25 +205,9 @@ mod os {
     use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
     use windows_service::{define_windows_service, service_dispatcher};
 
-    // Well-known SIDs (locale-independent): LocalSystem and Administrators.
-    const SYSTEM_SID: &str = "*S-1-5-18";
-    const ADMINS_SID: &str = "*S-1-5-32-544";
-
     pub fn install(exe: &Path, state_dir: &Path) -> anyhow::Result<()> {
         // The state directory holds the Agent key: SYSTEM and Administrators only.
-        let dir = state_dir.display().to_string();
-        let grant_system = format!("{SYSTEM_SID}:(OI)(CI)F");
-        let grant_admins = format!("{ADMINS_SID}:(OI)(CI)F");
-        super::run_cmd(
-            "icacls",
-            &[
-                &dir,
-                "/inheritance:r",
-                "/grant:r",
-                &grant_system,
-                &grant_admins,
-            ],
-        )?;
+        crate::state::restrict_dir(state_dir)?;
 
         let manager = ServiceManager::local_computer(
             None::<&str>,
