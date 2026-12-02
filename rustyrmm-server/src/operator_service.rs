@@ -1091,13 +1091,11 @@ impl OperatorService for OperatorApi {
         let req = req.into_inner();
         let endpoint_id = parse_id(&req.endpoint_id, "endpoint_id")?;
         self.require_endpoint(&operator, endpoint_id).await?;
-        // Only "never" exists in this version; the other policies come with reboot tracking.
-        if !matches!(
-            RebootPolicy::try_from(req.reboot),
-            Ok(RebootPolicy::Unspecified | RebootPolicy::Never)
-        ) {
-            return Err(Status::invalid_argument("reboot must be never"));
-        }
+        let reboot = match RebootPolicy::try_from(req.reboot) {
+            Ok(RebootPolicy::Unspecified) => RebootPolicy::Never,
+            Ok(p) => p,
+            Err(_) => return Err(Status::invalid_argument("unknown reboot policy")),
+        };
         let new = NewUpdateInstall {
             endpoint_id,
             operator_username: operator.username,
@@ -1106,6 +1104,7 @@ impl OperatorService for OperatorApi {
             } else {
                 UpdateSelection::All
             },
+            reboot,
         };
         let id = match update_installs::request(&self.pool, &self.sessions, new).await {
             Ok((id, _)) => id,
@@ -1695,7 +1694,7 @@ fn command_from_row(r: CommandRow) -> CommandRecord {
 
 const UPDATE_INSTALL_SELECT: &str = "SELECT id, endpoint_id, endpoint_hostname, operator_username,
         selection, reboot, status, created_at, started_at, finished_at, results,
-        updates_regular, updates_security
+        updates_regular, updates_security, reboot_state, reboot_state_at, reboot_error
      FROM update_installs";
 
 #[derive(sqlx::FromRow)]
@@ -1713,6 +1712,9 @@ struct UpdateInstallRow {
     results: serde_json::Value,
     updates_regular: Option<i32>,
     updates_security: Option<i32>,
+    reboot_state: i16,
+    reboot_state_at: Option<DateTime<Utc>>,
+    reboot_error: Option<String>,
 }
 
 fn update_install_from_row(r: UpdateInstallRow) -> UpdateInstallRecord {
@@ -1724,6 +1726,9 @@ fn update_install_from_row(r: UpdateInstallRow) -> UpdateInstallRecord {
         operator_username: r.operator_username,
         selection: r.selection.into(),
         reboot: r.reboot.into(),
+        reboot_state: r.reboot_state.into(),
+        reboot_state_at: r.reboot_state_at.map(ts),
+        reboot_error: r.reboot_error.unwrap_or_default(),
         status: r.status.into(),
         created_at: Some(ts(r.created_at)),
         started_at: r.started_at.map(ts),
@@ -3133,6 +3138,71 @@ mod tests {
     }
 
     #[sqlx::test]
+    async fn update_installs_accept_every_reboot_policy_and_report_the_reboot_state(pool: PgPool) {
+        let (mut client, pool, sessions) = start_with_sessions(pool).await;
+        let token = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let ep = env_and_endpoints(&pool, &["web-01"]).await[0];
+        set_os_family(&pool, ep, "linux").await;
+        let (mut rx, _reg) = online(&sessions, ep);
+        let install = |reboot: i32| {
+            authed(
+                InstallUpdatesRequest {
+                    endpoint_id: ep.to_string(),
+                    security_only: false,
+                    reboot,
+                },
+                &token,
+            )
+        };
+        let err = client.install_updates(install(99)).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        let mut last = None;
+        for policy in [RebootPolicy::IfRequired, RebootPolicy::Always] {
+            let r = client
+                .install_updates(install(policy as i32))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(r.reboot, policy as i32);
+            let Some(server_message::Message::UpdateInstall(sent)) =
+                rx.recv().await.unwrap().unwrap().message
+            else {
+                panic!("expected an UpdateInstallRequest");
+            };
+            assert_eq!(sent.reboot, policy as i32);
+            // End it so the next request is not busy.
+            sqlx::query("UPDATE update_installs SET status = $2 WHERE id = $1")
+                .bind(r.id.parse::<Uuid>().unwrap())
+                .bind(UpdateInstallStatus::Succeeded as i16)
+                .execute(&pool)
+                .await
+                .unwrap();
+            last = Some(r.id);
+        }
+        let id = last.unwrap();
+        sqlx::query(
+            "UPDATE update_installs SET reboot_state = $2, reboot_state_at = now(),
+                 reboot_error = 'boom' WHERE id = $1",
+        )
+        .bind(id.parse::<Uuid>().unwrap())
+        .bind(UpdateInstallRebootState::RebootFailed as i16)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let got = client
+            .get_update_install(authed(GetUpdateInstallRequest { id }, &token))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            got.reboot_state,
+            UpdateInstallRebootState::RebootFailed as i32
+        );
+        assert!(got.reboot_state_at.is_some());
+        assert_eq!(got.reboot_error, "boom");
+    }
+
+    #[sqlx::test]
     async fn update_installs_run_through_their_states(pool: PgPool) {
         use rustyrmm_proto::common::v1::{
             UpdateInstallOutcome, UpdateInstallOutcomeKind, UpdateResultStatus,
@@ -3327,7 +3397,7 @@ mod tests {
             );
         }
         assert_eq!(
-            code(client.install_updates(install(eps[0], 2)).await),
+            code(client.install_updates(install(eps[0], 99)).await),
             tonic::Code::InvalidArgument
         );
         let windows = client

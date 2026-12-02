@@ -175,7 +175,7 @@ pub async fn session_once(
                     Some(server_message::Message::UpdateInstall(req)) => {
                         tokio::spawn(installer.clone().request(req, tx.clone()));
                     }
-                    Some(server_message::Message::UpdateInstallAck(ack)) => installer.acknowledge(&ack.id),
+                    Some(server_message::Message::UpdateInstallAck(ack)) => installer.acknowledge(&ack.id, &tx).await,
                     Some(server_message::Message::HelloAck(_)) | None => {}
                 },
             },
