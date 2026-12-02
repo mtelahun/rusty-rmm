@@ -22,20 +22,23 @@ pub struct Stored<'a> {
     pub refreshed_at: Option<DateTime<Utc>>,
     pub behind_since: Option<DateTime<Utc>>,
     pub last_check_failed: bool,
-    /// Pending Updates as (install key, security).
-    pub pending: &'a [(String, Option<bool>)],
+    /// Pending Updates as (install key, security, first seen).
+    pub pending: &'a [(String, Option<bool>, DateTime<Utc>)],
 }
 
 pub fn compute(stored: &Stored, holds: &[Hold], t: &Thresholds, now: DateTime<Utc>) -> Compliance {
     let held = |key: &str| matching_hold(holds, key, now).is_some();
     let mut reasons = Vec::new();
-    // No `behind_since` (never seen without a pending security Update) leaves this reason off.
-    if let Some(since) = stored.behind_since {
-        let open_security = stored
-            .pending
-            .iter()
-            .any(|(key, security)| *security == Some(true) && !held(key));
-        if open_security && now - since > Duration::days(t.behind_days.into()) {
+    // Never clean (no `behind_since`): the oldest non-held security Update's first-seen time starts the clock.
+    let oldest_open_security = stored
+        .pending
+        .iter()
+        .filter(|(key, security, _)| *security == Some(true) && !held(key))
+        .map(|p| p.2)
+        .min();
+    if let Some(first) = oldest_open_security {
+        let since = stored.behind_since.unwrap_or(first);
+        if now - since > Duration::days(t.behind_days.into()) {
             reasons.push(BehindReason::PendingSecurityTooLong);
         }
     }
@@ -56,7 +59,7 @@ pub fn compute(stored: &Stored, holds: &[Hold], t: &Thresholds, now: DateTime<Ut
         state: state.into(),
         reasons: reasons.into_iter().map(Into::into).collect(),
         last_check_failed: stored.last_check_failed,
-        held_count: stored.pending.iter().filter(|(k, _)| held(k)).count() as u32,
+        held_count: stored.pending.iter().filter(|(k, _, _)| held(k)).count() as u32,
         behind_since: stored.behind_since.map(|t| prost_types::Timestamp {
             seconds: t.timestamp(),
             nanos: t.timestamp_subsec_nanos() as i32,
@@ -88,8 +91,8 @@ pub async fn load(
     .bind(ids)
     .fetch_all(pool)
     .await?;
-    let pending: Vec<(Uuid, String, Option<bool>)> = sqlx::query_as(
-        "SELECT endpoint_id, install_key, security FROM pending_updates
+    let pending: Vec<(Uuid, String, Option<bool>, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT endpoint_id, install_key, security, first_seen_at FROM pending_updates
          WHERE endpoint_id = ANY($1)",
     )
     .bind(ids)
@@ -120,10 +123,10 @@ pub async fn load(
                 .iter()
                 .find(|p| p.0 == *env)
                 .map_or((14, 7), |p| (p.1 as u32, p.2 as u32));
-            let pending: Vec<(String, Option<bool>)> = pending
+            let pending: Vec<(String, Option<bool>, DateTime<Utc>)> = pending
                 .iter()
                 .filter(|p| p.0 == *id)
-                .map(|p| (p.1.clone(), p.2))
+                .map(|p| (p.1.clone(), p.2, p.3))
                 .collect();
             let holds: Vec<Hold> = holds
                 .iter()
@@ -184,7 +187,22 @@ mod tests {
         pending: &[(&str, Option<bool>)],
         holds: &[Hold],
     ) -> Compliance {
-        let pending: Vec<_> = pending.iter().map(|(k, s)| (k.to_string(), *s)).collect();
+        run_seen(refreshed, since, failed, pending, holds, 1)
+    }
+
+    /// Like `run`, with every pending Update first seen `seen` days ago.
+    fn run_seen(
+        refreshed: Option<i64>,
+        since: Option<i64>,
+        failed: bool,
+        pending: &[(&str, Option<bool>)],
+        holds: &[Hold],
+        seen: i64,
+    ) -> Compliance {
+        let pending: Vec<_> = pending
+            .iter()
+            .map(|(k, s)| (k.to_string(), *s, ago(seen).unwrap()))
+            .collect();
         let stored = Stored {
             refreshed_at: refreshed.and_then(ago),
             behind_since: since.and_then(ago),
@@ -265,8 +283,40 @@ mod tests {
     }
 
     #[test]
-    fn missing_behind_since_turns_reason_off() {
-        let c = run(Some(1), None, false, SEC, &[]);
+    fn missing_behind_since_falls_back_to_first_seen() {
+        let c = run_seen(Some(1), None, false, SEC, &[], 15);
+        assert_eq!(c.state, ComplianceState::Behind as i32);
+        assert_eq!(reasons(&c), [BehindReason::PendingSecurityTooLong]);
+        assert!(c.behind_since.is_none());
+        let c = run_seen(Some(1), None, false, SEC, &[], 13);
+        assert_eq!(c.state, ComplianceState::Compliant as i32);
+        assert!(c.behind_since.is_none());
+    }
+
+    #[test]
+    fn behind_since_wins_over_first_seen() {
+        let c = run_seen(Some(1), Some(3), false, SEC, &[], 30);
+        assert_eq!(c.state, ComplianceState::Compliant as i32);
+        assert!(c.behind_since.is_some());
+    }
+
+    #[test]
+    fn held_security_update_does_not_start_the_clock() {
+        let c = run_seen(Some(1), None, false, SEC, &[hold("curl")], 30);
+        assert_eq!(c.state, ComplianceState::Compliant as i32);
+        assert_eq!(c.held_count, 1);
+        assert!(c.behind_since.is_none());
+        let pending = [
+            ("curl".to_string(), Some(true), ago(30).unwrap()),
+            ("git".to_string(), Some(true), ago(2).unwrap()),
+        ];
+        let stored = Stored {
+            refreshed_at: ago(1),
+            behind_since: None,
+            last_check_failed: false,
+            pending: &pending,
+        };
+        let c = compute(&stored, &[hold("curl")], &T, now());
         assert_eq!(c.state, ComplianceState::Compliant as i32);
     }
 
