@@ -100,7 +100,11 @@ pub trait Host: Send + Sync + 'static {
     /// The read-only Update check (counts).
     fn check(&self) -> impl Future<Output = UpdateStatus> + Send;
     /// Whether the machine needs a reboot. Unknown unless the host can tell (Linux).
-    fn reboot_required(&self, _manager: Manager) -> impl Future<Output = RebootRequired> + Send {
+    fn reboot_required(
+        &self,
+        _record: &Record,
+        _dir: &Path,
+    ) -> impl Future<Output = RebootRequired> + Send {
         async { RebootRequired::Unknown }
     }
 }
@@ -272,7 +276,7 @@ impl<H: Host> Installer<H> {
     ) -> Begin {
         let mut o = outcome(&record.id, kind, SystemTime::now());
         o.reboot_required = if kind == UpdateInstallOutcomeKind::Finished {
-            self.host.reboot_required(record.manager).await
+            self.host.reboot_required(&record, &self.dir).await
         } else {
             RebootRequired::Unknown
         } as i32;
@@ -566,8 +570,8 @@ impl Host for System {
         updates::check().await.0
     }
 
-    async fn reboot_required(&self, manager: Manager) -> RebootRequired {
-        match manager {
+    async fn reboot_required(&self, record: &Record, dir: &Path) -> RebootRequired {
+        match record.manager {
             Manager::Apt => {
                 let mut installed = false;
                 for package in ["update-notifier-common", "reboot-notifier"] {
@@ -584,7 +588,7 @@ impl Host for System {
                 }
                 dnf_reboot_required(code.map(|(c, _)| c))
             }
-            Manager::Windows => RebootRequired::Unknown,
+            Manager::Windows => crate::update_install_windows::read_reboot(record, dir),
         }
     }
 }
@@ -682,7 +686,7 @@ mod tests {
                 security: Some(0),
             }
         }
-        async fn reboot_required(&self, _: Manager) -> RebootRequired {
+        async fn reboot_required(&self, _: &Record, _: &Path) -> RebootRequired {
             if self.reboot {
                 RebootRequired::Yes
             } else {

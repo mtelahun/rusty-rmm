@@ -6,7 +6,7 @@
 
 use std::path::Path;
 
-use rustyrmm_proto::common::v1::{UpdateResult, UpdateResultStatus};
+use rustyrmm_proto::common::v1::{RebootRequired, UpdateResult, UpdateResultStatus};
 use serde::Deserialize;
 
 use crate::update_install::{result_path, valid_id, Record};
@@ -46,8 +46,45 @@ pub struct Wua {
     pub code: i32,
 }
 
-pub fn parse_results(json: &[u8]) -> Option<Vec<Wua>> {
-    serde_json::from_slice(json).ok()
+/// The result file: the per-Update results and the reboot state (null when the script couldn't tell).
+#[derive(Debug, Deserialize)]
+pub struct Results {
+    #[serde(rename = "Updates")]
+    pub updates: Vec<Wua>,
+    #[serde(default, rename = "RebootRequired")]
+    pub reboot: Option<bool>,
+}
+
+/// Also reads the bare array an earlier script wrote, with the reboot state unknown.
+pub fn parse_results(json: &[u8]) -> Option<Results> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum File {
+        Object(Results),
+        Array(Vec<Wua>),
+    }
+    Some(match serde_json::from_slice(json).ok()? {
+        File::Object(r) => r,
+        File::Array(updates) => Results {
+            updates,
+            reboot: None,
+        },
+    })
+}
+
+/// The Reboot required signal for a reboot state from the result file; only a boolean is known.
+pub fn reboot_state(reboot: Option<bool>) -> RebootRequired {
+    match reboot {
+        Some(true) => RebootRequired::Yes,
+        Some(false) => RebootRequired::No,
+        None => RebootRequired::Unknown,
+    }
+}
+
+/// The Reboot required signal of an ended install, from its result file.
+pub fn read_reboot(record: &Record, dir: &Path) -> RebootRequired {
+    let file = std::fs::read(result_path(dir, &record.id)).ok();
+    reboot_state(file.and_then(|f| parse_results(&f)).and_then(|r| r.reboot))
 }
 
 /// WUA's `OperationResultCode` for a succeeded operation; 3 (succeeded with errors) is not.
@@ -77,7 +114,11 @@ pub fn windows_results(selection: &[String], before: &[String], wua: &[Wua]) -> 
 /// The results of an ended install, from its result file; None if the task left none.
 pub fn read_results(record: &Record, dir: &Path) -> Option<Vec<UpdateResult>> {
     let wua = parse_results(&std::fs::read(result_path(dir, &record.id)).ok()?)?;
-    Some(windows_results(&record.pending, &record.pending, &wua))
+    Some(windows_results(
+        &record.pending,
+        &record.pending,
+        &wua.updates,
+    ))
 }
 
 pub fn task_name(id: &str) -> Option<String> {
@@ -221,9 +262,10 @@ mod tests {
     #[test]
     fn results_map_wua_codes() {
         let wua = parse_results(
-            br#"[{"UpdateID":"a","ResultCode":2,"HResult":0},{"UpdateID":"b","ResultCode":4,"HResult":-1},{"UpdateID":"c","ResultCode":3,"HResult":0}]"#,
+            br#"{"Updates":[{"UpdateID":"a","ResultCode":2,"HResult":0},{"UpdateID":"b","ResultCode":4,"HResult":-1},{"UpdateID":"c","ResultCode":3,"HResult":0}],"RebootRequired":null}"#,
         )
-        .unwrap();
+        .unwrap()
+        .updates;
         let r = windows_results(
             &names(&["a", "b", "c", "d", "e"]),
             &names(&["a", "b", "c", "d"]),
@@ -245,7 +287,41 @@ mod tests {
                 (not_pending, None)
             ]
         );
-        assert!(parse_results(b"[]").unwrap().is_empty());
+        assert!(parse_results(br#"{"Updates":[]}"#)
+            .unwrap()
+            .updates
+            .is_empty());
+    }
+
+    #[test]
+    fn reboot_state_comes_from_the_result_file() {
+        let reboot =
+            |json: &str| reboot_state(parse_results(json.as_bytes()).and_then(|r| r.reboot));
+        assert_eq!(
+            reboot(r#"{"Updates":[],"RebootRequired":true}"#),
+            RebootRequired::Yes
+        );
+        assert_eq!(
+            reboot(r#"{"Updates":[],"RebootRequired":false}"#),
+            RebootRequired::No
+        );
+        assert_eq!(reboot(r#"{"Updates":[]}"#), RebootRequired::Unknown);
+        assert_eq!(
+            reboot(r#"{"Updates":[],"RebootRequired":null}"#),
+            RebootRequired::Unknown
+        );
+        assert_eq!(
+            reboot(r#"{"Updates":[],"RebootRequired":"yes"}"#),
+            RebootRequired::Unknown
+        );
+        assert_eq!(reboot("not json"), RebootRequired::Unknown);
+    }
+
+    #[test]
+    fn an_old_bare_array_file_is_still_read() {
+        let old = parse_results(br#"[{"UpdateID":"a","ResultCode":2,"HResult":0}]"#).unwrap();
+        assert_eq!(old.updates.len(), 1);
+        assert_eq!(reboot_state(old.reboot), RebootRequired::Unknown);
     }
 
     #[test]
