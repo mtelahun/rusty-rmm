@@ -67,10 +67,11 @@ fn has_kb(key: &str, kb: &str) -> bool {
     })
 }
 
-/// Control characters plus bidi and zero-width formatting characters.
+/// Control characters, line/paragraph separators, and default-ignorable
+/// formatting characters (bidi, zero-width, variation selectors, fillers, tags).
 fn is_invisible(c: char) -> bool {
     c.is_control()
-        || matches!(c, '\u{61C}' | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}')
+        || matches!(c, '\u{AD}' | '\u{34F}' | '\u{61C}' | '\u{115F}'..='\u{1160}' | '\u{17B4}'..='\u{17B5}' | '\u{180B}'..='\u{180F}' | '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{3164}' | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}' | '\u{FFA0}' | '\u{E0000}'..='\u{E0FFF}')
 }
 
 /// The trimmed, normalised match and note, or why they are refused.
@@ -160,8 +161,35 @@ mod tests {
     #[test]
     fn invisible_formatting_characters_are_refused() {
         for c in [
-            '\u{61C}', '\u{180E}', '\u{200B}', '\u{200F}', '\u{202A}', '\u{202E}', '\u{2060}',
-            '\u{2066}', '\u{2069}', '\u{206F}', '\u{FEFF}',
+            '\u{61C}',
+            '\u{180E}',
+            '\u{200B}',
+            '\u{200F}',
+            '\u{202A}',
+            '\u{202E}',
+            '\u{2060}',
+            '\u{2066}',
+            '\u{2069}',
+            '\u{206F}',
+            '\u{FEFF}',
+            '\u{2028}',
+            '\u{2029}',
+            '\u{AD}',
+            '\u{34F}',
+            '\u{115F}',
+            '\u{1160}',
+            '\u{17B4}',
+            '\u{17B5}',
+            '\u{180B}',
+            '\u{180F}',
+            '\u{3164}',
+            '\u{FE00}',
+            '\u{FE0F}',
+            '\u{FFA0}',
+            '\u{E0000}',
+            '\u{E0041}',
+            '\u{E007F}',
+            '\u{E0FFF}',
         ] {
             assert_eq!(
                 check(&format!("a{c}b"), "n"),
@@ -173,6 +201,14 @@ mod tests {
             );
         }
         assert!(check("caf\u{e9}", "caf\u{e9}").is_ok());
+    }
+
+    #[test]
+    fn ordinary_text_is_accepted() {
+        for m in ["openssl", "libssl1.1", "g++-12"] {
+            assert!(check(m, "caf\u{e9} 日本語 — ok, (see #5)").is_ok());
+        }
+        assert!(validate(HoldOs::Windows, "KB5034441", "n", None, now()).is_ok());
     }
 
     fn now() -> DateTime<Utc> {
