@@ -10,10 +10,12 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use prost::Message;
-use rustyrmm_proto::agent::v1::{agent_message, AgentMessage, UpdateInstallStarted};
+use rustyrmm_proto::agent::v1::{
+    agent_message, AgentMessage, UpdateInstallRebootFailed, UpdateInstallStarted,
+};
 use rustyrmm_proto::common::v1::{
-    RebootRequired, UpdateInstallOutcome, UpdateInstallOutcomeKind, UpdateInstallRequest,
-    UpdateResult, UpdateResultStatus, UpdateSelection, UpdateStatus,
+    RebootDecision, RebootPolicy, RebootRequired, UpdateInstallOutcome, UpdateInstallOutcomeKind,
+    UpdateInstallRequest, UpdateResult, UpdateResultStatus, UpdateSelection, UpdateStatus,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, Notify};
@@ -48,6 +50,16 @@ pub struct Record {
     pub exit_code: Option<i32>,
     /// The protobuf-encoded outcome (hex) once known; resent until acknowledged.
     pub outcome: Option<String>,
+    /// The request's `common.v1.RebootPolicy`.
+    #[serde(default)]
+    pub reboot_policy: i32,
+    /// The boot time (Unix seconds) at which the outcome decided to reboot; the reboot is
+    /// pending while the Endpoint is still on that boot.
+    #[serde(default)]
+    pub reboot_boot_time: Option<u64>,
+    /// The Server acknowledged the outcome; set before `shutdown` runs so it never runs twice.
+    #[serde(default)]
+    pub reboot_acked: bool,
 }
 
 /// The state of an install unit.
@@ -102,6 +114,14 @@ pub trait Host: Send + Sync + 'static {
     /// Whether the machine needs a reboot. Unknown unless the host can tell (Linux).
     fn reboot_required(&self, _manager: Manager) -> impl Future<Output = RebootRequired> + Send {
         async { RebootRequired::Unknown }
+    }
+    /// When the machine booted, in Unix seconds; 0 if unreadable.
+    fn boot_time(&self) -> u64 {
+        0
+    }
+    /// Runs `shutdown -r +1`. Only Linux can reboot; elsewhere the decision is never rebooting.
+    fn reboot(&self) -> impl Future<Output = anyhow::Result<()>> + Send {
+        async { anyhow::bail!("rebooting is not supported here") }
     }
 }
 
@@ -160,28 +180,65 @@ impl<H: Host> Installer<H> {
 
     /// The recorded outcome not yet acknowledged by the Server.
     pub fn unsent(&self) -> Option<UpdateInstallOutcome> {
-        let hex = load(&self.dir)?.outcome?;
+        let record = load(&self.dir).filter(|r| !r.reboot_acked)?;
+        let hex = record.outcome?;
         UpdateInstallOutcome::decode(hex::decode(hex).ok()?.as_slice()).ok()
     }
 
-    /// The Server stored the outcome: forget the Update Install.
-    pub fn acknowledge(&self, id: &str) {
-        if load(&self.dir).is_some_and(|r| r.id == id && r.outcome.is_some()) {
-            let _ = std::fs::remove_file(self.dir.join(STATE));
-            let _ = std::fs::remove_file(log_path(&self.dir, id));
-            let _ = std::fs::remove_file(result_path(&self.dir, id));
-            let _ = std::fs::remove_file(script_path(&self.dir, id));
+    /// The Server stored the outcome: forget the Update Install, or, when it decided to
+    /// reboot and the machine is still on the same boot, run `shutdown` and keep the record
+    /// (busy) until the next boot. A `shutdown` failure goes to `tx` once; it is not resent.
+    pub async fn acknowledge(&self, id: &str, tx: &mpsc::Sender<AgentMessage>) {
+        let Some(mut record) =
+            load(&self.dir).filter(|r| r.id == id && r.outcome.is_some() && !r.reboot_acked)
+        else {
+            return;
+        };
+        if self.same_boot(record.reboot_boot_time) {
+            record.reboot_acked = true;
+            // Saved first: a restart after this point must not reboot again.
+            if save(&self.dir, &record).is_ok() {
+                let Err(e) = self.host.reboot().await else {
+                    return;
+                };
+                eprintln!("Update Install {id}: cannot reboot: {e:#}");
+                forget(&self.dir, id);
+                let failed = UpdateInstallRebootFailed {
+                    id: id.into(),
+                    error: format!("{e:#}"),
+                };
+                let _ = tx
+                    .send(message(agent_message::Message::UpdateInstallRebootFailed(
+                        failed,
+                    )))
+                    .await;
+                return;
+            }
         }
+        forget(&self.dir, id);
+    }
+
+    /// Whether the machine is still on the boot that `saved` names. A reboot takes more than
+    /// the 30 seconds of slack that a stepped clock can move the boot time by.
+    fn same_boot(&self, saved: Option<u64>) -> bool {
+        saved.is_some_and(|t| t.abs_diff(self.host.boot_time()) <= 30)
     }
 
     async fn begin(&self, req: UpdateInstallRequest) -> Begin {
         let now = SystemTime::now();
-        if load(&self.dir).is_some() {
-            return Begin::Busy(outcome(
-                &req.id,
-                UpdateInstallOutcomeKind::RejectedBusy,
-                now,
-            ));
+        match load(&self.dir) {
+            // A reboot was issued and the machine has since booted: nothing is pending.
+            Some(r) if r.reboot_acked && !self.same_boot(r.reboot_boot_time) => {
+                forget(&self.dir, &r.id)
+            }
+            Some(_) => {
+                return Begin::Busy(outcome(
+                    &req.id,
+                    UpdateInstallOutcomeKind::RejectedBusy,
+                    now,
+                ));
+            }
+            None => {}
         }
         let security = req.selection == UpdateSelection::Security as i32;
         let mut record = Record {
@@ -193,6 +250,9 @@ impl<H: Host> Installer<H> {
             started_at: unix(now),
             exit_code: None,
             outcome: None,
+            reboot_policy: req.reboot,
+            reboot_boot_time: None,
+            reboot_acked: false,
         };
         // The id becomes part of a unit and file name: only a Server-made UUID is accepted.
         let pending = if valid_id(&record.id) {
@@ -271,11 +331,21 @@ impl<H: Host> Installer<H> {
         updates: Option<UpdateStatus>,
     ) -> Begin {
         let mut o = outcome(&record.id, kind, SystemTime::now());
-        o.reboot_required = if kind == UpdateInstallOutcomeKind::Finished {
+        let signal = if kind == UpdateInstallOutcomeKind::Finished {
             self.host.reboot_required(record.manager).await
         } else {
             RebootRequired::Unknown
-        } as i32;
+        };
+        o.reboot_required = signal as i32;
+        let mut decision = decide(kind, record.manager, record.reboot_policy, signal);
+        if decision == RebootDecision::Rebooting {
+            // Without a boot time a reboot could not be told from a pending one: don't.
+            match self.host.boot_time() {
+                0 => decision = RebootDecision::Unknown,
+                boot => record.reboot_boot_time = Some(boot),
+            }
+        }
+        o.reboot_decision = decision as i32;
         o.started_at = Some(prost_types::Timestamp {
             seconds: record.started_at,
             nanos: 0,
@@ -442,6 +512,39 @@ fn message(m: agent_message::Message) -> AgentMessage {
     AgentMessage { message: Some(m) }
 }
 
+/// What to do about rebooting after an outcome: only a Finished one can reboot. Windows
+/// Agents can't reboot yet, so they report unknown rather than a false "not needed".
+fn decide(
+    kind: UpdateInstallOutcomeKind,
+    manager: Manager,
+    policy: i32,
+    signal: RebootRequired,
+) -> RebootDecision {
+    if kind != UpdateInstallOutcomeKind::Finished {
+        return RebootDecision::Unspecified;
+    }
+    match RebootPolicy::try_from(policy) {
+        Ok(RebootPolicy::Always | RebootPolicy::IfRequired) if manager == Manager::Windows => {
+            RebootDecision::Unknown
+        }
+        Ok(RebootPolicy::Always) => RebootDecision::Rebooting,
+        Ok(RebootPolicy::IfRequired) => match signal {
+            RebootRequired::Yes => RebootDecision::Rebooting,
+            RebootRequired::No => RebootDecision::NotNeeded,
+            _ => RebootDecision::Unknown,
+        },
+        _ => RebootDecision::Unspecified,
+    }
+}
+
+/// Removes the Update Install's state and files.
+fn forget(dir: &Path, id: &str) {
+    let _ = std::fs::remove_file(dir.join(STATE));
+    let _ = std::fs::remove_file(log_path(dir, id));
+    let _ = std::fs::remove_file(result_path(dir, id));
+    let _ = std::fs::remove_file(script_path(dir, id));
+}
+
 fn unix(t: SystemTime) -> i64 {
     t.duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64)
@@ -566,6 +669,24 @@ impl Host for System {
         updates::check().await.0
     }
 
+    fn boot_time(&self) -> u64 {
+        sysinfo::System::boot_time().unwrap_or(0)
+    }
+
+    async fn reboot(&self) -> anyhow::Result<()> {
+        let out = tokio::process::Command::new("shutdown")
+            .args(["-r", "+1"])
+            .output()
+            .await?;
+        anyhow::ensure!(
+            out.status.success(),
+            "shutdown exited with {}: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+        Ok(())
+    }
+
     async fn reboot_required(&self, manager: Manager) -> RebootRequired {
         match manager {
             Manager::Apt => {
@@ -647,6 +768,9 @@ mod tests {
         reboot: bool,
         reason: Option<String>,
         runs: Mutex<Vec<Vec<String>>>,
+        boot: std::sync::atomic::AtomicU64,
+        shutdowns: std::sync::atomic::AtomicU32,
+        shutdown_error: Option<String>,
     }
 
     impl Fake {
@@ -682,6 +806,17 @@ mod tests {
                 security: Some(0),
             }
         }
+        fn boot_time(&self) -> u64 {
+            self.boot.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        async fn reboot(&self) -> anyhow::Result<()> {
+            self.shutdowns
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match &self.shutdown_error {
+                Some(e) => anyhow::bail!("{e}"),
+                None => Ok(()),
+            }
+        }
         async fn reboot_required(&self, _: Manager) -> RebootRequired {
             if self.reboot {
                 RebootRequired::Yes
@@ -701,6 +836,34 @@ mod tests {
             selection: UpdateSelection::All as i32,
             ..Default::default()
         }
+    }
+
+    /// A channel for `acknowledge` to report on; the receiver is dropped.
+    fn ack_tx() -> mpsc::Sender<AgentMessage> {
+        mpsc::channel(8).0
+    }
+
+    fn with_policy(policy: RebootPolicy) -> UpdateInstallRequest {
+        UpdateInstallRequest {
+            reboot: policy as i32,
+            ..request()
+        }
+    }
+
+    fn shutdowns(i: &Installer<Fake>) -> u32 {
+        i.host.shutdowns.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// A finished install whose policy decided to reboot, on boot 1000.
+    async fn rebooting(dir: &Path, host: Fake) -> Arc<Installer<Fake>> {
+        host.boot.store(1000, std::sync::atomic::Ordering::SeqCst);
+        let installer = Installer::new(dir, host);
+        installer.begin(with_policy(RebootPolicy::Always)).await;
+        assert_eq!(
+            installer.unsent().unwrap().reboot_decision,
+            RebootDecision::Rebooting as i32
+        );
+        installer
     }
 
     fn kind(o: &UpdateInstallOutcome) -> UpdateInstallOutcomeKind {
@@ -823,9 +986,9 @@ mod tests {
 
         // Every Session pass resends it until the Server's acknowledgement for this id.
         assert_eq!(installer.unsent(), Some(outcome.clone()));
-        installer.acknowledge("another-id");
+        installer.acknowledge("another-id", &ack_tx()).await;
         assert_eq!(installer.unsent(), Some(outcome));
-        installer.acknowledge(ID);
+        installer.acknowledge(ID, &ack_tx()).await;
         assert_eq!(installer.unsent(), None);
         assert!(!dir.path().join(STATE).exists());
     }
@@ -940,6 +1103,9 @@ mod tests {
             started_at: 0,
             exit_code: None,
             outcome: None,
+            reboot_policy: 0,
+            reboot_boot_time: None,
+            reboot_acked: false,
         };
 
         // The unit ended while the Agent was down and nothing was recorded: Interrupted.
@@ -1024,6 +1190,9 @@ mod tests {
             started_at: 0,
             exit_code: None,
             outcome: None,
+            reboot_policy: 0,
+            reboot_boot_time: None,
+            reboot_acked: false,
         };
         let json = br#"[{"UpdateID":"u1","ResultCode":2,"HResult":0},{"UpdateID":"u2","ResultCode":4,"HResult":1}]"#;
 
@@ -1050,7 +1219,7 @@ mod tests {
         );
         installer.clone().reattach().await;
         assert_eq!(installer.unsent(), Some(outcome));
-        installer.acknowledge(ID);
+        installer.acknowledge(ID, &ack_tx()).await;
         assert_eq!(installer.unsent(), None);
         assert!(!dir.path().join(STATE).exists());
         assert!(!log_path(dir.path(), ID).exists());
@@ -1065,5 +1234,154 @@ mod tests {
             kind(&installer.unsent().unwrap()),
             UpdateInstallOutcomeKind::Interrupted
         );
+    }
+
+    #[test]
+    fn decision_by_policy_and_signal() {
+        use RebootDecision::*;
+        use RebootRequired as S;
+        let fin = UpdateInstallOutcomeKind::Finished;
+        let d = |m, p: RebootPolicy, s| decide(fin, m, p as i32, s);
+        for (policy, expected) in [
+            (RebootPolicy::Never, [Unspecified; 3]),
+            (RebootPolicy::IfRequired, [Rebooting, NotNeeded, Unknown]),
+            (RebootPolicy::Always, [Rebooting; 3]),
+        ] {
+            for (signal, want) in [S::Yes, S::No, S::Unknown].into_iter().zip(expected) {
+                assert_eq!(
+                    d(Manager::Apt, policy, signal),
+                    want,
+                    "{policy:?} {signal:?}"
+                );
+            }
+        }
+        // Windows Agents never reboot: unknown, or empty under Never.
+        for signal in [S::Yes, S::No, S::Unknown] {
+            assert_eq!(d(Manager::Windows, RebootPolicy::Always, signal), Unknown);
+            assert_eq!(
+                d(Manager::Windows, RebootPolicy::IfRequired, signal),
+                Unknown
+            );
+            assert_eq!(
+                d(Manager::Windows, RebootPolicy::Never, signal),
+                Unspecified
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn unfinished_outcomes_carry_no_decision_and_never_shut_down() {
+        use UpdateInstallOutcomeKind as K;
+        // Failed to start: nothing to pend.
+        let dir = tempfile::tempdir().unwrap();
+        let installer = Installer::new(dir.path(), Fake::new(&[], &[]));
+        installer.begin(with_policy(RebootPolicy::Always)).await;
+        let o = installer.unsent().unwrap();
+        assert_eq!(kind(&o), K::FailedToStart);
+        assert_eq!(o.reboot_decision, 0);
+        installer.acknowledge(ID, &ack_tx()).await;
+        // Rejected busy (the lock is held).
+        let dir = tempfile::tempdir().unwrap();
+        let host = Fake {
+            locked: true,
+            ..Fake::new(&[&["a"]], &[])
+        };
+        let installer = Installer::new(dir.path(), host);
+        installer.begin(with_policy(RebootPolicy::Always)).await;
+        let o = installer.unsent().unwrap();
+        assert_eq!(kind(&o), K::RejectedBusy);
+        assert_eq!(o.reboot_decision, 0);
+        installer.acknowledge(ID, &ack_tx()).await;
+        assert_eq!(shutdowns(&installer), 0);
+        // Interrupted: the unit is gone and was never seen.
+        let dir = tempfile::tempdir().unwrap();
+        let installer = Installer::new(dir.path(), Fake::new(&[&[]], &[Unit::Gone]));
+        let record = Record {
+            id: ID.into(),
+            unit: format!("rustyrmm-update-{ID}"),
+            security: false,
+            manager: Manager::Apt,
+            pending: names(&["openssl"]),
+            started_at: 0,
+            exit_code: None,
+            outcome: None,
+            reboot_policy: RebootPolicy::Always as i32,
+            reboot_boot_time: None,
+            reboot_acked: false,
+        };
+        save(dir.path(), &record).unwrap();
+        installer.clone().reattach().await;
+        let o = installer.unsent().unwrap();
+        assert_eq!(kind(&o), K::Interrupted);
+        assert_eq!(o.reboot_decision, 0);
+        installer.acknowledge(ID, &ack_tx()).await;
+        assert_eq!(shutdowns(&installer), 0);
+    }
+
+    #[tokio::test]
+    async fn shutdown_runs_once_after_the_ack_and_only_on_the_same_boot() {
+        let dir = tempfile::tempdir().unwrap();
+        let installer = rebooting(dir.path(), Fake::new(&[&[]], &[])).await;
+        assert_eq!(shutdowns(&installer), 0, "not before the Ack");
+        installer.acknowledge("another-id", &ack_tx()).await;
+        assert_eq!(shutdowns(&installer), 0);
+        installer.acknowledge(ID, &ack_tx()).await;
+        installer.acknowledge(ID, &ack_tx()).await;
+        assert_eq!(shutdowns(&installer), 1);
+        assert_eq!(installer.unsent(), None);
+
+        // The Agent restarts after the shutdown was issued: no second reboot.
+        let host = Fake::new(&[], &[]);
+        host.boot.store(1000, std::sync::atomic::Ordering::SeqCst);
+        let restarted = Installer::new(dir.path(), host);
+        restarted.clone().reattach().await;
+        restarted.acknowledge(ID, &ack_tx()).await;
+        assert_eq!(shutdowns(&restarted), 0);
+
+        // A new request is busy while the reboot is pending ...
+        let busy = restarted.begin(request()).await;
+        assert!(
+            matches!(busy, Begin::Busy(o) if kind(&o) == UpdateInstallOutcomeKind::RejectedBusy)
+        );
+        // ... and starts once the machine has booted again.
+        restarted
+            .host
+            .boot
+            .store(2000, std::sync::atomic::Ordering::SeqCst);
+        assert!(!matches!(restarted.begin(request()).await, Begin::Busy(_)));
+    }
+
+    #[tokio::test]
+    async fn no_shutdown_when_the_boot_time_changed_before_the_ack() {
+        let dir = tempfile::tempdir().unwrap();
+        let installer = rebooting(dir.path(), Fake::new(&[&[]], &[])).await;
+        installer
+            .host
+            .boot
+            .store(5000, std::sync::atomic::Ordering::SeqCst);
+        installer.acknowledge(ID, &ack_tx()).await;
+        assert_eq!(shutdowns(&installer), 0);
+        assert_eq!(installer.unsent(), None);
+        assert!(!dir.path().join(STATE).exists());
+    }
+
+    #[tokio::test]
+    async fn a_failing_shutdown_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Fake {
+            shutdown_error: Some("no systemd".into()),
+            ..Fake::new(&[&[]], &[])
+        };
+        let installer = rebooting(dir.path(), host).await;
+        let (tx, mut rx) = mpsc::channel(8);
+        installer.acknowledge(ID, &tx).await;
+        let Some(agent_message::Message::UpdateInstallRebootFailed(f)) =
+            rx.recv().await.unwrap().message
+        else {
+            panic!("expected UpdateInstallRebootFailed");
+        };
+        assert_eq!((f.id.as_str(), f.error.as_str()), (ID, "no systemd"));
+        // Nothing stays pending.
+        assert!(!dir.path().join(STATE).exists());
     }
 }

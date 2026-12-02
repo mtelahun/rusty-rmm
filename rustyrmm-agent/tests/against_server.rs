@@ -372,6 +372,9 @@ async fn recorded_update_install_outcome_is_resent_until_acknowledged(pool: PgPo
         started_at: 0,
         exit_code: Some(0),
         outcome: Some(hex::encode(outcome.encode_to_vec())),
+        reboot_policy: 0,
+        reboot_boot_time: None,
+        reboot_acked: false,
     };
     let state = dir.path().join("update-install.json");
     std::fs::write(&state, serde_json::to_vec(&record).unwrap()).unwrap();

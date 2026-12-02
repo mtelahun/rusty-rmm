@@ -161,6 +161,8 @@ enum UpdateSelection {
 enum RebootPolicy {
   REBOOT_POLICY_UNSPECIFIED = 0;
   REBOOT_POLICY_NEVER = 1;
+  REBOOT_POLICY_IF_REQUIRED = 2;
+  REBOOT_POLICY_ALWAYS = 3;
 }
 
 // An Operator's request to install pending Updates on an Endpoint. Runs at most once.
@@ -217,4 +219,17 @@ message UpdateInstallOutcome {
   UpdateStatus updates = 6;
   // Whether the Endpoint needs a reboot, evaluated when the outcome was recorded.
   RebootRequired reboot_required = 7;
+  // What the Agent decided about rebooting; set for every outcome, empty (unspecified) when the
+  // policy or the outcome kind means no reboot.
+  RebootDecision reboot_decision = 8;
+}
+
+enum RebootDecision {
+  REBOOT_DECISION_UNSPECIFIED = 0;
+  // The Agent will run `shutdown -r +1` once the Server acknowledges the outcome.
+  REBOOT_DECISION_REBOOTING = 1;
+  REBOOT_DECISION_NOT_NEEDED = 2;
+  // The policy asked for a reboot only if required and the Endpoint could not tell, or the
+  // Agent cannot reboot this Endpoint.
+  REBOOT_DECISION_UNKNOWN = 3;
 }

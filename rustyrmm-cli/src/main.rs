@@ -90,7 +90,7 @@ enum Cmd {
         #[command(subcommand)]
         command: CommandCmd,
     },
-    /// Pending Updates and their installs (Linux: apt, dnf; Windows). Never reboots.
+    /// Pending Updates and their installs (Linux: apt, dnf; Windows). Installs can reboot per policy.
     Updates {
         #[command(subcommand)]
         command: UpdatesCmd,
@@ -323,6 +323,9 @@ enum UpdatesCmd {
         /// Only security Updates.
         #[arg(long)]
         security: bool,
+        /// Reboot afterwards: never, only if the Endpoint reports it is required (Linux), or always.
+        #[arg(long, value_parser = ["never", "if-required", "always"], default_value = "never")]
+        reboot: String,
         /// Wait until it ends; exits 0 only if it Succeeded.
         #[arg(long)]
         wait: bool,
@@ -982,13 +985,19 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 UpdatesCmd::Install {
                     endpoint,
                     security,
+                    reboot,
                     wait,
                 } => {
                     let ep = endpoint_by_ref(&mut api, &endpoint).await?;
+                    let reboot = match reboot.as_str() {
+                        "if-required" => RebootPolicy::IfRequired,
+                        "always" => RebootPolicy::Always,
+                        _ => RebootPolicy::Never,
+                    };
                     let req = api.req(InstallUpdatesRequest {
                         endpoint_id: ep.id,
                         security_only: security,
-                        reboot: RebootPolicy::Never as i32,
+                        reboot: reboot as i32,
                     });
                     let r = api
                         .client
