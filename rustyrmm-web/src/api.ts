@@ -51,3 +51,11 @@ export function thresholdMinutes(text: string): number | undefined {
 }
 
 export const THRESHOLD_ERROR = "The offline threshold must be a whole number of minutes from 5 to 43200.";
+
+// Whole days from 1 to 3650 (the Update policy thresholds' range), or undefined when the text isn't one.
+export function policyDays(text: string): number | undefined {
+  const n = Number(text);
+  return /^\d+$/.test(text.trim()) && n >= 1 && n <= 3650 ? n : undefined;
+}
+
+export const POLICY_DAYS_ERROR = "Each threshold must be a whole number from 1 to 3650.";
