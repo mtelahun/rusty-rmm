@@ -2,7 +2,7 @@ import { Fragment } from "preact";
 import { useEffect, useState } from "preact/hooks";
 import { timestampDate, timestampFromDate, type Timestamp } from "@bufbuild/protobuf/wkt";
 import { Interpreter, RebootPolicy, UpdateResultStatus, UpdateSelection, type ProcessInfo, type Sample } from "./gen/rustyrmm/common/v1/common_pb";
-import { BehindReason, CommandStatus, UpdateInstallStatus, type CommandRecord, type Endpoint, type Environment, type ListPendingUpdatesResponse, type UpdateInstallRecord } from "./gen/rustyrmm/operator/v1/operator_pb";
+import { BehindReason, CommandStatus, ComplianceState, UpdateInstallStatus, type CommandRecord, type Endpoint, type Environment, type ListPendingUpdatesResponse, type UpdateInstallRecord } from "./gen/rustyrmm/operator/v1/operator_pb";
 import { all, api, COMPLIANCE_LABELS, message, needsLogin, THRESHOLD_ERROR, thresholdMinutes, when } from "./api";
 
 const RANGES: [number, string][] = [
@@ -140,7 +140,7 @@ function Compliance({ endpoint }: { endpoint: Endpoint }) {
           )}
           {c.lastCheckFailed && <p class="muted">The last Update check failed; this is from an earlier one.</p>}
           <p class="muted">Held Updates: {c.heldCount}</p>
-          <p class="muted">Behind since: {when(c.behindSince)}</p>
+          {c.state === ComplianceState.BEHIND && <p class="muted">Behind since: {when(c.behindSince)}</p>}
         </>
       )}
     </section>
