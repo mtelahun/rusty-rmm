@@ -185,6 +185,7 @@ function UpdatePolicySettings({ environment, failed }: { environment: Environmen
     setDays({ ...days, [field]: value });
     setDone(false);
     setError("");
+    setInvalid(false);
   };
   const save = (e: Event) => {
     e.preventDefault();
