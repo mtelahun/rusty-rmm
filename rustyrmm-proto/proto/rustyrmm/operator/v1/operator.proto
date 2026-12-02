@@ -642,6 +642,19 @@ message UpdateInstallRecord {
   repeated rustyrmm.common.v1.UpdateResult results = 11;
   // The Agent's Update check after the install; absent until it finishes.
   optional rustyrmm.common.v1.UpdateStatus updates = 12;
+  UpdateInstallRebootState reboot_state = 13;
+  // When reboot_state was set.
+  optional google.protobuf.Timestamp reboot_state_at = 14;
+  // Why the reboot failed, when reboot_state is reboot failed.
+  string reboot_error = 15;
+}
+
+enum UpdateInstallRebootState {
+  UPDATE_INSTALL_REBOOT_STATE_UNSPECIFIED = 0;
+  UPDATE_INSTALL_REBOOT_STATE_NOT_NEEDED = 1;
+  UPDATE_INSTALL_REBOOT_STATE_UNKNOWN = 2;
+  UPDATE_INSTALL_REBOOT_STATE_REBOOTING = 3;
+  UPDATE_INSTALL_REBOOT_STATE_REBOOT_FAILED = 4;
 }
 
 message GetUpdateInstallRequest {

@@ -315,7 +315,7 @@ async fn operator_pairs_an_agent_and_runs_a_command(pool: PgPool) {
         assert_eq!(installs[1]["selection"], "all");
         let help = String::from_utf8_lossy(&help.stdout);
         assert!(help.contains("--security") && help.contains("--wait"));
-        assert!(!help.contains("--reboot"));
+        assert!(help.contains("--reboot") && help.contains("always"));
     }
 
     let r = rig.clone();

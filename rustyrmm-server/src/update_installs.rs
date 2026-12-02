@@ -4,10 +4,10 @@
 use prost::Message;
 use rustyrmm_proto::agent::v1::{server_message, ServerMessage, UpdateInstallAck};
 use rustyrmm_proto::common::v1::{
-    Inventory, RebootPolicy, RebootRequired, UpdateInstallOutcome, UpdateInstallOutcomeKind,
-    UpdateInstallRequest, UpdateResultStatus, UpdateSelection,
+    Inventory, RebootDecision, RebootPolicy, RebootRequired, UpdateInstallOutcome,
+    UpdateInstallOutcomeKind, UpdateInstallRequest, UpdateResultStatus, UpdateSelection,
 };
-use rustyrmm_proto::operator::v1::UpdateInstallStatus;
+use rustyrmm_proto::operator::v1::{UpdateInstallRebootState, UpdateInstallStatus};
 use serde_json::json;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -28,6 +28,7 @@ pub struct NewUpdateInstall {
     pub endpoint_id: Uuid,
     pub operator_username: String,
     pub selection: UpdateSelection,
+    pub reboot: RebootPolicy,
 }
 
 /// Records the Update Install and sends it to the Endpoint's live Session. Never queued: an
@@ -77,7 +78,7 @@ pub async fn request(
             UpdateInstallRequest {
                 id: id.to_string(),
                 selection: new.selection as i32,
-                reboot: RebootPolicy::Never as i32,
+                reboot: new.reboot as i32,
             },
         )),
     };
@@ -103,7 +104,7 @@ async fn insert(
     .bind(id)
     .bind(&new.operator_username)
     .bind(new.selection as i16)
-    .bind(RebootPolicy::Never as i16)
+    .bind(new.reboot as i16)
     .bind(status as i16)
     .bind(new.endpoint_id)
     .execute(pool)
@@ -186,7 +187,9 @@ pub async fn record_outcome(
     let stored = sqlx::query(
         "UPDATE update_installs
          SET status = $3, results = $4, updates_regular = $5, updates_security = $6,
-             started_at = COALESCE(started_at, $7), finished_at = $8
+             started_at = COALESCE(started_at, $7), finished_at = $8,
+             reboot_state = $13,
+             reboot_state_at = CASE WHEN $13 = 0 THEN NULL ELSE now() END
          WHERE id = $1 AND endpoint_id = $2
            AND (status IN ($9, $10) OR (status = $11 AND $12))",
     )
@@ -210,6 +213,12 @@ pub async fn record_outcome(
     .bind(UpdateInstallStatus::Running as i16)
     .bind(UpdateInstallStatus::Interrupted as i16)
     .bind(late_ok)
+    .bind(match RebootDecision::try_from(outcome.reboot_decision) {
+        Ok(RebootDecision::NotNeeded) => UpdateInstallRebootState::NotNeeded,
+        Ok(RebootDecision::Unknown) => UpdateInstallRebootState::Unknown,
+        Ok(RebootDecision::Rebooting) => UpdateInstallRebootState::Rebooting,
+        _ => UpdateInstallRebootState::Unspecified,
+    } as i16)
     .execute(pool)
     .await?;
     // Only a stored outcome counts: a resend must not reset the time.
@@ -228,6 +237,32 @@ pub async fn record_outcome(
         .execute(pool)
         .await?;
     }
+    Ok(())
+}
+
+/// The Agent could not run `shutdown`. Only an Update Install of this Endpoint that is
+/// rebooting changes, so duplicates and late messages do nothing.
+pub async fn record_reboot_failed(
+    pool: &PgPool,
+    endpoint_id: Uuid,
+    id: &str,
+    error: &str,
+) -> sqlx::Result<()> {
+    let Ok(id) = id.parse::<Uuid>() else {
+        return Ok(()); // Not one of ours.
+    };
+    sqlx::query(
+        "UPDATE update_installs
+         SET reboot_state = $3, reboot_state_at = now(), reboot_error = $4
+         WHERE id = $1 AND endpoint_id = $2 AND reboot_state = $5",
+    )
+    .bind(id)
+    .bind(endpoint_id)
+    .bind(UpdateInstallRebootState::RebootFailed as i16)
+    .bind(error)
+    .bind(UpdateInstallRebootState::Rebooting as i16)
+    .execute(pool)
+    .await?;
     Ok(())
 }
 

@@ -55,6 +55,8 @@ message AgentMessage {
     // Resent until the Server acknowledges it with UpdateInstallAck.
     rustyrmm.common.v1.UpdateInstallOutcome update_install_outcome = 9;
     CheckUpdatesDone check_updates_done = 10;
+    // Sent once, when `shutdown` failed after the Server acknowledged the outcome.
+    UpdateInstallRebootFailed update_install_reboot_failed = 11;
   }
 }
 
@@ -107,6 +109,11 @@ message CheckUpdatesRequest {
 message CheckUpdatesDone {
   string request_id = 1;
   bool ok = 2;
+}
+
+message UpdateInstallRebootFailed {
+  string id = 1;
+  string error = 2;
 }
 
 // The Server stored the UpdateInstallOutcome with this id; the Agent stops resending it.

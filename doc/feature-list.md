@@ -17,7 +17,7 @@ Get information about the Endpoint:
 - Per Disk - total, usage, io usage
 - IP addresses
 - Update status - normal updates, security updates
-- Update Install (Linux: apt, dnf; Windows) - install all pending or security Updates on one Endpoint, never rebooting
+- Update Install (Linux: apt, dnf; Windows) - install all pending or security Updates on one Endpoint, with a reboot policy (never, if required or always; Linux only for now) that reboots with `shutdown -r +1` once the outcome is stored
 - Update policy per Environment - days, start time, length, selection, reboot policy and compliance thresholds (`behind_days` 14, `behind_windows` 2 (stored only), `stale_days` 7); set with `rustyrmm env policy show|set` (windows are computed, not yet scheduled)
 - Compliance - each Linux and Windows Endpoint is Compliant, Behind or Unknown, computed by the Server from stored Update data: Behind when a non-held security Update has been pending longer than `behind_days`, or the Update list is older than `stale_days`; Unknown when never reported or the last check failed with no reason. Shown as a column with a filter in the Endpoints list and a section on the Endpoint page
 - client version

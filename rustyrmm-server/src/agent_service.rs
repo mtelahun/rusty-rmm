@@ -200,6 +200,15 @@ async fn run_session(
                     Err(e) => log_err(Err(e)),
                 }
             }
+            Some(agent_message::Message::UpdateInstallRebootFailed(failed)) => log_err(
+                update_installs::record_reboot_failed(
+                    &pool,
+                    endpoint_id,
+                    &failed.id,
+                    &failed.error,
+                )
+                .await,
+            ),
             // Heartbeats only keep the Session alive; a repeated Hello is ignored.
             Some(agent_message::Message::Heartbeat(_))
             | Some(agent_message::Message::Hello(_))
@@ -969,8 +978,8 @@ mod tests {
     use crate::update_installs::{request, NewUpdateInstall};
     use rustyrmm_proto::agent::v1::UpdateInstallStarted;
     use rustyrmm_proto::common::v1::{
-        OsInfo, UpdateInstallOutcome, UpdateInstallOutcomeKind, UpdateResult, UpdateResultStatus,
-        UpdateSelection,
+        OsInfo, RebootPolicy, UpdateInstallOutcome, UpdateInstallOutcomeKind, UpdateResult,
+        UpdateResultStatus, UpdateSelection,
     };
     use rustyrmm_proto::operator::v1::UpdateInstallStatus;
 
@@ -1032,6 +1041,7 @@ mod tests {
             endpoint_id: ep,
             operator_username: "alice".into(),
             selection: UpdateSelection::All,
+            reboot: RebootPolicy::Never,
         };
         let (id, status) = request(&h.pool, &h.sessions, new).await.unwrap();
         assert_eq!(status, UpdateInstallStatus::Requested);
@@ -1090,5 +1100,82 @@ mod tests {
             install_status(&h, id).await,
             UpdateInstallStatus::Succeeded as i16
         );
+    }
+
+    #[sqlx::test]
+    async fn reboot_decisions_set_the_reboot_state_and_failures_the_error(pool: PgPool) {
+        use crate::update_installs::{record_outcome, record_reboot_failed};
+        use rustyrmm_proto::common::v1::RebootDecision as D;
+        use rustyrmm_proto::operator::v1::UpdateInstallRebootState as S;
+        let h = start(pool).await;
+        let (ep, tx, mut stream) = online(&h).await;
+        let linux = Inventory {
+            os: Some(OsInfo {
+                family: "linux".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        tx.send(msg(agent_message::Message::Inventory(linux)))
+            .await
+            .unwrap();
+        flush(&h, &tx).await;
+        let state = |id: Uuid| {
+            sqlx::query_as::<_, (i16, bool, Option<String>)>(
+                "SELECT reboot_state, reboot_state_at IS NOT NULL, reboot_error
+                 FROM update_installs WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_one(&h.pool)
+        };
+        let mut rebooting = None;
+        for (decision, want) in [
+            (D::Unspecified, S::Unspecified),
+            (D::NotNeeded, S::NotNeeded),
+            (D::Unknown, S::Unknown),
+            (D::Rebooting, S::Rebooting),
+        ] {
+            let new = NewUpdateInstall {
+                endpoint_id: ep,
+                operator_username: "alice".into(),
+                selection: UpdateSelection::All,
+                reboot: RebootPolicy::Always,
+            };
+            let (id, _) = request(&h.pool, &h.sessions, new).await.unwrap();
+            let sent = stream.message().await.unwrap().unwrap();
+            let Some(server_message::Message::UpdateInstall(req)) = sent.message else {
+                panic!("expected UpdateInstallRequest, got {sent:?}");
+            };
+            assert_eq!(req.reboot, RebootPolicy::Always as i32);
+            let o = UpdateInstallOutcome {
+                id: req.id,
+                kind: UpdateInstallOutcomeKind::Finished as i32,
+                reboot_decision: decision as i32,
+                ..Default::default()
+            };
+            record_outcome(&h.pool, ep, &o).await.unwrap();
+            assert_eq!(
+                state(id).await.unwrap(),
+                (want as i16, want != S::Unspecified, None)
+            );
+            rebooting = Some(id);
+        }
+        let id = rebooting.unwrap();
+        // An unknown id changes nothing; a rebooting one fails with the error.
+        record_reboot_failed(&h.pool, ep, &Uuid::now_v7().to_string(), "x")
+            .await
+            .unwrap();
+        record_reboot_failed(&h.pool, ep, &id.to_string(), "no shutdown")
+            .await
+            .unwrap();
+        assert_eq!(
+            state(id).await.unwrap(),
+            (S::RebootFailed as i16, true, Some("no shutdown".into()))
+        );
+        // Not rebooting any more: a late duplicate is ignored.
+        record_reboot_failed(&h.pool, ep, &id.to_string(), "again")
+            .await
+            .unwrap();
+        assert_eq!(state(id).await.unwrap().2.as_deref(), Some("no shutdown"));
     }
 }

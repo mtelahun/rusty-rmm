@@ -73,11 +73,11 @@ An Operator's request that an Online Endpoint refresh its package metadata and r
 _Avoid_: Scan, refresh job
 
 **Update Install**:
-An Operator's request to install Updates on one Endpoint, ending in a result per Update. Runs apart from the Agent so it outlives an Agent restart, and is never killed. Installing across an Environment creates one Update Install per Endpoint. Has a reboot policy (never, if required or always) and, beside its result, a reboot state.
+An Operator's request to install Updates on one Endpoint, ending in a result per Update. Runs apart from the Agent so it outlives an Agent restart, and is never killed. Installing across an Environment creates one Update Install per Endpoint. Has a reboot policy (never; if required, which reboots only when the Endpoint reports a reboot is required; or always, which reboots after every finished install) and, beside its result, a reboot state.
 _Avoid_: Patch job, deployment
 
 **Reboot state**:
-What happened about rebooting after an Update Install's result: not needed, unknown (the Endpoint could not tell whether a reboot was required), rebooting, back (seen again with a later boot time), not back (not seen again within 30 minutes) or reboot failed (the reboot did not happen). The Update Install's result is final before the reboot.
+What happened about rebooting after an Update Install's result: not needed, unknown (the Endpoint could not tell whether a reboot was required, or cannot reboot yet: Windows), rebooting (the Agent runs `shutdown -r +1` after the Server stored the result), back (seen again with a later boot time), not back (not seen again within 30 minutes) or reboot failed (the reboot did not happen). The Update Install's result is final before the reboot.
 _Avoid_: Reboot status
 
 **Reboot required**:
