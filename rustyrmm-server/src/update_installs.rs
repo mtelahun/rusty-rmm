@@ -4,8 +4,8 @@
 use prost::Message;
 use rustyrmm_proto::agent::v1::{server_message, ServerMessage, UpdateInstallAck};
 use rustyrmm_proto::common::v1::{
-    Inventory, RebootPolicy, UpdateInstallOutcome, UpdateInstallOutcomeKind, UpdateInstallRequest,
-    UpdateResultStatus, UpdateSelection,
+    Inventory, RebootPolicy, RebootRequired, UpdateInstallOutcome, UpdateInstallOutcomeKind,
+    UpdateInstallRequest, UpdateResultStatus, UpdateSelection,
 };
 use rustyrmm_proto::operator::v1::UpdateInstallStatus;
 use serde_json::json;
@@ -183,7 +183,7 @@ pub async fn record_outcome(
         .map(|r| json!({"package": r.package, "status": r.status, "exit_code": r.exit_code}))
         .collect();
     let updates = outcome.updates.unwrap_or_default();
-    sqlx::query(
+    let stored = sqlx::query(
         "UPDATE update_installs
          SET status = $3, results = $4, updates_regular = $5, updates_security = $6,
              started_at = COALESCE(started_at, $7), finished_at = $8
@@ -212,6 +212,22 @@ pub async fn record_outcome(
     .bind(late_ok)
     .execute(pool)
     .await?;
+    // Only a stored outcome counts: a resend must not reset the time.
+    if stored.rows_affected() > 0 {
+        // An old Agent's missing signal (0) is unknown.
+        let signal = match RebootRequired::try_from(outcome.reboot_required) {
+            Ok(r @ (RebootRequired::Yes | RebootRequired::No)) => r,
+            _ => RebootRequired::Unknown,
+        };
+        sqlx::query(
+            "UPDATE endpoints SET reboot_required = $1, reboot_required_since = now()
+             WHERE id = $2",
+        )
+        .bind(signal as i16)
+        .bind(endpoint_id)
+        .execute(pool)
+        .await?;
+    }
     Ok(())
 }
 

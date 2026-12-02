@@ -161,13 +161,20 @@ pub async fn touch_last_seen(pool: &PgPool, endpoint_id: Uuid) -> sqlx::Result<(
     Ok(())
 }
 
-/// Stores the boot time from a Hello; the latest Session wins.
+/// Stores the boot time from a Hello; the latest Session wins. A later boot clears the reboot
+/// signal.
 pub async fn set_boot_time(
     pool: &PgPool,
     endpoint_id: Uuid,
     boot_time: DateTime<Utc>,
 ) -> sqlx::Result<()> {
-    sqlx::query("UPDATE endpoints SET boot_time = $1 WHERE id = $2")
+    // A boot after the signal was stored means the reboot happened: the signal is stale.
+    sqlx::query(
+        "UPDATE endpoints SET boot_time = $1,
+             reboot_required = CASE WHEN $1 > reboot_required_since THEN NULL ELSE reboot_required END,
+             reboot_required_since = CASE WHEN $1 > reboot_required_since THEN NULL ELSE reboot_required_since END
+         WHERE id = $2",
+    )
         .bind(boot_time)
         .bind(endpoint_id)
         .execute(pool)
@@ -193,7 +200,9 @@ fn to_bigint(v: u64) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustyrmm_proto::common::v1::PendingUpdate;
+    use rustyrmm_proto::common::v1::{
+        PendingUpdate, RebootRequired, UpdateInstallOutcome, UpdateInstallOutcomeKind,
+    };
 
     async fn endpoint(pool: &PgPool) -> Uuid {
         let env = Uuid::now_v7();
@@ -392,5 +401,67 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(marks(&pool, ep).await.1, None);
+    }
+
+    async fn outcome_with(pool: &PgPool, ep: Uuid, signal: RebootRequired) {
+        let id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO update_installs (id, endpoint_id, endpoint_hostname, operator_username,
+                                          selection, reboot, status)
+             VALUES ($1, $2, 'h', 'x', 1, 1, 1)",
+        )
+        .bind(id)
+        .bind(ep)
+        .execute(pool)
+        .await
+        .unwrap();
+        let outcome = UpdateInstallOutcome {
+            id: id.to_string(),
+            kind: UpdateInstallOutcomeKind::Finished as i32,
+            reboot_required: signal as i32,
+            ..Default::default()
+        };
+        crate::update_installs::record_outcome(pool, ep, &outcome)
+            .await
+            .unwrap();
+        // A resend changes nothing.
+        crate::update_installs::record_outcome(pool, ep, &outcome)
+            .await
+            .unwrap();
+    }
+
+    async fn signal(pool: &PgPool, ep: Uuid) -> (Option<i16>, Option<DateTime<Utc>>) {
+        sqlx::query_as("SELECT reboot_required, reboot_required_since FROM endpoints WHERE id = $1")
+            .bind(ep)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    #[sqlx::test]
+    async fn a_later_outcome_replaces_the_reboot_signal(pool: PgPool) {
+        let ep = endpoint(&pool).await;
+        outcome_with(&pool, ep, RebootRequired::Yes).await;
+        let (yes, first) = signal(&pool, ep).await;
+        assert_eq!(yes, Some(RebootRequired::Yes as i16));
+        outcome_with(&pool, ep, RebootRequired::No).await;
+        let (no, second) = signal(&pool, ep).await;
+        assert_eq!(no, Some(RebootRequired::No as i16));
+        assert!(second > first);
+    }
+
+    #[sqlx::test]
+    async fn only_a_later_boot_clears_the_reboot_signal(pool: PgPool) {
+        let ep = endpoint(&pool).await;
+        outcome_with(&pool, ep, RebootRequired::Yes).await;
+        let since = signal(&pool, ep).await.1.unwrap();
+        for boot in [since, since - chrono::Duration::hours(1)] {
+            set_boot_time(&pool, ep, boot).await.unwrap();
+            assert_eq!(signal(&pool, ep).await, (Some(1), Some(since)));
+        }
+        set_boot_time(&pool, ep, since + chrono::Duration::seconds(1))
+            .await
+            .unwrap();
+        assert_eq!(signal(&pool, ep).await, (None, None));
     }
 }

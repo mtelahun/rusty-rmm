@@ -319,6 +319,10 @@ message Endpoint {
   optional google.protobuf.Timestamp boot_time = 12;
   // Absent for revoked and macOS Endpoints.
   optional Compliance compliance = 13;
+  // The latest Update Install's reboot signal and when the Server stored it; absent until one
+  // arrives and after the Endpoint boots later.
+  optional rustyrmm.common.v1.RebootRequired reboot_required = 14;
+  optional google.protobuf.Timestamp reboot_required_since = 15;
 }
 
 enum ComplianceState {
