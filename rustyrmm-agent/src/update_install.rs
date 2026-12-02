@@ -589,6 +589,7 @@ impl Host for System {
     }
 }
 
+#[cfg(not(windows))]
 /// The flag file means yes; without it, only a notifier package makes the absence mean no.
 fn apt_reboot_required(flag_file: bool, notifier_installed: bool) -> RebootRequired {
     match (flag_file, notifier_installed) {
@@ -598,6 +599,7 @@ fn apt_reboot_required(flag_file: bool, notifier_installed: bool) -> RebootRequi
     }
 }
 
+#[cfg(not(windows))]
 /// `needs-restarting -r` exits 1 when a reboot is needed; None: the command could not run.
 fn dnf_reboot_required(exit: Option<i32>) -> RebootRequired {
     match exit {
@@ -865,6 +867,7 @@ mod tests {
         assert!(installer.host.runs.lock().unwrap().is_empty());
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn apt_signal_comes_from_the_flag_file_and_the_notifier_package() {
         assert_eq!(apt_reboot_required(true, false), RebootRequired::Yes);
@@ -872,6 +875,7 @@ mod tests {
         assert_eq!(apt_reboot_required(false, false), RebootRequired::Unknown);
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn dnf_signal_comes_from_the_exit_code() {
         assert_eq!(dnf_reboot_required(Some(1)), RebootRequired::Yes);
