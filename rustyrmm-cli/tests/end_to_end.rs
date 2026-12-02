@@ -159,6 +159,40 @@ async fn operator_pairs_an_agent_and_runs_a_command(pool: PgPool) {
         r.json(&["env", "create", "lab", "--owner", "Acme"]);
         let set = r.json(&["env", "set-owner", "lab", "Beta"]);
         assert_eq!(set["owner"], "Beta");
+        let policy = r.json(&["env", "policy", "show", "lab"]);
+        assert_eq!(policy["enabled"], false);
+        assert!(policy["length_hours"].is_number() && policy["behind_days"].is_number());
+        let by_name = r.json(&[
+            "updates",
+            "hold",
+            "add",
+            "--environment",
+            "lab",
+            "--match",
+            "kernel*",
+            "--os",
+            "apt",
+            "--note",
+            "pin",
+        ]);
+        let holds = r.json(&["updates", "holds", "--environment", "lab"]);
+        assert_eq!(holds[0]["id"], by_name["id"]);
+        assert_eq!(holds[0]["match"], "kernel*");
+        let missing = r.cli(&[
+            "updates",
+            "hold",
+            "add",
+            "--environment",
+            "NoSuchName",
+            "--match",
+            "x",
+            "--os",
+            "apt",
+            "--note",
+            "n",
+        ]);
+        assert!(!missing.status.success());
+        assert!(String::from_utf8_lossy(&missing.stderr).contains("no Environment named"));
         r.json(&["pairing-token", "create", "lab", "--expires", "1h"])
     })
     .await;
