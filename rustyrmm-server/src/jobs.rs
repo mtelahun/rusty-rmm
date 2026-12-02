@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use rustyrmm_proto::operator::v1::ComplianceState;
+use rustyrmm_proto::operator::v1::{ComplianceState, UpdateInstallRebootState};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -33,7 +33,7 @@ impl Default for Retention {
 // Fixed by Grilling: Command execution limits.
 pub const OUTCOME_UNKNOWN_GRACE: Duration = Duration::from_secs(300);
 
-/// Runs forever: the Command sweep and offline Alerts every minute; rollups and retention every
+/// Runs forever: the Command sweep, offline Alerts and reboot states every minute; rollups and retention every
 /// 5 minutes. `started_at` is when the Server started: Agents need a threshold's time to reconnect.
 pub async fn run(
     pool: PgPool,
@@ -59,6 +59,10 @@ pub async fn run(
                 public_url.as_deref(),
             )
             .await,
+        );
+        report(
+            "reboot states",
+            check_reboot_states(&pool, &sessions, started_at, Utc::now()).await,
         );
         report(
             "behind alerts",
@@ -102,6 +106,70 @@ struct AlertCandidate {
     alert_last_seen_at: Option<DateTime<Utc>>,
     /// A past Alert was resolved by hand and the Endpoint has not been Online since.
     hand_resolved: bool,
+}
+
+/// How long an Update Install may stay *rebooting* before the Endpoint counts as not back.
+const REBOOT_WAIT: chrono::Duration = chrono::Duration::minutes(30);
+
+/// Moves Update Installs that are *rebooting* or *not back* forward when the Endpoint's boot time
+/// did not change (a later boot is handled by the hello): *rebooting* for `REBOOT_WAIT` becomes
+/// *reboot failed* if the Endpoint is Online on its old boot time, else *not back*; *not back*
+/// becomes *reboot failed* once the Endpoint is Online on its old boot time. Skips Endpoints
+/// inside the startup grace. Returns the Update Installs changed.
+pub async fn check_reboot_states(
+    pool: &PgPool,
+    sessions: &Sessions,
+    started_at: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> sqlx::Result<u64> {
+    let rows: Vec<(Uuid, Uuid, i16, DateTime<Utc>, bool, i32)> = sqlx::query_as(
+        "SELECT i.id, i.endpoint_id, i.reboot_state, i.reboot_state_at,
+                e.boot_time IS NULL OR e.boot_time <= i.finished_at AS old_boot,
+                coalesce(e.offline_threshold_minutes, env.offline_threshold_minutes)
+         FROM update_installs i
+         JOIN endpoints e ON e.id = i.endpoint_id
+         JOIN environments env ON env.id = e.environment_id
+         WHERE i.reboot_state IN ($1, $2) AND i.finished_at IS NOT NULL
+               AND i.reboot_state_at IS NOT NULL",
+    )
+    .bind(UpdateInstallRebootState::Rebooting as i16)
+    .bind(UpdateInstallRebootState::NotBack as i16)
+    .fetch_all(pool)
+    .await?;
+    let mut changed = 0;
+    for (id, endpoint_id, state, state_at, old_boot, threshold) in rows {
+        if now - started_at <= chrono::Duration::minutes(threshold.into()) {
+            continue;
+        }
+        let stuck = old_boot && sessions.is_online(endpoint_id);
+        let rebooting = state == UpdateInstallRebootState::Rebooting as i16;
+        let (to, error) = match (rebooting, stuck) {
+            (true, _) if now - state_at < REBOOT_WAIT => continue,
+            (true, true) => (
+                UpdateInstallRebootState::RebootFailed,
+                Some("the Endpoint stayed online without rebooting"),
+            ),
+            (true, false) => (UpdateInstallRebootState::NotBack, None),
+            (false, true) => (
+                UpdateInstallRebootState::RebootFailed,
+                Some("the Endpoint came back without rebooting"),
+            ),
+            (false, false) => continue,
+        };
+        changed += sqlx::query(
+            "UPDATE update_installs SET reboot_state = $3, reboot_state_at = $4, reboot_error = $5
+             WHERE id = $1 AND reboot_state = $2",
+        )
+        .bind(id)
+        .bind(state)
+        .bind(to as i16)
+        .bind(now)
+        .bind(error)
+        .execute(pool)
+        .await?
+        .rows_affected();
+    }
+    Ok(changed)
 }
 
 /// Opens an Alert for each Endpoint that has been Offline past its threshold, and resolves the
@@ -1417,5 +1485,118 @@ mod tests {
             .await,
             1
         );
+    }
+
+    /// An Update Install of `ep` that finished 2 hours ago; its reboot state is `state` since
+    /// `age` ago. Returns its id.
+    async fn install_since(
+        pool: &PgPool,
+        ep: Uuid,
+        state: UpdateInstallRebootState,
+        age: i64,
+    ) -> Uuid {
+        let id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO update_installs (id, endpoint_id, endpoint_hostname, operator_username,
+                 selection, reboot, status, finished_at, reboot_state, reboot_state_at)
+             VALUES ($1, $2, 'h', 'op', 1, 1, 3, now() - interval '2 hours', $3,
+                     now() - make_interval(mins => $4::int))",
+        )
+        .bind(id)
+        .bind(ep)
+        .bind(state as i16)
+        .bind(age as i32)
+        .execute(pool)
+        .await
+        .unwrap();
+        id
+    }
+
+    async fn reboot_row(pool: &PgPool, id: Uuid) -> (i16, Option<String>) {
+        sqlx::query_as("SELECT reboot_state, reboot_error FROM update_installs WHERE id = $1")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    #[sqlx::test]
+    async fn reboot_sweep_waits_30_minutes_then_fails_or_marks_not_back(pool: PgPool) {
+        use UpdateInstallRebootState as S;
+        let now = Utc::now();
+        let started = now - chrono::Duration::hours(2);
+        let offline = endpoint(&pool).await;
+        let online = endpoint(&pool).await;
+        let sessions = Sessions::default();
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let _reg = sessions.register(online, tx);
+        let young = install_since(&pool, offline, S::Rebooting, 29).await;
+        let gone = install_since(&pool, offline, S::Rebooting, 31).await;
+        let stuck = install_since(&pool, online, S::Rebooting, 31).await;
+        assert_eq!(
+            check_reboot_states(&pool, &sessions, started, now)
+                .await
+                .unwrap(),
+            2
+        );
+        assert_eq!(reboot_row(&pool, young).await, (S::Rebooting as i16, None));
+        assert_eq!(reboot_row(&pool, gone).await, (S::NotBack as i16, None));
+        let (state, error) = reboot_row(&pool, stuck).await;
+        assert_eq!(state, S::RebootFailed as i16);
+        assert!(error.is_some());
+    }
+
+    #[sqlx::test]
+    async fn reboot_sweep_skips_the_startup_grace(pool: PgPool) {
+        use UpdateInstallRebootState as S;
+        let now = Utc::now();
+        let ep = endpoint(&pool).await;
+        let id = install_since(&pool, ep, S::Rebooting, 45).await;
+        let sessions = Sessions::default();
+        let started = now - chrono::Duration::minutes(5);
+        assert_eq!(
+            check_reboot_states(&pool, &sessions, started, now)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(reboot_row(&pool, id).await.0, S::Rebooting as i16);
+    }
+
+    #[sqlx::test]
+    async fn reboot_sweep_fails_not_back_when_online_on_the_old_boot_and_hello_wins_otherwise(
+        pool: PgPool,
+    ) {
+        use UpdateInstallRebootState as S;
+        let now = Utc::now();
+        let started = now - chrono::Duration::hours(2);
+        let ep = endpoint(&pool).await;
+        let id = install_since(&pool, ep, S::NotBack, 1).await;
+        let sessions = Sessions::default();
+        // Offline: stays not back until a newer boot arrives.
+        assert_eq!(
+            check_reboot_states(&pool, &sessions, started, now)
+                .await
+                .unwrap(),
+            0
+        );
+        let later = install_since(&pool, ep, S::NotBack, 1).await;
+        crate::ingest::set_boot_time(&pool, ep, now).await.unwrap();
+        assert_eq!(reboot_row(&pool, id).await.0, S::Back as i16);
+        assert_eq!(reboot_row(&pool, later).await.0, S::Back as i16);
+        // Online on an old boot time: not back becomes reboot failed.
+        let other = endpoint(&pool).await;
+        let stuck = install_since(&pool, other, S::NotBack, 1).await;
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let _reg = sessions.register(other, tx);
+        assert_eq!(
+            check_reboot_states(&pool, &sessions, started, now)
+                .await
+                .unwrap(),
+            1
+        );
+        let (state, error) = reboot_row(&pool, stuck).await;
+        assert_eq!(state, S::RebootFailed as i16);
+        assert!(error.is_some());
     }
 }
