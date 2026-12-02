@@ -25,7 +25,7 @@ Create the `rustyrmm` user, then install the binary from the release installer i
 ```sh
 useradd --system --no-create-home --shell /usr/sbin/nologin rustyrmm
 curl --proto '=https' --tlsv1.2 -LsSf \
-  https://github.com/mtelahun/rusty-rmm/releases/download/v0.2.5/rustyrmm-server-installer.sh \
+  https://github.com/mtelahun/rusty-rmm/releases/download/v0.2.9/rustyrmm-server-installer.sh \
   | CARGO_HOME=/opt/rustyrmm INSTALLER_NO_MODIFY_PATH=1 sh
 /opt/rustyrmm/bin/rustyrmm-server --version
 ```
@@ -156,7 +156,7 @@ As root, rerun the installer with the new release's version, then restart. The S
 
 ```sh
 curl --proto '=https' --tlsv1.2 -LsSf \
-  https://github.com/mtelahun/rusty-rmm/releases/download/v0.2.5/rustyrmm-server-installer.sh \
+  https://github.com/mtelahun/rusty-rmm/releases/download/v0.2.9/rustyrmm-server-installer.sh \
   | CARGO_HOME=/opt/rustyrmm INSTALLER_NO_MODIFY_PATH=1 sh
 systemctl restart rustyrmm-server
 /opt/rustyrmm/bin/rustyrmm-server --version
@@ -172,7 +172,7 @@ Linux/macOS:
 
 ```sh
 curl --proto '=https' --tlsv1.2 -LsSf \
-  https://github.com/mtelahun/rusty-rmm/releases/download/v0.2.5/rustyrmm-agent-installer.sh | sh
+  https://github.com/mtelahun/rusty-rmm/releases/download/v0.2.9/rustyrmm-agent-installer.sh | sh
 sudo ~/.cargo/bin/rustyrmm-agent uninstall-service
 sudo ~/.cargo/bin/rustyrmm-agent install-service
 /usr/local/bin/rustyrmm-agent --version
@@ -181,7 +181,7 @@ sudo ~/.cargo/bin/rustyrmm-agent install-service
 Windows (PowerShell as Administrator):
 
 ```powershell
-powershell -ExecutionPolicy Bypass -c "[Net.ServicePointManager]::SecurityProtocol = 'Tls12'; irm https://github.com/mtelahun/rusty-rmm/releases/download/v0.2.5/rustyrmm-agent-installer.ps1 | iex"
+powershell -ExecutionPolicy Bypass -c "[Net.ServicePointManager]::SecurityProtocol = 'Tls12'; irm https://github.com/mtelahun/rusty-rmm/releases/download/v0.2.9/rustyrmm-agent-installer.ps1 | iex"
 & "$env:USERPROFILE\.cargo\bin\rustyrmm-agent.exe" uninstall-service
 & "$env:USERPROFILE\.cargo\bin\rustyrmm-agent.exe" install-service
 ```
