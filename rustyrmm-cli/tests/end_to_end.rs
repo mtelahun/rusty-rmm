@@ -162,6 +162,11 @@ async fn operator_pairs_an_agent_and_runs_a_command(pool: PgPool) {
         let policy = r.json(&["env", "policy", "show", "lab"]);
         assert_eq!(policy["enabled"], false);
         assert!(policy["length_hours"].is_number() && policy["behind_days"].is_number());
+        let set = r.json(&[
+            "env", "policy", "set", "lab", "--days", "mon", "--start", "02:00", "--length", "3",
+        ]);
+        assert_eq!(set["enabled"], true);
+        assert_eq!(set["length_hours"], 3);
         let by_name = r.json(&[
             "updates",
             "hold",
@@ -223,6 +228,7 @@ async fn operator_pairs_an_agent_and_runs_a_command(pool: PgPool) {
         let r = rig.clone();
         let list = blocking(move || r.json(&["endpoint", "list"])).await;
         if let Some(e) = list.as_array().unwrap().first() {
+            assert!(e["compliance"].is_string(), "list rows carry compliance");
             if e["online"] == "yes" && !e["hostname"].as_str().unwrap().is_empty() {
                 hostname = e["hostname"].as_str().unwrap().to_owned();
                 break;
@@ -271,6 +277,11 @@ async fn operator_pairs_an_agent_and_runs_a_command(pool: PgPool) {
     assert_eq!(commands[0]["exit"], "7");
     assert_eq!(commands[0]["operator"], "admin");
     assert_eq!(show["hostname"], hostname.as_str());
+    if !show["compliance"].is_null() {
+        for k in ["compliance_reasons", "held_updates", "last_check_failed"] {
+            assert!(show[k].is_string(), "{k} is shown with Compliance");
+        }
+    }
 
     let (r, h) = (rig.clone(), hostname.clone());
     let after = blocking(move || {
