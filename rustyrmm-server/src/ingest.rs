@@ -3,6 +3,7 @@
 use chrono::{DateTime, Utc};
 use prost::Message;
 use rustyrmm_proto::common::v1::{Inventory, PendingUpdates, Sample};
+use rustyrmm_proto::operator::v1::UpdateInstallRebootState;
 use serde_json::json;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -179,6 +180,18 @@ pub async fn set_boot_time(
         .bind(endpoint_id)
         .execute(pool)
         .await?;
+    // Both clocks are the Agent's. Rows already Back or Reboot failed stay final.
+    sqlx::query(
+        "UPDATE update_installs SET reboot_state = $3, reboot_state_at = now()
+         WHERE endpoint_id = $1 AND reboot_state IN ($4, $5) AND finished_at < $2",
+    )
+    .bind(endpoint_id)
+    .bind(boot_time)
+    .bind(UpdateInstallRebootState::Back as i16)
+    .bind(UpdateInstallRebootState::Rebooting as i16)
+    .bind(UpdateInstallRebootState::NotBack as i16)
+    .execute(pool)
+    .await?;
     Ok(())
 }
 
@@ -463,5 +476,73 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(signal(&pool, ep).await, (None, None));
+    }
+
+    /// An Update Install finished an hour ago with the given reboot state.
+    async fn install_in(pool: &PgPool, ep: Uuid, state: UpdateInstallRebootState) -> Uuid {
+        let id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO update_installs (id, endpoint_id, endpoint_hostname, operator_username,
+                 selection, reboot, status, finished_at, reboot_state)
+             VALUES ($1, $2, 'h', 'op', 1, 1, 3, now() - interval '1 hour', $3)",
+        )
+        .bind(id)
+        .bind(ep)
+        .bind(state as i16)
+        .execute(pool)
+        .await
+        .unwrap();
+        id
+    }
+
+    async fn reboot_state_of(pool: &PgPool, id: Uuid) -> (i16, bool) {
+        sqlx::query_as(
+            "SELECT reboot_state, reboot_state_at IS NOT NULL FROM update_installs WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    #[sqlx::test]
+    async fn reboot_hello_with_a_later_boot_marks_installs_back(pool: PgPool) {
+        use UpdateInstallRebootState as S;
+        let ep = endpoint(&pool).await;
+        let rebooting = install_in(&pool, ep, S::Rebooting).await;
+        let not_back = install_in(&pool, ep, S::NotBack).await;
+        let failed = install_in(&pool, ep, S::RebootFailed).await;
+        let not_needed = install_in(&pool, ep, S::NotNeeded).await;
+        let unknown = install_in(&pool, ep, S::Unknown).await;
+        // Older than the install's finish: nothing changes.
+        set_boot_time(&pool, ep, Utc::now() - chrono::Duration::hours(2))
+            .await
+            .unwrap();
+        assert_eq!(
+            reboot_state_of(&pool, rebooting).await,
+            (S::Rebooting as i16, false)
+        );
+        assert_eq!(
+            reboot_state_of(&pool, not_back).await,
+            (S::NotBack as i16, false)
+        );
+        set_boot_time(&pool, ep, Utc::now()).await.unwrap();
+        assert_eq!(
+            reboot_state_of(&pool, rebooting).await,
+            (S::Back as i16, true)
+        );
+        assert_eq!(
+            reboot_state_of(&pool, not_back).await,
+            (S::Back as i16, true)
+        );
+        assert_eq!(
+            reboot_state_of(&pool, failed).await.0,
+            S::RebootFailed as i16
+        );
+        assert_eq!(
+            reboot_state_of(&pool, not_needed).await.0,
+            S::NotNeeded as i16
+        );
+        assert_eq!(reboot_state_of(&pool, unknown).await.0, S::Unknown as i16);
     }
 }
