@@ -1625,7 +1625,7 @@ const ENDPOINT_SELECT: &str =
          ORDER BY i.received_at DESC, i.id DESC LIMIT 1),
         e.alerts_enabled, e.offline_threshold_minutes,
         EXISTS (SELECT 1 FROM alerts a WHERE a.endpoint_id = e.id AND a.resolved_at IS NULL),
-        e.boot_time
+        e.boot_time, e.reboot_required, e.reboot_required_since
      FROM endpoints e";
 type EndpointRow = (
     Uuid,
@@ -1638,6 +1638,8 @@ type EndpointRow = (
     bool,
     Option<i32>,
     bool,
+    Option<DateTime<Utc>>,
+    Option<i16>,
     Option<DateTime<Utc>>,
 );
 
@@ -2054,6 +2056,8 @@ impl OperatorApi {
             offline_threshold_minutes,
             alert_open,
             boot_time,
+            reboot_required,
+            reboot_required_since,
         ): EndpointRow,
     ) -> Endpoint {
         Endpoint {
@@ -2070,6 +2074,8 @@ impl OperatorApi {
             alert_open,
             boot_time: boot_time.map(ts),
             compliance: None,
+            reboot_required: reboot_required.map(i32::from),
+            reboot_required_since: reboot_required_since.map(ts),
         }
     }
 
@@ -2791,7 +2797,7 @@ mod tests {
     // --- Endpoint, Monitoring and Command calls ---
 
     use rustyrmm_proto::agent::v1::{server_message, CheckUpdatesDone, ProcessList};
-    use rustyrmm_proto::common::v1::ProcessInfo;
+    use rustyrmm_proto::common::v1::{ProcessInfo, RebootRequired};
 
     async fn env_and_endpoints(pool: &PgPool, hostnames: &[&str]) -> Vec<Uuid> {
         let env = Uuid::now_v7();
@@ -5372,5 +5378,32 @@ mod tests {
             .unwrap()
             .into_inner();
         assert_eq!(one.compliance.unwrap().behind_days, 30);
+    }
+
+    #[sqlx::test]
+    async fn endpoints_carry_the_reboot_signal_when_set(pool: PgPool) {
+        let (mut client, pool, _sessions) = start_with_sessions(pool).await;
+        let token = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let eps = env_and_endpoints(&pool, &["a"]).await;
+        let req = || {
+            authed(
+                GetEndpointRequest {
+                    id: eps[0].to_string(),
+                },
+                &token,
+            )
+        };
+        let e = client.get_endpoint(req()).await.unwrap().into_inner();
+        assert_eq!((e.reboot_required, e.reboot_required_since), (None, None));
+        sqlx::query(
+            "UPDATE endpoints SET reboot_required = 1, reboot_required_since = now() WHERE id = $1",
+        )
+        .bind(eps[0])
+        .execute(&pool)
+        .await
+        .unwrap();
+        let e = client.get_endpoint(req()).await.unwrap().into_inner();
+        assert_eq!(e.reboot_required, Some(RebootRequired::Yes as i32));
+        assert!(e.reboot_required_since.is_some());
     }
 }

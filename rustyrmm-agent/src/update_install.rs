@@ -12,8 +12,8 @@ use std::time::{Duration, SystemTime};
 use prost::Message;
 use rustyrmm_proto::agent::v1::{agent_message, AgentMessage, UpdateInstallStarted};
 use rustyrmm_proto::common::v1::{
-    UpdateInstallOutcome, UpdateInstallOutcomeKind, UpdateInstallRequest, UpdateResult,
-    UpdateResultStatus, UpdateSelection, UpdateStatus,
+    RebootRequired, UpdateInstallOutcome, UpdateInstallOutcomeKind, UpdateInstallRequest,
+    UpdateResult, UpdateResultStatus, UpdateSelection, UpdateStatus,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, Notify};
@@ -99,6 +99,10 @@ pub trait Host: Send + Sync + 'static {
     }
     /// The read-only Update check (counts).
     fn check(&self) -> impl Future<Output = UpdateStatus> + Send;
+    /// Whether the machine needs a reboot. Unknown unless the host can tell (Linux).
+    fn reboot_required(&self, _manager: Manager) -> impl Future<Output = RebootRequired> + Send {
+        async { RebootRequired::Unknown }
+    }
 }
 
 /// The Agent's Update Install, shared across Sessions.
@@ -197,59 +201,69 @@ impl<H: Host> Installer<H> {
             None
         };
         let Some((manager, pending)) = pending else {
-            return self.record(
-                record,
-                UpdateInstallOutcomeKind::FailedToStart,
-                Vec::new(),
-                None,
-            );
+            return self
+                .record(
+                    record,
+                    UpdateInstallOutcomeKind::FailedToStart,
+                    Vec::new(),
+                    None,
+                )
+                .await;
         };
         (record.manager, record.pending) = (manager, pending);
         if let Some(reason) = self.host.busy(manager).await {
             eprintln!("Update Install {}: busy: {reason}", record.id);
             let _ = std::fs::write(log_path(&self.dir, &record.id), format!("{reason}\n"));
-            return self.record(
-                record,
-                UpdateInstallOutcomeKind::RejectedBusy,
-                Vec::new(),
-                None,
-            );
+            return self
+                .record(
+                    record,
+                    UpdateInstallOutcomeKind::RejectedBusy,
+                    Vec::new(),
+                    None,
+                )
+                .await;
         }
         if record.pending.is_empty() {
             // Nothing to do; never run the package manager without packages (dnf would
             // upgrade everything).
             let check = self.host.check().await;
-            return self.record(
-                record,
-                UpdateInstallOutcomeKind::Finished,
-                Vec::new(),
-                Some(check),
-            );
+            return self
+                .record(
+                    record,
+                    UpdateInstallOutcomeKind::Finished,
+                    Vec::new(),
+                    Some(check),
+                )
+                .await;
         }
 
         if let Err(e) = save(&self.dir, &record) {
             eprintln!("Update Install {}: cannot write its state: {e}", record.id);
-            return self.record(
-                record,
-                UpdateInstallOutcomeKind::FailedToStart,
-                Vec::new(),
-                None,
-            );
+            return self
+                .record(
+                    record,
+                    UpdateInstallOutcomeKind::FailedToStart,
+                    Vec::new(),
+                    None,
+                )
+                .await;
         }
         if let Err(e) = self.host.start(&record, &self.dir).await {
             eprintln!("Update Install {}: cannot start: {e:#}", record.id);
-            return self.record(
-                record,
-                UpdateInstallOutcomeKind::FailedToStart,
-                Vec::new(),
-                None,
-            );
+            return self
+                .record(
+                    record,
+                    UpdateInstallOutcomeKind::FailedToStart,
+                    Vec::new(),
+                    None,
+                )
+                .await;
         }
         Begin::Started
     }
 
     /// Records an outcome; resent until acknowledged.
-    fn record(
+    async fn record(
         &self,
         mut record: Record,
         kind: UpdateInstallOutcomeKind,
@@ -257,6 +271,11 @@ impl<H: Host> Installer<H> {
         updates: Option<UpdateStatus>,
     ) -> Begin {
         let mut o = outcome(&record.id, kind, SystemTime::now());
+        o.reboot_required = if kind == UpdateInstallOutcomeKind::Finished {
+            self.host.reboot_required(record.manager).await
+        } else {
+            RebootRequired::Unknown
+        } as i32;
         o.started_at = Some(prost_types::Timestamp {
             seconds: record.started_at,
             nanos: 0,
@@ -309,7 +328,8 @@ impl<H: Host> Installer<H> {
                         UpdateInstallOutcomeKind::Finished,
                         results,
                         Some(check),
-                    );
+                    )
+                    .await;
                 }
                 None => {
                     self.record(
@@ -317,7 +337,8 @@ impl<H: Host> Installer<H> {
                         UpdateInstallOutcomeKind::Interrupted,
                         Vec::new(),
                         None,
-                    );
+                    )
+                    .await;
                 }
             }
             self.ready.notify_one();
@@ -544,6 +565,46 @@ impl Host for System {
     async fn check(&self) -> UpdateStatus {
         updates::check().await.0
     }
+
+    async fn reboot_required(&self, manager: Manager) -> RebootRequired {
+        match manager {
+            Manager::Apt => {
+                let mut installed = false;
+                for package in ["update-notifier-common", "reboot-notifier"] {
+                    let status =
+                        updates::output("dpkg-query", &["-W", "-f=${Status}", package]).await;
+                    installed |= matches!(status, Some((0, s)) if s.ends_with("ok installed"));
+                }
+                apt_reboot_required(Path::new("/var/run/reboot-required").exists(), installed)
+            }
+            Manager::Dnf => {
+                let mut code = updates::output("dnf", &["needs-restarting", "-r"]).await;
+                if code.is_none() {
+                    code = updates::output("dnf5", &["needs-restarting"]).await;
+                }
+                dnf_reboot_required(code.map(|(c, _)| c))
+            }
+            Manager::Windows => RebootRequired::Unknown,
+        }
+    }
+}
+
+/// The flag file means yes; without it, only a notifier package makes the absence mean no.
+fn apt_reboot_required(flag_file: bool, notifier_installed: bool) -> RebootRequired {
+    match (flag_file, notifier_installed) {
+        (true, _) => RebootRequired::Yes,
+        (false, true) => RebootRequired::No,
+        (false, false) => RebootRequired::Unknown,
+    }
+}
+
+/// `needs-restarting -r` exits 1 when a reboot is needed; None: the command could not run.
+fn dnf_reboot_required(exit: Option<i32>) -> RebootRequired {
+    match exit {
+        Some(1) => RebootRequired::Yes,
+        Some(0) => RebootRequired::No,
+        _ => RebootRequired::Unknown,
+    }
 }
 
 /// Whether another process holds a write lock on the file. dpkg, apt and rpm use fcntl record
@@ -581,6 +642,7 @@ mod tests {
         pending: Mutex<VecDeque<Vec<String>>>,
         units: Mutex<VecDeque<Unit>>,
         locked: bool,
+        reboot: bool,
         reason: Option<String>,
         runs: Mutex<Vec<Vec<String>>>,
     }
@@ -616,6 +678,13 @@ mod tests {
             UpdateStatus {
                 regular: Some(0),
                 security: Some(0),
+            }
+        }
+        async fn reboot_required(&self, _: Manager) -> RebootRequired {
+            if self.reboot {
+                RebootRequired::Yes
+            } else {
+                RebootRequired::No
             }
         }
     }
@@ -794,6 +863,55 @@ mod tests {
             UpdateInstallOutcomeKind::RejectedBusy
         );
         assert!(installer.host.runs.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn apt_signal_comes_from_the_flag_file_and_the_notifier_package() {
+        assert_eq!(apt_reboot_required(true, false), RebootRequired::Yes);
+        assert_eq!(apt_reboot_required(false, true), RebootRequired::No);
+        assert_eq!(apt_reboot_required(false, false), RebootRequired::Unknown);
+    }
+
+    #[test]
+    fn dnf_signal_comes_from_the_exit_code() {
+        assert_eq!(dnf_reboot_required(Some(1)), RebootRequired::Yes);
+        assert_eq!(dnf_reboot_required(Some(0)), RebootRequired::No);
+        assert_eq!(dnf_reboot_required(None), RebootRequired::Unknown);
+        assert_eq!(dnf_reboot_required(Some(2)), RebootRequired::Unknown);
+    }
+
+    #[tokio::test]
+    async fn outcomes_carry_the_signal_only_when_finished() {
+        let signal = |o: &UpdateInstallOutcome| RebootRequired::try_from(o.reboot_required);
+        let dir = tempfile::tempdir().unwrap();
+        let host = Fake {
+            reboot: true,
+            ..Fake::new(&[&[]], &[])
+        };
+        let installer = Installer::new(dir.path(), host);
+        installer.begin(request()).await;
+        let o = installer.unsent().unwrap();
+        assert_eq!(kind(&o), UpdateInstallOutcomeKind::Finished);
+        assert_eq!(signal(&o), Ok(RebootRequired::Yes));
+
+        let dir = tempfile::tempdir().unwrap();
+        let host = Fake {
+            locked: true,
+            reboot: true,
+            ..Fake::new(&[&["openssl"]], &[])
+        };
+        let installer = Installer::new(dir.path(), host);
+        installer.begin(request()).await;
+        let o = installer.unsent().unwrap();
+        assert_eq!(kind(&o), UpdateInstallOutcomeKind::RejectedBusy);
+        assert_eq!(signal(&o), Ok(RebootRequired::Unknown));
+
+        let dir = tempfile::tempdir().unwrap();
+        let installer = Installer::new(dir.path(), Fake::new(&[], &[]));
+        installer.begin(request()).await;
+        let o = installer.unsent().unwrap();
+        assert_eq!(kind(&o), UpdateInstallOutcomeKind::FailedToStart);
+        assert_eq!(signal(&o), Ok(RebootRequired::Unknown));
     }
 
     #[tokio::test]

@@ -200,6 +200,13 @@ message UpdateResult {
   optional int32 exit_code = 3;
 }
 
+enum RebootRequired {
+  REBOOT_REQUIRED_UNSPECIFIED = 0;
+  REBOOT_REQUIRED_YES = 1;
+  REBOOT_REQUIRED_NO = 2;
+  REBOOT_REQUIRED_UNKNOWN = 3;
+}
+
 message UpdateInstallOutcome {
   string id = 1;
   UpdateInstallOutcomeKind kind = 2;
@@ -208,4 +215,6 @@ message UpdateInstallOutcome {
   google.protobuf.Timestamp finished_at = 5;
   // The fresh read-only Update check after the install.
   UpdateStatus updates = 6;
+  // Whether the Endpoint needs a reboot, evaluated when the outcome was recorded.
+  RebootRequired reboot_required = 7;
 }
