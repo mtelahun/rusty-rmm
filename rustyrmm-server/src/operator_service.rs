@@ -1578,10 +1578,18 @@ fn alert(
     Alert {
         id: id.to_string(),
         endpoint_id: endpoint_id.to_string(),
-        message: format!(
-            "{hostname} has been offline since {}",
-            last_seen_at.format("%Y-%m-%d %H:%M UTC")
-        ),
+        message: match kind {
+            2 => format!(
+                "{hostname} is Behind on Updates: a security Update has been pending too long, or the Update list is stale."
+            ),
+            3 => format!(
+                "{hostname} has not come back since its reboot, and did not return within 30 minutes."
+            ),
+            _ => format!(
+                "{hostname} has been offline since {}",
+                last_seen_at.format("%Y-%m-%d %H:%M UTC")
+            ),
+        },
         hostname,
         environment_id: environment_id.to_string(),
         environment_name,
@@ -2222,6 +2230,42 @@ mod tests {
     use super::*;
     use rustyrmm_proto::operator::v1::operator_service_client::OperatorServiceClient;
     use tonic::transport::{Certificate, Channel, ClientTlsConfig};
+
+    #[test]
+    fn alert_message_per_kind() {
+        use chrono::TimeZone;
+        let msg = |kind| {
+            let t = Utc.with_ymd_and_hms(2026, 1, 2, 3, 4, 5).unwrap();
+            let row: AlertRow = (
+                Uuid::nil(),
+                Uuid::nil(),
+                "h".into(),
+                Uuid::nil(),
+                "lab".into(),
+                None,
+                1,
+                kind,
+                t,
+                t,
+                None,
+                None,
+                None,
+            );
+            alert(row).message
+        };
+        let offline = "h has been offline since 2026-01-02 03:04 UTC";
+        assert_eq!(msg(1), offline);
+        assert_eq!(msg(0), offline);
+        assert_eq!(msg(99), offline);
+        assert_eq!(
+            msg(2),
+            "h is Behind on Updates: a security Update has been pending too long, or the Update list is stale."
+        );
+        assert_eq!(
+            msg(3),
+            "h has not come back since its reboot, and did not return within 30 minutes."
+        );
+    }
 
     const PASSWORD: &str = "correct horse battery";
 
