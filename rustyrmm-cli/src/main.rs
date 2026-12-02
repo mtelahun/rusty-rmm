@@ -1548,6 +1548,8 @@ mod tests {
         };
         assert!(try_set("8").is_ok());
         assert!(try_set("9").is_err());
+        // No threshold flags: still parses.
+        assert!(try_set("1").is_ok());
         let with = |flag: &str, v: &str| {
             Cli::try_parse_from([
                 "rustyrmm",
