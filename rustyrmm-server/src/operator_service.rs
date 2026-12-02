@@ -1798,9 +1798,9 @@ fn from_ts(t: prost_types::Timestamp) -> Option<DateTime<Utc>> {
     DateTime::from_timestamp(t.seconds, u32::try_from(t.nanos).ok()?)
 }
 
-const HOLD_SELECT: &str = "SELECT id, environment_id, endpoint_id, os, match_pattern, note, expires_at, created_by, created_at, ended_at FROM holds";
+pub(crate) const HOLD_SELECT: &str = "SELECT id, environment_id, endpoint_id, os, match_pattern, note, expires_at, created_by, created_at, ended_at FROM holds";
 
-type HoldRow = (
+pub(crate) type HoldRow = (
     Uuid,
     Uuid,
     Option<Uuid>,
@@ -1813,7 +1813,7 @@ type HoldRow = (
     Option<DateTime<Utc>>,
 );
 
-fn hold_from_row(r: HoldRow) -> Hold {
+pub(crate) fn hold_from_row(r: HoldRow) -> Hold {
     Hold {
         id: r.0.to_string(),
         environment_id: r.1.to_string(),
@@ -1903,91 +1903,13 @@ impl OperatorApi {
         if ids.is_empty() {
             return Ok(());
         }
-        type Stored = (
-            Uuid,
-            Uuid,
-            Option<DateTime<Utc>>,
-            Option<DateTime<Utc>>,
-            bool,
-        );
-        let stored: Vec<Stored> = sqlx::query_as(
-            "SELECT id, environment_id, update_metadata_refreshed_at, behind_since,
-                        update_check_failed_at IS NOT NULL
-                 FROM endpoints WHERE id = ANY($1)",
-        )
-        .bind(&ids)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(internal)?;
-        let pending: Vec<(Uuid, String, Option<bool>)> = sqlx::query_as(
-            "SELECT endpoint_id, install_key, security FROM pending_updates
-             WHERE endpoint_id = ANY($1)",
-        )
-        .bind(&ids)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(internal)?;
-        let env_ids: Vec<Uuid> = stored.iter().map(|s| s.1).collect();
-        let policies: Vec<(Uuid, i32, i32)> = sqlx::query_as(
-            "SELECT environment_id, behind_days, stale_days FROM update_policies
-             WHERE environment_id = ANY($1)",
-        )
-        .bind(&env_ids)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(internal)?;
-        let holds: Vec<Hold> = sqlx::query_as::<_, HoldRow>(&format!(
-            "{HOLD_SELECT} WHERE environment_id = ANY($1)
-             AND ended_at IS NULL AND (expires_at IS NULL OR expires_at > now())"
-        ))
-        .bind(&env_ids)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(internal)?
-        .into_iter()
-        .map(hold_from_row)
-        .collect();
-        let now = Utc::now();
+        let mut computed = compliance::load(&self.pool, &ids, Utc::now())
+            .await
+            .map_err(internal)?;
         for e in endpoints.iter_mut().filter(|e| tracked(e)) {
-            let Ok(id) = e.id.parse::<Uuid>() else {
-                continue;
-            };
-            let Some((_, env, refreshed_at, behind_since, failed)) =
-                stored.iter().find(|s| s.0 == id)
-            else {
-                continue;
-            };
-            let (behind_days, stale_days) = policies
-                .iter()
-                .find(|p| p.0 == *env)
-                .map_or((14, 7), |p| (p.1 as u32, p.2 as u32));
-            let pending: Vec<(String, Option<bool>)> = pending
-                .iter()
-                .filter(|p| p.0 == id)
-                .map(|p| (p.1.clone(), p.2))
-                .collect();
-            let holds: Vec<Hold> = holds
-                .iter()
-                .filter(|h| {
-                    h.environment_id == env.to_string()
-                        && h.endpoint_id.as_deref().is_none_or(|x| x == e.id)
-                })
-                .cloned()
-                .collect();
-            e.compliance = Some(compliance::compute(
-                &compliance::Stored {
-                    refreshed_at: *refreshed_at,
-                    behind_since: *behind_since,
-                    last_check_failed: *failed,
-                    pending: &pending,
-                },
-                &holds,
-                &compliance::Thresholds {
-                    behind_days,
-                    stale_days,
-                },
-                now,
-            ));
+            if let Ok(id) = e.id.parse::<Uuid>() {
+                e.compliance = computed.remove(&id);
+            }
         }
         Ok(())
     }

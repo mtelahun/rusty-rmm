@@ -94,6 +94,8 @@ pub struct Change {
     pub last_seen_at: DateTime<Utc>,
     /// Some for "back online".
     pub offline_seconds: Option<i64>,
+    /// Some(true) for "went behind", Some(false) for "no longer behind"; None for offline changes.
+    pub behind: Option<bool>,
 }
 
 /// Replaces control characters (CR and LF included) so a name cannot add lines or headers.
@@ -110,19 +112,45 @@ fn endpoints(n: usize) -> String {
 /// The (subject, plain-text body) of one Operator's digest for one Environment.
 pub fn digest(environment: &str, public_url: &str, changes: &[Change]) -> (String, String) {
     let environment = clean(environment);
-    let (back, offline): (Vec<_>, Vec<_>) =
-        changes.iter().partition(|c| c.offline_seconds.is_some());
-    let subject = match (offline.len(), back.len()) {
-        (n, 0) => format!("{} in {environment} went offline", endpoints(n)),
-        (0, n) => format!("{} in {environment} back online", endpoints(n)),
-        (n, m) => format!(
-            "{environment}: {} went offline, {m} back online",
-            endpoints(n)
-        ),
+    let mut lists: [Vec<&Change>; 4] = Default::default();
+    for c in changes {
+        let i = match (c.behind, c.offline_seconds) {
+            (Some(true), _) => 2,
+            (Some(false), _) => 3,
+            (None, None) => 0,
+            (None, Some(_)) => 1,
+        };
+        lists[i].push(c);
+    }
+    let titles = [
+        "went offline",
+        "back online",
+        "went behind",
+        "no longer behind",
+    ];
+    let mut parts = lists
+        .iter()
+        .zip(titles)
+        .filter(|(l, _)| !l.is_empty())
+        .map(|(l, t)| (l.len(), t));
+    let (n, t) = parts.next().unwrap_or((0, titles[0]));
+    let rest: Vec<String> = parts.map(|(n, t)| format!("{n} {t}")).collect();
+    let subject = if rest.is_empty() {
+        format!("{} in {environment} {t}", endpoints(n))
+    } else {
+        format!("{environment}: {} {t}, {}", endpoints(n), rest.join(", "))
     };
     let base = public_url.trim_end_matches('/');
     let mut body = String::new();
-    for (title, list) in [("Went offline", offline), ("Back online", back)] {
+    for (title, list) in [
+        "Went offline",
+        "Back online",
+        "Went behind",
+        "No longer behind",
+    ]
+    .into_iter()
+    .zip(lists)
+    {
         if list.is_empty() {
             continue;
         }
@@ -281,6 +309,7 @@ mod tests {
             hostname: hostname.into(),
             last_seen_at: Utc::now(),
             offline_seconds,
+            behind: None,
         }
     }
 
@@ -291,6 +320,28 @@ mod tests {
             (minutes(1), minutes(2), minutes(3), minutes(4)),
             (Some(1), Some(5), Some(25), None)
         );
+    }
+
+    #[test]
+    fn behind_changes_are_named_in_subject_and_body() {
+        let behind = |h, b| Change {
+            behind: Some(b),
+            ..change(h, None)
+        };
+        let url = "https://rmm.example.com";
+        let (subject, body) = digest("lab", url, &[behind("a", true), behind("b", true)]);
+        assert_eq!(subject, "2 Endpoints in lab went behind");
+        assert!(body.starts_with("Went behind:\n- a (last seen "));
+        let (subject, body) = digest(
+            "lab",
+            url,
+            &[change("c", None), behind("a", true), behind("b", false)],
+        );
+        assert_eq!(
+            subject,
+            "lab: 1 Endpoint went offline, 1 went behind, 1 no longer behind"
+        );
+        assert!(body.contains("No longer behind:\n- b "));
     }
 
     #[test]
