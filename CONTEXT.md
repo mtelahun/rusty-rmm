@@ -57,7 +57,7 @@ A condition on an Endpoint that needs an Operator's attention, of one kind: offl
 _Avoid_: Incident, alarm
 
 **Notification**:
-A message to one Operator through one channel (the web UI, email, or both, chosen per recipient) about an Alert of any kind opening or resolving. Operators in the Environment's recipient list who can access it each get their own; email batches one check's changes in an Environment into a single digest.
+A message to one Operator through one channel (the web UI, email, or both, chosen per recipient) about an Alert of any kind opening or resolving: went offline, back online, went behind, or no longer behind. Operators in the Environment's recipient list who can access it each get their own; email batches one check's changes in an Environment into a single digest.
 _Avoid_: Alert (that is the condition, not the message)
 
 **Revoked**:

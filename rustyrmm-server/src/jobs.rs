@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use rustyrmm_proto::operator::v1::ComplianceState;
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -59,6 +60,10 @@ pub async fn run(
             )
             .await,
         );
+        report(
+            "behind alerts",
+            check_behind_alerts(&pool, Utc::now(), public_url.as_deref()).await,
+        );
         if n % 5 == 0 {
             report("sample rollup", rollup_samples(&pool).await);
             report("retention", apply_retention(&pool, retention).await);
@@ -77,6 +82,10 @@ const WENT_OFFLINE: i16 = 1;
 const BACK_ONLINE: i16 = 2;
 /// `alerts.kind` of an offline Alert.
 const OFFLINE: i16 = 1;
+const WENT_BEHIND: i16 = 3;
+const NO_LONGER_BEHIND: i16 = 4;
+/// `alerts.kind` of a Behind Alert.
+const BEHIND: i16 = 2;
 
 /// An Endpoint, its effective threshold in minutes, and its open Alert (id, last_seen_at), if any.
 #[derive(sqlx::FromRow)]
@@ -126,7 +135,7 @@ pub async fn check_offline_alerts(
     .await?;
     let mut changed = 0;
     // (Operator, Environment) to the Environment's name and the Endpoints that changed.
-    let mut digests: BTreeMap<(Uuid, Uuid), (String, Vec<email::Change>)> = BTreeMap::new();
+    let mut digests = Digests::new();
     for c in candidates {
         let online = sessions.is_online(c.id);
         let threshold = chrono::Duration::minutes(c.threshold_minutes.into());
@@ -177,49 +186,14 @@ pub async fn check_offline_alerts(
             _ => continue,
         };
         if let Some((kind, seen, offline_seconds)) = notify {
-            let recipients: Vec<(Uuid, bool, bool)> = sqlx::query_as(
-                "SELECT r.operator_id, r.dashboard, r.email AND o.email IS NOT NULL
-                 FROM environment_alert_recipients r
-                 JOIN operators o ON o.id = r.operator_id
-                 WHERE r.environment_id = $1
-                   AND (o.is_admin OR EXISTS (SELECT 1 FROM environment_members m
-                                              WHERE m.environment_id = r.environment_id
-                                                AND m.operator_id = r.operator_id))",
+            pending = notify_recipients(
+                &mut tx,
+                (c.id, c.environment_id, &c.hostname),
+                (kind, seen, offline_seconds),
+                now,
+                public_url,
             )
-            .bind(c.environment_id)
-            .fetch_all(&mut *tx)
             .await?;
-            for (operator_id, dashboard, email) in recipients {
-                if email && public_url.is_some() {
-                    pending.push((
-                        operator_id,
-                        email::Change {
-                            endpoint_id: c.id,
-                            hostname: c.hostname.clone(),
-                            last_seen_at: seen,
-                            offline_seconds,
-                        },
-                    ));
-                }
-                if !dashboard {
-                    continue;
-                }
-                sqlx::query(
-                    "INSERT INTO notifications (id, operator_id, environment_id, hostname, kind,
-                                                last_seen_at, offline_seconds, created_at)
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
-                )
-                .bind(Uuid::now_v7())
-                .bind(operator_id)
-                .bind(c.environment_id)
-                .bind(&c.hostname)
-                .bind(kind)
-                .bind(seen)
-                .bind(offline_seconds)
-                .bind(now)
-                .execute(&mut *tx)
-                .await?;
-            }
         }
         tx.commit().await?;
         for (operator_id, change) in pending {
@@ -231,22 +205,207 @@ pub async fn check_offline_alerts(
         }
         changed += 1;
     }
-    if let Some(public_url) = public_url {
-        for ((operator_id, _), (environment, changes)) in digests {
-            let (subject, body) = email::digest(&environment, public_url, &changes);
-            let queued = sqlx::query(
-                "INSERT INTO email_outbox (id, operator_id, subject, body) VALUES ($1, $2, $3, $4)",
-            )
-            .bind(Uuid::now_v7())
-            .bind(operator_id)
-            .bind(subject)
-            .bind(body)
-            .execute(pool)
-            .await;
-            // Not fatal: the Alerts and dashboard Notifications are already committed.
-            report("email enqueue", queued.map(|r| r.rows_affected()));
+    queue_digests(pool, digests, public_url).await;
+    Ok(changed)
+}
+
+type Digests = BTreeMap<(Uuid, Uuid), (String, Vec<email::Change>)>;
+
+/// Inserts a dashboard Notification for each recipient of the Environment who has access and wants
+/// one. Returns the email `Change` for each emailed recipient (empty without `public_url`).
+async fn notify_recipients(
+    tx: &mut sqlx::PgConnection,
+    (endpoint_id, environment_id, hostname): (Uuid, Uuid, &str),
+    (kind, seen, offline_seconds): (i16, DateTime<Utc>, Option<i64>),
+    now: DateTime<Utc>,
+    public_url: Option<&str>,
+) -> sqlx::Result<Vec<(Uuid, email::Change)>> {
+    let recipients: Vec<(Uuid, bool, bool)> = sqlx::query_as(
+        "SELECT r.operator_id, r.dashboard, r.email AND o.email IS NOT NULL
+         FROM environment_alert_recipients r
+         JOIN operators o ON o.id = r.operator_id
+         WHERE r.environment_id = $1
+           AND (o.is_admin OR EXISTS (SELECT 1 FROM environment_members m
+                                      WHERE m.environment_id = r.environment_id
+                                        AND m.operator_id = r.operator_id))",
+    )
+    .bind(environment_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut pending = Vec::new();
+    for (operator_id, dashboard, email) in recipients {
+        if email && public_url.is_some() {
+            pending.push((
+                operator_id,
+                email::Change {
+                    endpoint_id,
+                    hostname: hostname.to_string(),
+                    last_seen_at: seen,
+                    offline_seconds,
+                    behind: match kind {
+                        WENT_BEHIND => Some(true),
+                        NO_LONGER_BEHIND => Some(false),
+                        _ => None,
+                    },
+                },
+            ));
         }
+        if !dashboard {
+            continue;
+        }
+        sqlx::query(
+            "INSERT INTO notifications (id, operator_id, environment_id, hostname, kind,
+                                        last_seen_at, offline_seconds, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(operator_id)
+        .bind(environment_id)
+        .bind(hostname)
+        .bind(kind)
+        .bind(seen)
+        .bind(offline_seconds)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
     }
+    Ok(pending)
+}
+
+/// Queues one digest email per (Operator, Environment); a no-op without `public_url`.
+async fn queue_digests(pool: &PgPool, digests: Digests, public_url: Option<&str>) {
+    let Some(public_url) = public_url else {
+        return;
+    };
+    for ((operator_id, _), (environment, changes)) in digests {
+        let (subject, body) = email::digest(&environment, public_url, &changes);
+        let queued = sqlx::query(
+            "INSERT INTO email_outbox (id, operator_id, subject, body) VALUES ($1, $2, $3, $4)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(operator_id)
+        .bind(subject)
+        .bind(body)
+        .execute(pool)
+        .await;
+        // Not fatal: the Alerts and dashboard Notifications are already committed.
+        report("email enqueue", queued.map(|r| r.rows_affected()));
+    }
+}
+
+/// An Endpoint and its open Behind Alert (id, last_seen_at), if any.
+#[derive(sqlx::FromRow)]
+struct BehindCandidate {
+    id: Uuid,
+    environment_id: Uuid,
+    environment_name: String,
+    hostname: String,
+    last_seen_at: Option<DateTime<Utc>>,
+    alerts_enabled: bool,
+    revoked: bool,
+    alert_id: Option<Uuid>,
+    alert_last_seen_at: Option<DateTime<Utc>>,
+    /// A past Behind Alert was resolved by hand and the Endpoint has not stopped being Behind since.
+    hand_resolved: bool,
+}
+
+/// Opens a Behind Alert for each Endpoint whose Compliance is Behind, and resolves the open ones of
+/// Endpoints that no longer are (or are Revoked, or have alerts off: silently). Notifies like
+/// `check_offline_alerts`. An Alert resolved by hand is not reopened until the Endpoint has
+/// stopped being Behind. Returns the Alerts opened plus resolved.
+pub async fn check_behind_alerts(
+    pool: &PgPool,
+    now: DateTime<Utc>,
+    public_url: Option<&str>,
+) -> sqlx::Result<u64> {
+    let candidates: Vec<BehindCandidate> = sqlx::query_as(
+        "SELECT e.id, e.environment_id, env.name AS environment_name, e.hostname, e.last_seen_at, e.alerts_enabled,
+                e.revoked_at IS NOT NULL AS revoked,
+                a.id AS alert_id, a.last_seen_at AS alert_last_seen_at,
+                EXISTS (SELECT 1 FROM alerts h
+                        WHERE h.endpoint_id = e.id AND h.kind = 2 AND h.resolved_by_hand) AS hand_resolved
+         FROM endpoints e
+         JOIN environments env ON env.id = e.environment_id
+         LEFT JOIN alerts a ON a.endpoint_id = e.id AND a.kind = 2 AND a.resolved_at IS NULL
+         WHERE a.id IS NOT NULL
+            OR (e.revoked_at IS NULL AND e.alerts_enabled)
+            OR EXISTS (SELECT 1 FROM alerts h
+                       WHERE h.endpoint_id = e.id AND h.kind = 2 AND h.resolved_by_hand)",
+    )
+    .fetch_all(pool)
+    .await?;
+    let ids: Vec<Uuid> = candidates.iter().map(|c| c.id).collect();
+    let compliance = crate::compliance::load(pool, &ids, now).await?;
+    let mut changed = 0;
+    let mut digests = Digests::new();
+    for c in candidates {
+        let behind = compliance
+            .get(&c.id)
+            .is_some_and(|k| k.state == ComplianceState::Behind as i32);
+        let mut tx = pool.begin().await?;
+        let notify = match c.alert_id {
+            Some(alert) if !c.alerts_enabled || c.revoked || !behind => {
+                sqlx::query("UPDATE alerts SET resolved_at = $2 WHERE id = $1")
+                    .bind(alert)
+                    .bind(now)
+                    .execute(&mut *tx)
+                    .await?;
+                // Alerts turned off, or the Endpoint Revoked: resolve silently.
+                (c.alerts_enabled && !c.revoked)
+                    .then(|| (NO_LONGER_BEHIND, c.alert_last_seen_at.unwrap_or(now), None))
+            }
+            // Resolved by hand: stay quiet until the Endpoint is not Behind.
+            None if c.hand_resolved => {
+                if !behind {
+                    sqlx::query(
+                        "UPDATE alerts SET resolved_by_hand = false WHERE endpoint_id = $1 AND kind = 2",
+                    )
+                    .bind(c.id)
+                    .execute(&mut *tx)
+                    .await?;
+                    tx.commit().await?;
+                }
+                continue;
+            }
+            None if behind && c.alerts_enabled && !c.revoked => {
+                let seen = c.last_seen_at.unwrap_or(now);
+                sqlx::query(
+                    "INSERT INTO alerts (id, endpoint_id, last_seen_at, opened_at, kind)
+                     VALUES ($1, $2, $3, $4, $5)",
+                )
+                .bind(Uuid::now_v7())
+                .bind(c.id)
+                .bind(seen)
+                .bind(now)
+                .bind(BEHIND)
+                .execute(&mut *tx)
+                .await?;
+                Some((WENT_BEHIND, seen, None))
+            }
+            _ => continue,
+        };
+        let mut pending = Vec::new();
+        if let Some(n) = notify {
+            pending = notify_recipients(
+                &mut tx,
+                (c.id, c.environment_id, &c.hostname),
+                n,
+                now,
+                public_url,
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        for (operator_id, change) in pending {
+            digests
+                .entry((operator_id, c.environment_id))
+                .or_insert_with(|| (c.environment_name.clone(), Vec::new()))
+                .1
+                .push(change);
+        }
+        changed += 1;
+    }
+    queue_digests(pool, digests, public_url).await;
     Ok(changed)
 }
 
@@ -1006,6 +1165,254 @@ mod tests {
             count(
                 &pool,
                 "SELECT count(*) FROM alerts WHERE resolved_at IS NULL"
+            )
+            .await,
+            1
+        );
+    }
+
+    /// An Endpoint of `env` with a pending security Update first seen 20 days ago (Behind).
+    async fn behind_endpoint(pool: &PgPool, env: Uuid, now: DateTime<Utc>) -> Uuid {
+        let ep = seen_endpoint(pool, env, now, 0).await;
+        sqlx::query(
+            "UPDATE endpoints SET update_metadata_refreshed_at = $2, behind_since = $3 WHERE id = $1",
+        )
+        .bind(ep)
+        .bind(now)
+        .bind(now - chrono::Duration::days(20))
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO pending_updates (endpoint_id, install_key, title, security, new_version)
+             VALUES ($1, 'pkg', 'pkg', true, '2')",
+        )
+        .bind(ep)
+        .execute(pool)
+        .await
+        .unwrap();
+        ep
+    }
+
+    async fn make_compliant(pool: &PgPool, ep: Uuid) {
+        sqlx::query("DELETE FROM pending_updates WHERE endpoint_id = $1")
+            .bind(ep)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    #[sqlx::test]
+    async fn a_behind_endpoint_gets_one_alert_and_resolves_when_compliant(pool: PgPool) {
+        let (env, _, _) = alert_env(&pool).await;
+        let now = Utc::now();
+        let ep = behind_endpoint(&pool, env, now).await;
+        assert_eq!(check_behind_alerts(&pool, now, None).await.unwrap(), 1);
+        assert_eq!(check_behind_alerts(&pool, now, None).await.unwrap(), 0);
+        let open = "SELECT count(*) FROM alerts WHERE kind = 2 AND resolved_at IS NULL";
+        assert_eq!(count(&pool, open).await, 1);
+        assert_eq!(
+            count(
+                &pool,
+                "SELECT count(*) FROM notifications WHERE kind = 3 AND offline_seconds IS NULL"
+            )
+            .await,
+            2
+        );
+
+        make_compliant(&pool, ep).await;
+        assert_eq!(check_behind_alerts(&pool, now, None).await.unwrap(), 1);
+        assert_eq!(count(&pool, open).await, 0);
+        assert_eq!(
+            count(&pool, "SELECT count(*) FROM notifications WHERE kind = 4").await,
+            2
+        );
+        assert_eq!(check_behind_alerts(&pool, now, None).await.unwrap(), 0);
+    }
+
+    #[sqlx::test]
+    async fn behind_ignores_connection_and_a_stale_list_is_behind(pool: PgPool) {
+        let (env, _, _) = alert_env(&pool).await;
+        let now = Utc::now();
+        // Offline with an open Offline Alert, and Behind.
+        let ep = behind_endpoint(&pool, env, now).await;
+        sqlx::query("UPDATE endpoints SET last_seen_at = $2 WHERE id = $1")
+            .bind(ep)
+            .bind(now - chrono::Duration::hours(3))
+            .execute(&pool)
+            .await
+            .unwrap();
+        let sessions = Sessions::default();
+        check_offline_alerts(&pool, &sessions, now - chrono::Duration::days(1), now, None)
+            .await
+            .unwrap();
+        // A second Endpoint with a stale package list only.
+        let stale = seen_endpoint(&pool, env, now, 0).await;
+        sqlx::query("UPDATE endpoints SET update_metadata_refreshed_at = $2 WHERE id = $1")
+            .bind(stale)
+            .bind(now - chrono::Duration::days(8))
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(check_behind_alerts(&pool, now, None).await.unwrap(), 2);
+        assert_eq!(
+            count(
+                &pool,
+                "SELECT count(*) FROM alerts WHERE kind = 2 AND resolved_at IS NULL"
+            )
+            .await,
+            2
+        );
+
+        // Both kinds are open for the first Endpoint; resolving one leaves the other.
+        let open = |kind| {
+            format!("SELECT count(*) FROM alerts WHERE endpoint_id = '{ep}' AND kind = {kind} AND resolved_at IS NULL")
+        };
+        assert_eq!(
+            count(&pool, &open(1)).await + count(&pool, &open(2)).await,
+            2
+        );
+        make_compliant(&pool, ep).await;
+        check_behind_alerts(&pool, now, None).await.unwrap();
+        assert_eq!(
+            (count(&pool, &open(1)).await, count(&pool, &open(2)).await),
+            (1, 0)
+        );
+    }
+
+    #[sqlx::test]
+    async fn no_behind_alert_when_revoked_disabled_or_not_behind_and_those_resolve_silently(
+        pool: PgPool,
+    ) {
+        let (env, _, _) = alert_env(&pool).await;
+        let now = Utc::now();
+        let revoked = behind_endpoint(&pool, env, now).await;
+        let disabled = behind_endpoint(&pool, env, now).await;
+        sqlx::query("UPDATE endpoints SET revoked_at = now() WHERE id = $1")
+            .bind(revoked)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE endpoints SET alerts_enabled = false WHERE id = $1")
+            .bind(disabled)
+            .execute(&pool)
+            .await
+            .unwrap();
+        // Compliant, and Unknown (never reported).
+        let compliant = behind_endpoint(&pool, env, now).await;
+        make_compliant(&pool, compliant).await;
+        seen_endpoint(&pool, env, now, 0).await;
+        assert_eq!(check_behind_alerts(&pool, now, None).await.unwrap(), 0);
+
+        let open = behind_endpoint(&pool, env, now).await;
+        check_behind_alerts(&pool, now, None).await.unwrap();
+        let notifications = count(&pool, "SELECT count(*) FROM notifications").await;
+        sqlx::query("UPDATE endpoints SET alerts_enabled = false WHERE id = $1")
+            .bind(open)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(check_behind_alerts(&pool, now, None).await.unwrap(), 1);
+        assert_eq!(
+            count(
+                &pool,
+                "SELECT count(*) FROM alerts WHERE resolved_at IS NULL"
+            )
+            .await,
+            0
+        );
+        assert_eq!(
+            count(&pool, "SELECT count(*) FROM notifications").await,
+            notifications
+        );
+    }
+
+    #[sqlx::test]
+    async fn a_behind_alert_resolved_by_hand_reopens_only_after_not_being_behind(pool: PgPool) {
+        let (env, _, _) = alert_env(&pool).await;
+        let now = Utc::now();
+        let ep = behind_endpoint(&pool, env, now).await;
+        check_behind_alerts(&pool, now, None).await.unwrap();
+        sqlx::query(
+            "UPDATE alerts SET resolved_at = now(), resolved_by_hand = true WHERE kind = 2",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        for _ in 0..3 {
+            assert_eq!(check_behind_alerts(&pool, now, None).await.unwrap(), 0);
+        }
+        assert_eq!(
+            count(
+                &pool,
+                "SELECT count(*) FROM alerts WHERE resolved_at IS NULL"
+            )
+            .await,
+            0
+        );
+
+        make_compliant(&pool, ep).await;
+        check_behind_alerts(&pool, now, None).await.unwrap();
+        sqlx::query(
+            "INSERT INTO pending_updates (endpoint_id, install_key, title, security, new_version)
+             VALUES ($1, 'pkg', 'pkg', true, '2')",
+        )
+        .bind(ep)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(check_behind_alerts(&pool, now, None).await.unwrap(), 1);
+        assert_eq!(
+            count(
+                &pool,
+                "SELECT count(*) FROM alerts WHERE resolved_at IS NULL"
+            )
+            .await,
+            1
+        );
+    }
+
+    #[sqlx::test]
+    async fn behind_notifies_only_recipients_with_access_and_emails_a_digest(pool: PgPool) {
+        let (env, alice, bob) = alert_env(&pool).await;
+        set_channels(&pool, alice, true, true).await;
+        sqlx::query("DELETE FROM environment_members WHERE operator_id = $1")
+            .bind(bob)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let now = Utc::now();
+        behind_endpoint(&pool, env, now).await;
+        check_behind_alerts(&pool, now, Some(URL)).await.unwrap();
+        assert_eq!(
+            count(
+                &pool,
+                "SELECT count(*) FROM notifications WHERE kind = 3 AND offline_seconds IS NULL"
+            )
+            .await,
+            1
+        );
+        let (op, subject): (Uuid, String) =
+            sqlx::query_as("SELECT operator_id, subject FROM email_outbox")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            (op, subject.as_str()),
+            (alice, "1 Endpoint in lab went behind")
+        );
+
+        sqlx::query("DELETE FROM email_outbox")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let ep2 = behind_endpoint(&pool, env, now).await;
+        check_behind_alerts(&pool, now, None).await.unwrap();
+        assert_eq!(count(&pool, "SELECT count(*) FROM email_outbox").await, 0);
+        assert_eq!(
+            count(
+                &pool,
+                &format!("SELECT count(*) FROM alerts WHERE endpoint_id = '{ep2}'")
             )
             .await,
             1
