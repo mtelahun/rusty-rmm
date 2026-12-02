@@ -159,6 +159,15 @@ enum PolicyCmd {
         /// IANA timezone for Endpoints that report none (default: keep the stored one).
         #[arg(long)]
         timezone: Option<String>,
+        /// Days without an Update before an Endpoint is Behind (default: keep the stored one).
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=3650))]
+        behind_days: Option<u32>,
+        /// Missed windows before an Endpoint is Behind (default: keep the stored one).
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=3650))]
+        behind_windows: Option<u32>,
+        /// Days without a report before an Endpoint is Stale (default: keep the stored one).
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=3650))]
+        stale_days: Option<u32>,
     },
 }
 
@@ -199,6 +208,22 @@ fn render_policy(p: &UpdatePolicy, json: bool) -> String {
         Ok(UpdateRebootPolicy::Never) => "never",
         _ => "if-required",
     };
+    if json {
+        // `details` makes every value a string; the policy's flags and numbers stay typed.
+        return serde_json::to_string_pretty(&serde_json::json!({
+            "enabled": p.enabled,
+            "days": days.join(","),
+            "start": p.start_time,
+            "length_hours": p.length_hours,
+            "selection": selection,
+            "reboot": reboot,
+            "timezone": p.timezone,
+            "behind_days": p.behind_days,
+            "behind_windows": p.behind_windows,
+            "stale_days": p.stale_days,
+        }))
+        .expect("policy serializes");
+    }
     details(
         &[
             ("enabled", p.enabled.to_string()),
@@ -212,7 +237,7 @@ fn render_policy(p: &UpdatePolicy, json: bool) -> String {
             ("behind_windows", p.behind_windows.to_string()),
             ("stale_days", p.stale_days.to_string()),
         ],
-        json,
+        false,
     )
 }
 
@@ -316,7 +341,7 @@ enum UpdatesCmd {
             required_unless_present = "environment"
         )]
         endpoint: Option<String>,
-        /// Environment id.
+        /// Environment name or id.
         #[arg(long)]
         environment: Option<String>,
         /// Also removed and expired Holds.
@@ -341,7 +366,7 @@ enum HoldCmd {
             required_unless_present = "environment"
         )]
         endpoint: Option<String>,
-        /// Environment id.
+        /// Environment name or id.
         #[arg(long)]
         environment: Option<String>,
         /// A glob (`*`, `?`) for apt and dnf, a KB number for windows.
@@ -509,9 +534,12 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                         reboot,
                         off,
                         timezone,
+                        behind_days,
+                        behind_windows,
+                        stale_days,
                     } => {
                         let environment_id = environment_id(&mut api, &environment).await?;
-                        // The compliance thresholds aren't set here; keep the current ones.
+                        // Thresholds left out keep their current values.
                         let req = api.req(GetUpdatePolicyRequest {
                             environment_id: environment_id.clone(),
                         });
@@ -542,9 +570,9 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                                 selection: selection.into(),
                                 reboot: reboot.into(),
                                 timezone,
-                                behind_days: current.behind_days,
-                                behind_windows: current.behind_windows,
-                                stale_days: current.stale_days,
+                                behind_days: behind_days.unwrap_or(current.behind_days),
+                                behind_windows: behind_windows.unwrap_or(current.behind_windows),
+                                stale_days: stale_days.unwrap_or(current.stale_days),
                             }),
                         });
                         let p = api.client.set_update_policy(req).await.map_err(status)?;
@@ -679,9 +707,17 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                         Some(e) => Some(environment_id(&mut api, &e).await?),
                         None => None,
                     };
-                    let mut t =
-                        Table::new(&["hostname", "id", "online", "os", "last seen", "revoked"]);
+                    let mut t = Table::new(&[
+                        "hostname",
+                        "id",
+                        "online",
+                        "os",
+                        "last seen",
+                        "revoked",
+                        "compliance",
+                    ]);
                     for e in endpoints(&mut api, environment_id).await? {
+                        let compliance = compliance_state(&e);
                         let os = e
                             .inventory
                             .as_ref()
@@ -695,6 +731,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                             os,
                             time(e.last_seen_at.as_ref()),
                             yes_no(e.revoked),
+                            compliance,
                         ]);
                     }
                     println!("{}", t.render(json));
@@ -1010,6 +1047,10 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                         Some(e) => Some(endpoint_by_ref(&mut api, &e).await?.id),
                         None => None,
                     };
+                    let environment = match environment {
+                        Some(e) => Some(environment_id(&mut api, &e).await?),
+                        None => None,
+                    };
                     let inherits = endpoint_id.is_some();
                     let req = api.req(ListHoldsRequest {
                         environment_id: environment,
@@ -1063,6 +1104,10 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                             let expires_at = until.as_deref().map(parse_until).transpose()?;
                             let endpoint_id = match endpoint {
                                 Some(e) => Some(endpoint_by_ref(&mut api, &e).await?.id),
+                                None => None,
+                            };
+                            let environment = match environment {
+                                Some(e) => Some(environment_id(&mut api, &e).await?),
                                 None => None,
                             };
                             let req = api.req(CreateHoldRequest {
@@ -1409,7 +1454,36 @@ async fn endpoint_by_ref(api: &mut Api, id_or_hostname: &str) -> anyhow::Result<
     }
 }
 
+/// The Compliance state as a word; empty without Compliance or with an unspecified state.
+fn compliance_state(e: &Endpoint) -> String {
+    match e
+        .compliance
+        .as_ref()
+        .map(|c| ComplianceState::try_from(c.state))
+    {
+        Some(Ok(ComplianceState::Compliant)) => "Compliant",
+        Some(Ok(ComplianceState::Behind)) => "Behind",
+        Some(Ok(ComplianceState::Unknown)) => "Unknown",
+        _ => "",
+    }
+    .into()
+}
+
+fn compliance_reasons(c: &Compliance) -> String {
+    c.reasons
+        .iter()
+        .filter_map(|r| match BehindReason::try_from(*r) {
+            Ok(BehindReason::PendingSecurityTooLong) => Some("pending security too long"),
+            Ok(BehindReason::ListStale) => Some("list stale"),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn endpoint_fields(e: Endpoint) -> Vec<(&'static str, String)> {
+    let state = compliance_state(&e);
+    let compliance = e.compliance;
     let inv = e.inventory.unwrap_or_default();
     let os = inv.os.unwrap_or_default();
     let cpu = inv.cpu.unwrap_or_default();
@@ -1420,7 +1494,7 @@ fn endpoint_fields(e: Endpoint) -> Vec<(&'static str, String)> {
         .iter()
         .flat_map(|i| i.ipv4.iter().chain(&i.ipv6).cloned())
         .collect();
-    vec![
+    let mut fields = vec![
         ("hostname", e.hostname),
         ("id", e.id),
         ("online", yes_no(e.online)),
@@ -1459,7 +1533,17 @@ fn endpoint_fields(e: Endpoint) -> Vec<(&'static str, String)> {
             ),
         ),
         ("agent version", inv.agent_version),
-    ]
+    ];
+    if let Some(c) = &compliance {
+        fields.push(("compliance", state));
+        fields.push(("compliance reasons", compliance_reasons(c)));
+        if c.behind_since.is_some() {
+            fields.push(("behind since", time(c.behind_since.as_ref())));
+        }
+        fields.push(("held updates", c.held_count.to_string()));
+        fields.push(("last check failed", yes_no(c.last_check_failed)));
+    }
+    fields
 }
 
 fn exit_text(r: &rustyrmm_proto::common::v1::CommandResult) -> String {
@@ -1513,6 +1597,66 @@ mod tests {
     use super::*;
 
     #[test]
+    fn policy_json_is_typed() {
+        let p = UpdatePolicy {
+            enabled: true,
+            days: vec![1, 3],
+            start_time: "02:00".into(),
+            length_hours: 3,
+            behind_days: 14,
+            behind_windows: 2,
+            stale_days: 7,
+            ..Default::default()
+        };
+        let v: serde_json::Value = serde_json::from_str(&render_policy(&p, true)).unwrap();
+        assert_eq!(v["enabled"], true);
+        assert_eq!(v["length_hours"], 3);
+        assert_eq!(v["behind_days"], 14);
+        assert_eq!(v["behind_windows"], 2);
+        assert_eq!(v["stale_days"], 7);
+        assert_eq!(v["days"], "mon,wed");
+        assert_eq!(v["start"], "02:00");
+        assert!(render_policy(&p, false).contains("enabled         true"));
+    }
+
+    #[test]
+    fn compliance_in_endpoint_fields() {
+        let none = Endpoint::default();
+        assert_eq!(compliance_state(&none), "");
+        assert!(!endpoint_fields(none)
+            .iter()
+            .any(|(k, _)| *k == "compliance"));
+        let e = Endpoint {
+            compliance: Some(Compliance {
+                state: ComplianceState::Behind as i32,
+                reasons: vec![
+                    BehindReason::PendingSecurityTooLong as i32,
+                    BehindReason::ListStale as i32,
+                ],
+                held_count: 2,
+                behind_since: Some(prost_types::Timestamp {
+                    seconds: 1_700_000_000,
+                    nanos: 0,
+                }),
+                last_check_failed: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(compliance_state(&e), "Behind");
+        let f = endpoint_fields(e);
+        let get = |k: &str| f.iter().find(|(n, _)| *n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("compliance"), Some("Behind"));
+        assert_eq!(
+            get("compliance reasons"),
+            Some("pending security too long, list stale")
+        );
+        assert!(get("behind since").is_some());
+        assert_eq!(get("held updates"), Some("2"));
+        assert_eq!(get("last check failed"), Some("yes"));
+    }
+
+    #[test]
     fn policy_arguments() {
         assert_eq!(parse_days("mon,wed,FRI").unwrap().0, [1, 3, 5]);
         assert!(parse_days("mon,funday").is_err());
@@ -1536,5 +1680,28 @@ mod tests {
         };
         assert!(try_set("8").is_ok());
         assert!(try_set("9").is_err());
+        // No threshold flags: still parses.
+        assert!(try_set("1").is_ok());
+        let with = |flag: &str, v: &str| {
+            Cli::try_parse_from([
+                "rustyrmm",
+                "environments",
+                "policy",
+                "set",
+                "e",
+                "--days",
+                "mon",
+                "--start",
+                "01:00",
+                "--length",
+                "1",
+                flag,
+                v,
+            ])
+        };
+        for flag in ["--behind-days", "--behind-windows", "--stale-days"] {
+            assert!(with(flag, "1").is_ok() && with(flag, "3650").is_ok());
+            assert!(with(flag, "0").is_err() && with(flag, "3651").is_err());
+        }
     }
 }
