@@ -77,7 +77,13 @@ An Operator's request to install Updates on one Endpoint, ending in a result per
 _Avoid_: Patch job, deployment
 
 **Update policy**:
-The one rule per Environment for when Updates may be installed: whether it is on, the days of the week, a start time, a length in whole hours (1 to 8), which Updates (all or security only), a reboot policy (never or if required) and a fallback timezone. Every change is audited. Nothing starts an Update Install from it yet.
+The one rule per Environment for when Updates may be installed: whether it is on, the days of the week, a start time, a length in whole hours (1 to 8), which Updates (all or security only), a reboot policy (never or if required), a fallback timezone and the compliance thresholds: N days a security Update may stay pending, K windows (stored only for now) and M days before the Update list counts as stale (each 1 to 3650; defaults 14, 2, 7). Every change is audited. Nothing starts an Update Install from it yet.
+
+**Compliance state**:
+Whether an Endpoint is up to date on Updates, computed by the Server from stored data: Compliant, Behind or Unknown. Behind has a reason: a non-held security Update has been pending longer than N days, or the Update list was last refreshed more than M days ago. Unknown when the Endpoint never reported a list, or its latest check failed and there is no reason. Held Updates do not count towards the first reason. Not tracked for Revoked and macOS Endpoints.
+
+**Behind since**:
+When the Endpoint's latest known Update list last had no pending security Update; never if none has. The pending-too-long reason counts from it.
 
 **Update window**:
 One span of time allowed by an Update policy. It opens at the policy's start time on each chosen day in each Endpoint's own local time (its Inventory timezone, else the policy's fallback), lasts the policy's length in elapsed time, and belongs to the day it opened even across midnight. A start time skipped by a clock change opens at the first valid time after it; one that occurs twice opens at the first.
