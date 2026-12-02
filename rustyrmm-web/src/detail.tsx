@@ -140,7 +140,9 @@ function Compliance({ endpoint }: { endpoint: Endpoint }) {
           )}
           {c.lastCheckFailed && <p class="muted">The last Update check failed; this is from an earlier one.</p>}
           <p class="muted">Held Updates: {c.heldCount}</p>
-          {c.state === ComplianceState.BEHIND && <p class="muted">Behind since: {when(c.behindSince)}</p>}
+          {c.state === ComplianceState.BEHIND && c.reasons.includes(BehindReason.PENDING_SECURITY_TOO_LONG) && (
+            <p class="muted">No security Update pending since: {when(c.behindSince)}</p>
+          )}
         </>
       )}
     </section>
