@@ -159,6 +159,15 @@ enum PolicyCmd {
         /// IANA timezone for Endpoints that report none (default: keep the stored one).
         #[arg(long)]
         timezone: Option<String>,
+        /// Days without an Update before an Endpoint is Behind (default: keep the stored one).
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=3650))]
+        behind_days: Option<u32>,
+        /// Missed windows before an Endpoint is Behind (default: keep the stored one).
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=3650))]
+        behind_windows: Option<u32>,
+        /// Days without a report before an Endpoint is Stale (default: keep the stored one).
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=3650))]
+        stale_days: Option<u32>,
     },
 }
 
@@ -509,9 +518,12 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                         reboot,
                         off,
                         timezone,
+                        behind_days,
+                        behind_windows,
+                        stale_days,
                     } => {
                         let environment_id = environment_id(&mut api, &environment).await?;
-                        // The compliance thresholds aren't set here; keep the current ones.
+                        // Thresholds left out keep their current values.
                         let req = api.req(GetUpdatePolicyRequest {
                             environment_id: environment_id.clone(),
                         });
@@ -542,9 +554,9 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                                 selection: selection.into(),
                                 reboot: reboot.into(),
                                 timezone,
-                                behind_days: current.behind_days,
-                                behind_windows: current.behind_windows,
-                                stale_days: current.stale_days,
+                                behind_days: behind_days.unwrap_or(current.behind_days),
+                                behind_windows: behind_windows.unwrap_or(current.behind_windows),
+                                stale_days: stale_days.unwrap_or(current.stale_days),
                             }),
                         });
                         let p = api.client.set_update_policy(req).await.map_err(status)?;
@@ -1536,5 +1548,28 @@ mod tests {
         };
         assert!(try_set("8").is_ok());
         assert!(try_set("9").is_err());
+        // No threshold flags: still parses.
+        assert!(try_set("1").is_ok());
+        let with = |flag: &str, v: &str| {
+            Cli::try_parse_from([
+                "rustyrmm",
+                "environments",
+                "policy",
+                "set",
+                "e",
+                "--days",
+                "mon",
+                "--start",
+                "01:00",
+                "--length",
+                "1",
+                flag,
+                v,
+            ])
+        };
+        for flag in ["--behind-days", "--behind-windows", "--stale-days"] {
+            assert!(with(flag, "1").is_ok() && with(flag, "3650").is_ok());
+            assert!(with(flag, "0").is_err() && with(flag, "3651").is_err());
+        }
     }
 }
