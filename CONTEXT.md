@@ -73,8 +73,15 @@ An Operator's request that an Online Endpoint refresh its package metadata and r
 _Avoid_: Scan, refresh job
 
 **Update Install**:
-An Operator's request to install Updates on one Endpoint, ending in a result per Update. Runs apart from the Agent so it outlives an Agent restart, and is never killed. Installing across an Environment creates one Update Install per Endpoint.
+An Operator's request to install Updates on one Endpoint, ending in a result per Update. Runs apart from the Agent so it outlives an Agent restart, and is never killed. Installing across an Environment creates one Update Install per Endpoint. Has a reboot policy (never, if required or always) and, beside its result, a reboot state.
 _Avoid_: Patch job, deployment
+
+**Reboot state**:
+What happened about rebooting after an Update Install's result: not needed, unknown (the Endpoint could not tell whether a reboot was required), rebooting, back (seen again with a later boot time), not back (not seen again within 30 minutes) or reboot failed (the reboot did not happen). The Update Install's result is final before the reboot.
+_Avoid_: Reboot status
+
+**Reboot required**:
+The Endpoint's own report, after an Update Install, that it needs a reboot (yes, no or unknown). Shown on the Endpoint until it next reboots, whatever the reboot policy was.
 
 **Update policy**:
 The one rule per Environment for when Updates may be installed: whether it is on, the days of the week, a start time, a length in whole hours (1 to 8), which Updates (all or security only), a reboot policy (never or if required), a fallback timezone and the compliance thresholds: N days a security Update may stay pending, K windows (stored only for now) and M days before the Update list counts as stale (each 1 to 3650; defaults 14, 2, 7). Every change is audited. Nothing starts an Update Install from it yet.
