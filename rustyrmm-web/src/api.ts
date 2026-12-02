@@ -3,7 +3,7 @@
 import { Code, ConnectError, createClient } from "@connectrpc/connect";
 import { createGrpcWebTransport } from "@connectrpc/connect-web";
 import { timestampDate, type Timestamp } from "@bufbuild/protobuf/wkt";
-import { OperatorService } from "./gen/rustyrmm/operator/v1/operator_pb";
+import { ComplianceState, OperatorService } from "./gen/rustyrmm/operator/v1/operator_pb";
 
 export const api = createClient(
   OperatorService,
@@ -23,6 +23,12 @@ export function when(ts: Timestamp | undefined): string {
   if (!ts) return "never";
   return timestampDate(ts).toLocaleString();
 }
+
+export const COMPLIANCE_LABELS: [ComplianceState, string][] = [
+  [ComplianceState.COMPLIANT, "Compliant"],
+  [ComplianceState.BEHIND, "Behind"],
+  [ComplianceState.UNKNOWN, "Unknown"],
+];
 
 /** Every page of a paged list call. */
 export async function all<T>(

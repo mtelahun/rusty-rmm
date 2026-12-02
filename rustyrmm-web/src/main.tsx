@@ -1,7 +1,7 @@
 import { render } from "preact";
 import { useEffect, useState } from "preact/hooks";
-import type { Endpoint, Environment } from "./gen/rustyrmm/operator/v1/operator_pb";
-import { all, api, message, needsLogin, when } from "./api";
+import { ComplianceState, type Endpoint, type Environment } from "./gen/rustyrmm/operator/v1/operator_pb";
+import { all, api, COMPLIANCE_LABELS, message, needsLogin, when } from "./api";
 import { Environments, Operators } from "./admin";
 import { AlertBell, AlertsOverview } from "./alerts";
 import { EndpointDetail } from "./detail";
@@ -166,6 +166,7 @@ function Login({ onDone }: { onDone: () => void }) {
 function Endpoints({ onSessionEnded }: { onSessionEnded: () => void }) {
   const [environments, setEnvironments] = useState<Environment[]>([]);
   const [environmentId, setEnvironmentId] = useState("");
+  const [compliance, setCompliance] = useState<ComplianceState | "">("");
   const [endpoints, setEndpoints] = useState<Endpoint[] | undefined>(undefined);
   const [error, setError] = useState("");
 
@@ -202,6 +203,7 @@ function Endpoints({ onSessionEnded }: { onSessionEnded: () => void }) {
     };
   }, [environmentId]);
 
+  const shown = endpoints?.filter((e) => compliance === "" || e.compliance?.state === compliance);
   const envName = (id: string) => environments.find((e) => e.id === id)?.name ?? "";
 
   return (
@@ -219,12 +221,25 @@ function Endpoints({ onSessionEnded }: { onSessionEnded: () => void }) {
             ))}
           </select>
         </label>
+        <label>
+          Compliance{" "}
+          <select value={compliance} onChange={(e) => setCompliance(e.currentTarget.value === "" ? "" : Number(e.currentTarget.value))}>
+            <option value="">All</option>
+            {COMPLIANCE_LABELS.map(([state, label]) => (
+              <option key={state} value={state}>
+                {label}
+              </option>
+            ))}
+          </select>
+        </label>
       </div>
       {error && <p class="error" role="alert">{error}</p>}
       {endpoints === undefined ? (
         <p class="muted">Loading…</p>
       ) : endpoints.length === 0 ? (
         <p class="muted">No Endpoints yet. Create a Pairing Token and install the Agent on a machine.</p>
+      ) : shown?.length === 0 ? (
+        <p class="muted">No Endpoints match the filter.</p>
       ) : (
         <table>
           <thead>
@@ -233,11 +248,12 @@ function Endpoints({ onSessionEnded }: { onSessionEnded: () => void }) {
               <th>Hostname</th>
               <th>Environment</th>
               <th>OS</th>
+              <th>Compliance</th>
               <th>Last seen</th>
             </tr>
           </thead>
           <tbody>
-            {endpoints.map((e) => (
+            {shown?.map((e) => (
               <tr key={e.id}>
                 <td>
                   <span class={e.revoked ? "badge revoked" : e.online ? "badge online" : "badge offline"}>
@@ -249,6 +265,7 @@ function Endpoints({ onSessionEnded }: { onSessionEnded: () => void }) {
                 </td>
                 <td>{envName(e.environmentId)}</td>
                 <td>{e.inventory?.os?.name ?? ""}</td>
+                <td>{COMPLIANCE_LABELS.find(([state]) => state === e.compliance?.state)?.[1] ?? "–"}</td>
                 <td>{e.online ? "now" : when(e.lastSeenAt)}</td>
               </tr>
             ))}

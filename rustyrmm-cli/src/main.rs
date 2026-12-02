@@ -208,6 +208,9 @@ fn render_policy(p: &UpdatePolicy, json: bool) -> String {
             ("selection", selection.into()),
             ("reboot", reboot.into()),
             ("timezone", p.timezone.clone()),
+            ("behind_days", p.behind_days.to_string()),
+            ("behind_windows", p.behind_windows.to_string()),
+            ("stale_days", p.stale_days.to_string()),
         ],
         json,
     )
@@ -508,16 +511,17 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                         timezone,
                     } => {
                         let environment_id = environment_id(&mut api, &environment).await?;
-                        let timezone = match timezone {
-                            Some(tz) => tz,
-                            None => {
-                                let req = api.req(GetUpdatePolicyRequest {
-                                    environment_id: environment_id.clone(),
-                                });
-                                let p = api.client.get_update_policy(req).await.map_err(status)?;
-                                p.into_inner().timezone
-                            }
-                        };
+                        // The compliance thresholds aren't set here; keep the current ones.
+                        let req = api.req(GetUpdatePolicyRequest {
+                            environment_id: environment_id.clone(),
+                        });
+                        let current = api
+                            .client
+                            .get_update_policy(req)
+                            .await
+                            .map_err(status)?
+                            .into_inner();
+                        let timezone = timezone.unwrap_or(current.timezone);
                         let selection = if security {
                             UpdateSelection::Security
                         } else {
@@ -538,6 +542,9 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                                 selection: selection.into(),
                                 reboot: reboot.into(),
                                 timezone,
+                                behind_days: current.behind_days,
+                                behind_windows: current.behind_windows,
+                                stale_days: current.stale_days,
                             }),
                         });
                         let p = api.client.set_update_policy(req).await.map_err(status)?;

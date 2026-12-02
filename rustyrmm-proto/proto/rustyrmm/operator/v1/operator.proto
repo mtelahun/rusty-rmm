@@ -218,6 +218,12 @@ message UpdatePolicy {
   UpdateRebootPolicy reboot = 6;
   // IANA name, used for Endpoints that report no valid timezone.
   string timezone = 7;
+  // Compliance thresholds, each 1..=3650. An Endpoint is Behind when a security Update has been
+  // pending longer than `behind_days`, or its Update list is older than `stale_days`.
+  uint32 behind_days = 8;
+  // Consecutive Update windows a security Update may stay pending; stored only for now.
+  uint32 behind_windows = 9;
+  uint32 stale_days = 10;
 }
 
 message GetUpdatePolicyRequest {
@@ -311,6 +317,37 @@ message Endpoint {
   bool alert_open = 11;
   // When the Endpoint last booted, as of its latest Session; absent if never reported.
   optional google.protobuf.Timestamp boot_time = 12;
+  // Absent for revoked and macOS Endpoints.
+  optional Compliance compliance = 13;
+}
+
+enum ComplianceState {
+  COMPLIANCE_STATE_UNSPECIFIED = 0;
+  COMPLIANCE_STATE_COMPLIANT = 1;
+  COMPLIANCE_STATE_BEHIND = 2;
+  COMPLIANCE_STATE_UNKNOWN = 3;
+}
+
+enum BehindReason {
+  BEHIND_REASON_UNSPECIFIED = 0;
+  // A non-held security Update has been pending longer than `behind_days`.
+  BEHIND_REASON_PENDING_SECURITY_TOO_LONG = 1;
+  // The Update list was last refreshed more than `stale_days` ago.
+  BEHIND_REASON_LIST_STALE = 3;
+}
+
+message Compliance {
+  ComplianceState state = 1;
+  repeated BehindReason reasons = 2;
+  // The latest Update check failed; the stored list is from an earlier one.
+  bool last_check_failed = 3;
+  // Pending Updates with an active matching Hold.
+  uint32 held_count = 4;
+  // When the Endpoint last had no pending security Update; absent = never.
+  optional google.protobuf.Timestamp behind_since = 5;
+  // The thresholds the state was computed with.
+  uint32 behind_days = 6;
+  uint32 stale_days = 7;
 }
 
 message SetEndpointAlertSettingsRequest {
