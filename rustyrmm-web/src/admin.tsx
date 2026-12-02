@@ -211,19 +211,22 @@ function UpdatePolicySettings({ environment, failed }: { environment: Environmen
       <div class="toolbar">
         <h3>Update policy for {environment.name}</h3>
       </div>
-      <form onSubmit={save}>
+      <form class="stack" onSubmit={save}>
         <label>
-          Days a security Update may stay pending before the Endpoint is Behind{" "}
+          Days a security Update may stay pending before the Endpoint is Behind
           <input inputMode="numeric" value={days.behindDays} onInput={(e) => { edit("behindDays", e.currentTarget.value); }} />
         </label>
         <label>
-          Update windows a security Update may stay pending (stored only, not yet used){" "}
+          Update windows a security Update may stay pending (stored only, not yet used)
           <input inputMode="numeric" value={days.behindWindows} onInput={(e) => { edit("behindWindows", e.currentTarget.value); }} />
         </label>
         <label>
-          Days before the Update list is stale{" "}
+          Days before the Update list is stale
           <input inputMode="numeric" value={days.staleDays} onInput={(e) => { edit("staleDays", e.currentTarget.value); }} />
         </label>
+        <button type="submit" disabled={!loaded}>
+          Save
+        </button>
         {invalid && (
           <p class="error" role="alert">
             {POLICY_DAYS_ERROR}
@@ -235,9 +238,6 @@ function UpdatePolicySettings({ environment, failed }: { environment: Environmen
           </p>
         )}
         {done && <p role="status">Update policy saved.</p>}
-        <button type="submit" disabled={!loaded}>
-          Save
-        </button>
       </form>
     </section>
   );
