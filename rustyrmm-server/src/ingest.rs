@@ -44,13 +44,18 @@ pub async fn inventory(pool: &PgPool, endpoint_id: Uuid, inv: &Inventory) -> sql
 }
 
 /// Replaces the Endpoint's pending Updates with a known list: new keys get `first_seen_at = now()`,
-/// existing keys keep theirs, keys no longer listed are deleted. An unknown list changes nothing.
+/// existing keys keep theirs, keys no longer listed are deleted. An unknown list changes nothing
+/// but records the failed check. A known list with no security Update sets `behind_since`.
 pub async fn pending_updates(
     pool: &PgPool,
     endpoint_id: Uuid,
     list: &PendingUpdates,
 ) -> sqlx::Result<()> {
     if !list.known {
+        sqlx::query("UPDATE endpoints SET update_check_failed_at = now() WHERE id = $1")
+            .bind(endpoint_id)
+            .execute(pool)
+            .await?;
         return Ok(());
     }
     let mut tx = pool.begin().await?;
@@ -88,15 +93,21 @@ pub async fn pending_updates(
     .bind(&keys)
     .execute(&mut *tx)
     .await?;
-    sqlx::query("UPDATE endpoints SET update_metadata_refreshed_at = $2 WHERE id = $1")
-        .bind(endpoint_id)
-        .bind(
-            list.metadata_refreshed_at
-                .as_ref()
-                .map(|t| agent_time(Some(t))),
-        )
-        .execute(&mut *tx)
-        .await?;
+    let any_security = list.updates.iter().any(|u| u.security == Some(true));
+    sqlx::query(
+        "UPDATE endpoints SET update_metadata_refreshed_at = $2, update_check_failed_at = NULL,
+             behind_since = CASE WHEN $3 THEN behind_since ELSE now() END
+         WHERE id = $1",
+    )
+    .bind(endpoint_id)
+    .bind(
+        list.metadata_refreshed_at
+            .as_ref()
+            .map(|t| agent_time(Some(t))),
+    )
+    .bind(any_security)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await
 }
 
@@ -307,5 +318,79 @@ mod tests {
             .await
             .unwrap();
         assert!(rows(&pool, ep).await.is_empty(), "cascade");
+    }
+
+    fn security_list(updates: &[(&str, &str, bool)]) -> PendingUpdates {
+        let mut l = list(&[]);
+        l.updates = updates
+            .iter()
+            .map(|(key, version, security)| PendingUpdate {
+                install_key: key.to_string(),
+                title: key.to_string(),
+                new_version: version.to_string(),
+                security: Some(*security),
+                ..Default::default()
+            })
+            .collect();
+        l
+    }
+
+    async fn marks(pool: &PgPool, ep: Uuid) -> (Option<DateTime<Utc>>, Option<DateTime<Utc>>) {
+        sqlx::query_as("SELECT behind_since, update_check_failed_at FROM endpoints WHERE id = $1")
+            .bind(ep)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    #[sqlx::test]
+    async fn behind_since_tracks_the_last_list_without_security_updates(pool: PgPool) {
+        let ep = endpoint(&pool).await;
+        assert_eq!(marks(&pool, ep).await, (None, None), "never known");
+        pending_updates(&pool, ep, &security_list(&[("curl", "1", true)]))
+            .await
+            .unwrap();
+        assert_eq!(
+            marks(&pool, ep).await.0,
+            None,
+            "security pending from the start"
+        );
+        pending_updates(&pool, ep, &security_list(&[("vim", "1", false)]))
+            .await
+            .unwrap();
+        let since = marks(&pool, ep)
+            .await
+            .0
+            .expect("set by a list with no security Update");
+        pending_updates(&pool, ep, &security_list(&[("curl", "1", true)]))
+            .await
+            .unwrap();
+        pending_updates(&pool, ep, &security_list(&[("curl", "2", true)]))
+            .await
+            .unwrap();
+        assert_eq!(
+            marks(&pool, ep).await.0,
+            Some(since),
+            "kept across versions"
+        );
+    }
+
+    #[sqlx::test]
+    async fn unknown_list_records_only_the_failure_until_a_known_list(pool: PgPool) {
+        let ep = endpoint(&pool).await;
+        pending_updates(&pool, ep, &security_list(&[("vim", "1", false)]))
+            .await
+            .unwrap();
+        let (since, _) = marks(&pool, ep).await;
+        pending_updates(&pool, ep, &PendingUpdates::default())
+            .await
+            .unwrap();
+        let (kept, failed) = marks(&pool, ep).await;
+        assert_eq!(kept, since);
+        assert!(failed.is_some());
+        pending_updates(&pool, ep, &security_list(&[("vim", "1", false)]))
+            .await
+            .unwrap();
+        assert_eq!(marks(&pool, ep).await.1, None);
     }
 }

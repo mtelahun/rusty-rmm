@@ -4,6 +4,7 @@ pub mod agent_service;
 pub mod auth;
 pub mod ca;
 pub mod commands;
+pub mod compliance;
 pub mod db;
 pub mod email;
 pub mod holds;

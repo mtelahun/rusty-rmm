@@ -18,6 +18,7 @@ use uuid::Uuid;
 
 use crate::auth::{self, authenticate, internal, Operator};
 use crate::commands::{self, DispatchError, NewCommand};
+use crate::compliance;
 use crate::holds::{self, matching_hold};
 use crate::operators::{self, AddOperatorError, SetAdminError, SetEmailError};
 use crate::pairing;
@@ -213,11 +214,13 @@ impl OperatorService for OperatorApi {
         let old = load_update_policy(&mut *tx, id).await.map_err(internal)?;
         sqlx::query(
             "INSERT INTO update_policies
-                 (environment_id, enabled, days, start_time, length_hours, selection, reboot, timezone)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                 (environment_id, enabled, days, start_time, length_hours, selection, reboot, timezone,
+                  behind_days, behind_windows, stale_days)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
              ON CONFLICT (environment_id) DO UPDATE SET
                  enabled = $2, days = $3, start_time = $4, length_hours = $5,
-                 selection = $6, reboot = $7, timezone = $8",
+                 selection = $6, reboot = $7, timezone = $8,
+                 behind_days = $9, behind_windows = $10, stale_days = $11",
         )
         .bind(id)
         .bind(policy.enabled)
@@ -227,6 +230,9 @@ impl OperatorService for OperatorApi {
         .bind(policy.selection as i16)
         .bind(policy.reboot as i16)
         .bind(&policy.timezone)
+        .bind(policy.behind_days as i32)
+        .bind(policy.behind_windows as i32)
+        .bind(policy.stale_days as i32)
         .execute(&mut *tx)
         .await
         .map_err(internal)?;
@@ -477,8 +483,10 @@ impl OperatorService for OperatorApi {
         .await
         .map_err(internal)?;
         let (rows, next_page_token) = page.split(rows, |r| r.0);
+        let mut endpoints: Vec<Endpoint> = rows.into_iter().map(|r| self.endpoint(r)).collect();
+        self.fill_compliance(&mut endpoints).await?;
         Ok(Response::new(ListEndpointsResponse {
-            endpoints: rows.into_iter().map(|r| self.endpoint(r)).collect(),
+            endpoints,
             next_page_token,
         }))
     }
@@ -496,7 +504,10 @@ impl OperatorService for OperatorApi {
             .await
             .map_err(internal)?
             .ok_or_else(no_endpoint)?;
-        Ok(Response::new(self.endpoint(row)))
+        let mut endpoint = [self.endpoint(row)];
+        self.fill_compliance(&mut endpoint).await?;
+        let [endpoint] = endpoint;
+        Ok(Response::new(endpoint))
     }
 
     async fn revoke_endpoint(
@@ -548,7 +559,10 @@ impl OperatorService for OperatorApi {
             .fetch_one(&self.pool)
             .await
             .map_err(internal)?;
-        Ok(Response::new(self.endpoint(row)))
+        let mut endpoint = [self.endpoint(row)];
+        self.fill_compliance(&mut endpoint).await?;
+        let [endpoint] = endpoint;
+        Ok(Response::new(endpoint))
     }
 
     async fn list_notifications(
@@ -1427,6 +1441,11 @@ fn validate_update_policy(p: &UpdatePolicy) -> Result<chrono::NaiveTime, Status>
     if p.timezone.parse::<chrono_tz::Tz>().is_err() {
         return Err(bad("timezone must be an IANA name"));
     }
+    for v in [p.behind_days, p.behind_windows, p.stale_days] {
+        if !(1..=3650).contains(&v) {
+            return Err(bad("compliance thresholds must be 1 to 3650"));
+        }
+    }
     Ok(start)
 }
 
@@ -1434,11 +1453,23 @@ fn update_policy_json(p: &UpdatePolicy) -> serde_json::Value {
     serde_json::json!({
         "enabled": p.enabled, "days": p.days, "start_time": p.start_time,
         "length_hours": p.length_hours, "selection": p.selection, "reboot": p.reboot,
-        "timezone": p.timezone,
+        "timezone": p.timezone, "behind_days": p.behind_days,
+        "behind_windows": p.behind_windows, "stale_days": p.stale_days,
     })
 }
 
-type UpdatePolicyRow = (bool, Vec<i16>, chrono::NaiveTime, i16, i16, i16, String);
+type UpdatePolicyRow = (
+    bool,
+    Vec<i16>,
+    chrono::NaiveTime,
+    i16,
+    i16,
+    i16,
+    String,
+    i32,
+    i32,
+    i32,
+);
 
 /// The stored policy, or the defaults when the Environment has none.
 async fn load_update_policy<'e>(
@@ -1446,14 +1477,15 @@ async fn load_update_policy<'e>(
     id: Uuid,
 ) -> Result<UpdatePolicy, sqlx::Error> {
     let row: Option<UpdatePolicyRow> = sqlx::query_as(
-        "SELECT enabled, days, start_time, length_hours, selection, reboot, timezone
+        "SELECT enabled, days, start_time, length_hours, selection, reboot, timezone,
+                behind_days, behind_windows, stale_days
          FROM update_policies WHERE environment_id = $1",
     )
     .bind(id)
     .fetch_optional(db)
     .await?;
     Ok(match row {
-        Some((enabled, days, start, hours, selection, reboot, timezone)) => UpdatePolicy {
+        Some((enabled, days, start, hours, selection, reboot, timezone, n, k, m)) => UpdatePolicy {
             enabled,
             days: days.into_iter().map(|d| d as u32).collect(),
             start_time: start.format("%H:%M").to_string(),
@@ -1461,6 +1493,9 @@ async fn load_update_policy<'e>(
             selection: selection.into(),
             reboot: reboot.into(),
             timezone,
+            behind_days: n as u32,
+            behind_windows: k as u32,
+            stale_days: m as u32,
         },
         None => UpdatePolicy {
             enabled: false,
@@ -1470,6 +1505,9 @@ async fn load_update_policy<'e>(
             selection: UpdateSelection::All.into(),
             reboot: UpdateRebootPolicy::IfRequired.into(),
             timezone: "UTC".into(),
+            behind_days: 14,
+            behind_windows: 2,
+            stale_days: 7,
         },
     })
 }
@@ -1847,6 +1885,113 @@ impl OperatorApi {
         .ok_or_else(|| Status::not_found("no such Hold"))
     }
 
+    /// Sets `compliance` on every tracked (not Revoked, not macOS) Endpoint, from stored data.
+    async fn fill_compliance(&self, endpoints: &mut [Endpoint]) -> Result<(), Status> {
+        let tracked = |e: &Endpoint| {
+            !e.revoked
+                && e.inventory
+                    .as_ref()
+                    .and_then(|i| i.os.as_ref())
+                    .map(|o| o.family.as_str())
+                    != Some("macos")
+        };
+        let ids: Vec<Uuid> = endpoints
+            .iter()
+            .filter(|e| tracked(e))
+            .filter_map(|e| e.id.parse().ok())
+            .collect();
+        if ids.is_empty() {
+            return Ok(());
+        }
+        type Stored = (
+            Uuid,
+            Uuid,
+            Option<DateTime<Utc>>,
+            Option<DateTime<Utc>>,
+            bool,
+        );
+        let stored: Vec<Stored> = sqlx::query_as(
+            "SELECT id, environment_id, update_metadata_refreshed_at, behind_since,
+                        update_check_failed_at IS NOT NULL
+                 FROM endpoints WHERE id = ANY($1)",
+        )
+        .bind(&ids)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(internal)?;
+        let pending: Vec<(Uuid, String, Option<bool>)> = sqlx::query_as(
+            "SELECT endpoint_id, install_key, security FROM pending_updates
+             WHERE endpoint_id = ANY($1)",
+        )
+        .bind(&ids)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(internal)?;
+        let env_ids: Vec<Uuid> = stored.iter().map(|s| s.1).collect();
+        let policies: Vec<(Uuid, i32, i32)> = sqlx::query_as(
+            "SELECT environment_id, behind_days, stale_days FROM update_policies
+             WHERE environment_id = ANY($1)",
+        )
+        .bind(&env_ids)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(internal)?;
+        let holds: Vec<Hold> = sqlx::query_as::<_, HoldRow>(&format!(
+            "{HOLD_SELECT} WHERE environment_id = ANY($1)
+             AND ended_at IS NULL AND (expires_at IS NULL OR expires_at > now())"
+        ))
+        .bind(&env_ids)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(internal)?
+        .into_iter()
+        .map(hold_from_row)
+        .collect();
+        let now = Utc::now();
+        for e in endpoints.iter_mut().filter(|e| tracked(e)) {
+            let Ok(id) = e.id.parse::<Uuid>() else {
+                continue;
+            };
+            let Some((_, env, refreshed_at, behind_since, failed)) =
+                stored.iter().find(|s| s.0 == id)
+            else {
+                continue;
+            };
+            let (behind_days, stale_days) = policies
+                .iter()
+                .find(|p| p.0 == *env)
+                .map_or((14, 7), |p| (p.1 as u32, p.2 as u32));
+            let pending: Vec<(String, Option<bool>)> = pending
+                .iter()
+                .filter(|p| p.0 == id)
+                .map(|p| (p.1.clone(), p.2))
+                .collect();
+            let holds: Vec<Hold> = holds
+                .iter()
+                .filter(|h| {
+                    h.environment_id == env.to_string()
+                        && h.endpoint_id.as_deref().is_none_or(|x| x == e.id)
+                })
+                .cloned()
+                .collect();
+            e.compliance = Some(compliance::compute(
+                &compliance::Stored {
+                    refreshed_at: *refreshed_at,
+                    behind_since: *behind_since,
+                    last_check_failed: *failed,
+                    pending: &pending,
+                },
+                &holds,
+                &compliance::Thresholds {
+                    behind_days,
+                    stale_days,
+                },
+                now,
+            ));
+        }
+        Ok(())
+    }
+
     /// The Environment's Holds, plus the Endpoint's own when given; oldest first.
     async fn holds_for(
         &self,
@@ -1994,6 +2139,7 @@ impl OperatorApi {
             offline_threshold_minutes: offline_threshold_minutes.map(|m| m as u32),
             alert_open,
             boot_time: boot_time.map(ts),
+            compliance: None,
         }
     }
 
@@ -4726,6 +4872,9 @@ mod tests {
             selection: UpdateSelection::Security.into(),
             reboot: UpdateRebootPolicy::Never.into(),
             timezone: "Europe/Berlin".into(),
+            behind_days: 30,
+            behind_windows: 3,
+            stale_days: 10,
         };
         let set = |token: &str, id: Uuid, policy: UpdatePolicy| {
             authed(
@@ -4748,6 +4897,7 @@ mod tests {
         assert_eq!(p.reboot, UpdateRebootPolicy::IfRequired as i32);
         assert_eq!(p.timezone, "UTC");
         assert!((1..=8).contains(&p.length_hours));
+        assert_eq!((p.behind_days, p.behind_windows, p.stale_days), (14, 2, 7));
 
         // Rejections store nothing.
         let with = |f: &dyn Fn(&mut UpdatePolicy)| {
@@ -4765,6 +4915,10 @@ mod tests {
             with(&|p| p.timezone = "Mars/Base".into()),
             with(&|p| p.selection = 0),
             with(&|p| p.reboot = 0),
+            with(&|p| p.behind_days = 0),
+            with(&|p| p.behind_windows = 0),
+            with(&|p| p.stale_days = 0),
+            with(&|p| p.stale_days = 3651),
         ] {
             assert_eq!(
                 code(client.set_update_policy(set(&bob, env, bad)).await),
@@ -4818,6 +4972,10 @@ mod tests {
         assert_eq!((audit[0].0.as_str(), audit[0].1), ("bob", env));
         assert_eq!(audit[0].2["enabled"], false);
         assert_eq!(audit[0].3["start_time"], "02:30");
+        assert_eq!(audit[0].2["behind_days"], 14);
+        assert_eq!(audit[0].3["behind_days"], 30);
+        assert_eq!(audit[0].3["behind_windows"], 3);
+        assert_eq!(audit[0].3["stale_days"], 10);
         assert_eq!(audit[1].2["enabled"], true);
         assert_eq!(audit[1].3["enabled"], false);
 
@@ -5151,5 +5309,102 @@ mod tests {
             .map(|u| (u.title.as_str(), u.hold.as_ref().map(|h| h.note.as_str())))
             .collect();
         assert_eq!(held, [("curl", None), ("openssl", Some("pinned"))]);
+    }
+
+    async fn states(
+        client: &mut OperatorServiceClient<tonic::transport::Channel>,
+        token: &str,
+    ) -> std::collections::HashMap<String, Option<i32>> {
+        let req = authed(ListEndpointsRequest::default(), token);
+        let endpoints = client
+            .list_endpoints(req)
+            .await
+            .unwrap()
+            .into_inner()
+            .endpoints;
+        endpoints
+            .into_iter()
+            .map(|e| (e.hostname, e.compliance.map(|c| c.state)))
+            .collect()
+    }
+
+    #[sqlx::test]
+    async fn endpoints_carry_compliance_from_stored_data_and_the_policy(pool: PgPool) {
+        let (mut client, pool, _sessions) = start_with_sessions(pool).await;
+        let token = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let eps = env_and_endpoints(&pool, &["linux", "mac", "revoked", "new"]).await;
+        set_os_family(&pool, eps[0], "linux").await;
+        set_os_family(&pool, eps[1], "macos").await;
+        sqlx::query("UPDATE endpoints SET revoked_at = now() WHERE id = $1")
+            .bind(eps[2])
+            .execute(&pool)
+            .await
+            .unwrap();
+        // A security Update pending for 15 days; the list itself is fresh.
+        sqlx::query(
+            "UPDATE endpoints SET update_metadata_refreshed_at = now(),
+                 behind_since = now() - interval '15 days' WHERE id = ANY($1)",
+        )
+        .bind(&eps[..3])
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO pending_updates (endpoint_id, install_key, title, security, new_version)
+             VALUES ($1, 'curl', 'curl', true, '2')",
+        )
+        .bind(eps[0])
+        .execute(&pool)
+        .await
+        .unwrap();
+        let got = states(&mut client, &token).await;
+        assert_eq!(got["linux"], Some(ComplianceState::Behind as i32));
+        assert_eq!(got["mac"], None);
+        assert_eq!(got["revoked"], None);
+        assert_eq!(got["new"], Some(ComplianceState::Unknown as i32));
+
+        // Raising the threshold applies on the next read.
+        let env: Uuid = sqlx::query_scalar("SELECT environment_id FROM endpoints WHERE id = $1")
+            .bind(eps[0])
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let mut policy = client
+            .get_update_policy(authed(
+                GetUpdatePolicyRequest {
+                    environment_id: env.to_string(),
+                },
+                &token,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        policy.days = vec![1];
+        policy.behind_days = 30;
+        client
+            .set_update_policy(authed(
+                SetUpdatePolicyRequest {
+                    environment_id: env.to_string(),
+                    policy: Some(policy),
+                },
+                &token,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            states(&mut client, &token).await["linux"],
+            Some(ComplianceState::Compliant as i32)
+        );
+        let one = client
+            .get_endpoint(authed(
+                GetEndpointRequest {
+                    id: eps[0].to_string(),
+                },
+                &token,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(one.compliance.unwrap().behind_days, 30);
     }
 }

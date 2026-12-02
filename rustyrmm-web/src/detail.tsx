@@ -2,8 +2,8 @@ import { Fragment } from "preact";
 import { useEffect, useState } from "preact/hooks";
 import { timestampDate, timestampFromDate, type Timestamp } from "@bufbuild/protobuf/wkt";
 import { Interpreter, RebootPolicy, UpdateResultStatus, UpdateSelection, type ProcessInfo, type Sample } from "./gen/rustyrmm/common/v1/common_pb";
-import { CommandStatus, UpdateInstallStatus, type CommandRecord, type Endpoint, type Environment, type ListPendingUpdatesResponse, type UpdateInstallRecord } from "./gen/rustyrmm/operator/v1/operator_pb";
-import { all, api, message, needsLogin, THRESHOLD_ERROR, thresholdMinutes, when } from "./api";
+import { BehindReason, CommandStatus, ComplianceState, UpdateInstallStatus, type CommandRecord, type Endpoint, type Environment, type ListPendingUpdatesResponse, type UpdateInstallRecord } from "./gen/rustyrmm/operator/v1/operator_pb";
+import { all, api, COMPLIANCE_LABELS, message, needsLogin, THRESHOLD_ERROR, thresholdMinutes, when } from "./api";
 
 const RANGES: [number, string][] = [
   [3600, "1 hour"],
@@ -99,6 +99,7 @@ export function EndpointDetail({ id, onSessionEnded }: { id: string; onSessionEn
         </div>
       </div>
       {error && <p class="error" role="alert">{error}</p>}
+      <Compliance endpoint={endpoint} />
       <Updates endpoint={endpoint} failed={failed} />
       <AlertSettings key={endpoint.id} endpoint={endpoint} saved={load} failed={failed} />
       <Inventory endpoint={endpoint} />
@@ -113,6 +114,37 @@ function ago(ts: Timestamp): string {
   const s = Math.max(0, Math.floor((Date.now() - ms(ts)) / 1000));
   const [n, unit] = s < 60 ? [s, "second"] : s < 3600 ? [Math.floor(s / 60), "minute"] : s < 86400 ? [Math.floor(s / 3600), "hour"] : [Math.floor(s / 86400), "day"];
   return `${n} ${unit}${n === 1 ? "" : "s"} ago`;
+}
+
+function Compliance({ endpoint }: { endpoint: Endpoint }) {
+  const c = endpoint.compliance;
+  const label = COMPLIANCE_LABELS.find(([state]) => state === c?.state)?.[1];
+  return (
+    <section>
+      <h3>Compliance</h3>
+      {!c || !label ? (
+        <p class="muted">Not tracked</p>
+      ) : (
+        <>
+          <p>{label}</p>
+          {c.reasons.length > 0 && (
+            <ul>
+              {c.reasons.map((r) => (
+                <li key={r}>
+                  {r === BehindReason.PENDING_SECURITY_TOO_LONG
+                    ? `A security Update has been pending for more than ${c.behindDays} days`
+                    : `The Update list is more than ${c.staleDays} days old`}
+                </li>
+              ))}
+            </ul>
+          )}
+          {c.lastCheckFailed && <p class="muted">The last Update check failed; this is from an earlier one.</p>}
+          <p class="muted">Held Updates: {c.heldCount}</p>
+          {c.state === ComplianceState.BEHIND && <p class="muted">Behind since: {when(c.behindSince)}</p>}
+        </>
+      )}
+    </section>
+  );
 }
 
 function Updates({ endpoint, failed }: { endpoint: Endpoint; failed: (e: unknown) => void }) {
