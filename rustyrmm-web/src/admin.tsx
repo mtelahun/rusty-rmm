@@ -1,7 +1,7 @@
 import { useEffect, useState } from "preact/hooks";
 import { timestampDate } from "@bufbuild/protobuf/wkt";
 import type { CreatePairingTokenResponse, Environment, OperatorInfo, PairingToken } from "./gen/rustyrmm/operator/v1/operator_pb";
-import { all, api, message, needsLogin, THRESHOLD_ERROR, thresholdMinutes, when } from "./api";
+import { all, api, message, needsLogin, POLICY_DAYS_ERROR, policyDays, THRESHOLD_ERROR, thresholdMinutes, when } from "./api";
 
 // Same one-liners as `rustyrmm pairing-token create` (rustyrmm-cli/src/main.rs).
 const RELEASES = "https://github.com/mtelahun/rusty-rmm/releases/latest/download";
@@ -122,6 +122,7 @@ export function Environments({ isAdmin, onSessionEnded }: { isAdmin: boolean; on
         </div>
       )}
       {current && <OwnerForm key={current.id} environment={current} saved={load} failed={failed} />}
+      {current && <UpdatePolicySettings key={current.id} environment={current} failed={failed} />}
       {current && isAdmin && <AlertSettings key={current.id} environment={current} saved={load} failed={failed} />}
       {current && <PairingTokens key={current.id} environment={current} failed={failed} />}
     </main>
@@ -152,6 +153,92 @@ function OwnerForm({ environment, saved, failed }: { environment: Environment; s
           <button type="submit">Save</button>
         </form>
       </div>
+    </section>
+  );
+}
+
+function UpdatePolicySettings({ environment, failed }: { environment: Environment; failed: (e: unknown) => void }) {
+  const [days, setDays] = useState({ behindDays: "", behindWindows: "", staleDays: "" });
+  const [loaded, setLoaded] = useState(false);
+  const [invalid, setInvalid] = useState(false);
+  const [error, setError] = useState("");
+  const [done, setDone] = useState(false);
+
+  const fail = (e: unknown) => {
+    if (needsLogin(e)) failed(e);
+    else setError(message(e));
+  };
+  const show = (p: { behindDays: number; behindWindows: number; staleDays: number }) => {
+    setDays({ behindDays: p.behindDays.toString(), behindWindows: p.behindWindows.toString(), staleDays: p.staleDays.toString() });
+  };
+  useEffect(() => {
+    api
+      .getUpdatePolicy({ environmentId: environment.id })
+      .then((r) => {
+        show(r);
+        setLoaded(true);
+      })
+      .catch(fail);
+  }, []);
+
+  const edit = (field: keyof typeof days, value: string) => {
+    setDays({ ...days, [field]: value });
+    setDone(false);
+    setError("");
+    setInvalid(false);
+  };
+  const save = (e: Event) => {
+    e.preventDefault();
+    setDone(false);
+    setError("");
+    const behindDays = policyDays(days.behindDays);
+    const behindWindows = policyDays(days.behindWindows);
+    const staleDays = policyDays(days.staleDays);
+    setInvalid(behindDays === undefined || behindWindows === undefined || staleDays === undefined);
+    if (behindDays === undefined || behindWindows === undefined || staleDays === undefined) return;
+    // Re-read so the schedule fields are sent exactly as stored.
+    api
+      .getUpdatePolicy({ environmentId: environment.id })
+      .then(async (r) => {
+        const policy = { ...r, behindDays, behindWindows, staleDays };
+        show(await api.setUpdatePolicy({ environmentId: environment.id, policy }));
+        setDone(true);
+      })
+      .catch(fail);
+  };
+  return (
+    <section>
+      <div class="toolbar">
+        <h3>Update policy for {environment.name}</h3>
+      </div>
+      <form onSubmit={save}>
+        <label>
+          Days a security Update may stay pending before the Endpoint is Behind{" "}
+          <input inputMode="numeric" value={days.behindDays} onInput={(e) => { edit("behindDays", e.currentTarget.value); }} />
+        </label>
+        <label>
+          Update windows a security Update may stay pending (stored only, not yet used){" "}
+          <input inputMode="numeric" value={days.behindWindows} onInput={(e) => { edit("behindWindows", e.currentTarget.value); }} />
+        </label>
+        <label>
+          Days before the Update list is stale{" "}
+          <input inputMode="numeric" value={days.staleDays} onInput={(e) => { edit("staleDays", e.currentTarget.value); }} />
+        </label>
+        {invalid && (
+          <p class="error" role="alert">
+            {POLICY_DAYS_ERROR}
+          </p>
+        )}
+        {error && (
+          <p class="error" role="alert">
+            {error}
+          </p>
+        )}
+        {done && <p role="status">Update policy saved.</p>}
+        <button type="submit" disabled={!loaded}>
+          Save
+        </button>
+      </form>
     </section>
   );
 }
