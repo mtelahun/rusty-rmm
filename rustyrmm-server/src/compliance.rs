@@ -1,9 +1,15 @@
 //! An Endpoint's Compliance state from its stored Update data: pure, the caller passes `now`.
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, Duration, Utc};
 use rustyrmm_proto::operator::v1::{BehindReason, Compliance, ComplianceState, Hold};
 
+use sqlx::PgPool;
+use uuid::Uuid;
+
 use crate::holds::matching_hold;
+use crate::operator_service::{hold_from_row, HoldRow, HOLD_SELECT};
 
 /// The Environment's thresholds, in days.
 pub struct Thresholds {
@@ -58,6 +64,92 @@ pub fn compute(stored: &Stored, holds: &[Hold], t: &Thresholds, now: DateTime<Ut
         behind_days: t.behind_days,
         stale_days: t.stale_days,
     }
+}
+
+/// Computes the Compliance of each given Endpoint from stored data: its Environment's thresholds
+/// (14 and 7 days without a policy row), pending Updates and active Holds. Unknown ids are absent.
+pub async fn load(
+    pool: &PgPool,
+    ids: &[Uuid],
+    now: DateTime<Utc>,
+) -> sqlx::Result<HashMap<Uuid, Compliance>> {
+    type Row = (
+        Uuid,
+        Uuid,
+        Option<DateTime<Utc>>,
+        Option<DateTime<Utc>>,
+        bool,
+    );
+    let stored: Vec<Row> = sqlx::query_as(
+        "SELECT id, environment_id, update_metadata_refreshed_at, behind_since,
+                update_check_failed_at IS NOT NULL
+         FROM endpoints WHERE id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await?;
+    let pending: Vec<(Uuid, String, Option<bool>)> = sqlx::query_as(
+        "SELECT endpoint_id, install_key, security FROM pending_updates
+         WHERE endpoint_id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await?;
+    let env_ids: Vec<Uuid> = stored.iter().map(|s| s.1).collect();
+    let policies: Vec<(Uuid, i32, i32)> = sqlx::query_as(
+        "SELECT environment_id, behind_days, stale_days FROM update_policies
+         WHERE environment_id = ANY($1)",
+    )
+    .bind(&env_ids)
+    .fetch_all(pool)
+    .await?;
+    let holds: Vec<Hold> = sqlx::query_as::<_, HoldRow>(&format!(
+        "{HOLD_SELECT} WHERE environment_id = ANY($1)
+         AND ended_at IS NULL AND (expires_at IS NULL OR expires_at > now())"
+    ))
+    .bind(&env_ids)
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .map(hold_from_row)
+    .collect();
+    Ok(stored
+        .iter()
+        .map(|(id, env, refreshed_at, behind_since, failed)| {
+            let (behind_days, stale_days) = policies
+                .iter()
+                .find(|p| p.0 == *env)
+                .map_or((14, 7), |p| (p.1 as u32, p.2 as u32));
+            let pending: Vec<(String, Option<bool>)> = pending
+                .iter()
+                .filter(|p| p.0 == *id)
+                .map(|p| (p.1.clone(), p.2))
+                .collect();
+            let holds: Vec<Hold> = holds
+                .iter()
+                .filter(|h| {
+                    h.environment_id == env.to_string()
+                        && h.endpoint_id.as_deref().is_none_or(|x| x == id.to_string())
+                })
+                .cloned()
+                .collect();
+            let c = compute(
+                &Stored {
+                    refreshed_at: *refreshed_at,
+                    behind_since: *behind_since,
+                    last_check_failed: *failed,
+                    pending: &pending,
+                },
+                &holds,
+                &Thresholds {
+                    behind_days,
+                    stale_days,
+                },
+                now,
+            );
+            (*id, c)
+        })
+        .collect())
 }
 
 #[cfg(test)]

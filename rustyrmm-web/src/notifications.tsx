@@ -3,6 +3,13 @@ import type { Duration } from "@bufbuild/protobuf/wkt";
 import { NotificationKind, type Notification } from "./gen/rustyrmm/operator/v1/operator_pb";
 import { api, message, needsLogin, when } from "./api";
 
+const KIND_LABELS: Record<number, string> = {
+  [NotificationKind.WENT_OFFLINE]: "Went offline",
+  [NotificationKind.BACK_ONLINE]: "Back online",
+  [NotificationKind.WENT_BEHIND]: "Went behind",
+  [NotificationKind.NO_LONGER_BEHIND]: "No longer behind",
+};
+
 function duration(d: Duration): string {
   const minutes = Math.floor(Number(d.seconds) / 60);
   return minutes < 60 ? `${minutes} min` : `${Math.floor(minutes / 60)} h ${minutes % 60} min`;
@@ -69,7 +76,7 @@ export function Notifications({ onSessionEnded, onChanged }: { onSessionEnded: (
           <tbody>
             {items.map((n) => (
               <tr key={n.id} class={n.readAt ? undefined : "unread"}>
-                <td>{n.kind === NotificationKind.WENT_OFFLINE ? "Went offline" : "Back online"}</td>
+                <td>{KIND_LABELS[n.kind]}</td>
                 <td>{n.hostname}</td>
                 <td>{when(n.lastSeenAt)}</td>
                 <td>{n.offlineDuration ? `Offline for ${duration(n.offlineDuration)}` : ""}</td>
