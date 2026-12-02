@@ -241,36 +241,38 @@ function Endpoints({ onSessionEnded }: { onSessionEnded: () => void }) {
       ) : shown?.length === 0 ? (
         <p class="muted">No Endpoints match the filter.</p>
       ) : (
-        <table>
-          <thead>
-            <tr>
-              <th>Status</th>
-              <th>Hostname</th>
-              <th>Environment</th>
-              <th>OS</th>
-              <th>Compliance</th>
-              <th>Last seen</th>
-            </tr>
-          </thead>
-          <tbody>
-            {shown?.map((e) => (
-              <tr key={e.id}>
-                <td>
-                  <span class={e.revoked ? "badge revoked" : e.online ? "badge online" : "badge offline"}>
-                    {e.revoked ? "Revoked" : e.online ? "Online" : "Offline"}
-                  </span>
-                </td>
-                <td>
-                  <a href={`#/endpoints/${e.id}`}>{e.hostname || <span class="muted">(not reported yet)</span>}</a>
-                </td>
-                <td>{envName(e.environmentId)}</td>
-                <td>{e.inventory?.os?.name ?? ""}</td>
-                <td>{COMPLIANCE_LABELS.find(([state]) => state === e.compliance?.state)?.[1] ?? "–"}</td>
-                <td>{e.online ? "now" : when(e.lastSeenAt)}</td>
+        <div class="scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Status</th>
+                <th>Hostname</th>
+                <th>Environment</th>
+                <th>OS</th>
+                <th>Compliance</th>
+                <th>Last seen</th>
               </tr>
-            ))}
-          </tbody>
-        </table>
+            </thead>
+            <tbody>
+              {shown?.map((e) => (
+                <tr key={e.id}>
+                  <td>
+                    <span class={e.revoked ? "badge revoked" : e.online ? "badge online" : "badge offline"}>
+                      {e.revoked ? "Revoked" : e.online ? "Online" : "Offline"}
+                    </span>
+                  </td>
+                  <td>
+                    <a href={`#/endpoints/${e.id}`}>{e.hostname || <span class="muted">(not reported yet)</span>}</a>
+                  </td>
+                  <td>{envName(e.environmentId)}</td>
+                  <td>{e.inventory?.os?.name ?? ""}</td>
+                  <td>{COMPLIANCE_LABELS.find(([state]) => state === e.compliance?.state)?.[1] ?? "–"}</td>
+                  <td>{e.online ? "now" : when(e.lastSeenAt)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
       )}
     </main>
   );
