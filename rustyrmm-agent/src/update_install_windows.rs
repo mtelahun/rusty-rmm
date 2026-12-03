@@ -51,8 +51,17 @@ pub struct Wua {
 pub struct Results {
     #[serde(rename = "Updates")]
     pub updates: Vec<Wua>,
-    #[serde(default, rename = "RebootRequired")]
+    #[serde(
+        default,
+        rename = "RebootRequired",
+        deserialize_with = "bool_or_unknown"
+    )]
     pub reboot: Option<bool>,
+}
+
+/// A non-boolean reboot state is unknown; it must not lose the per-Update results with it.
+fn bool_or_unknown<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    Ok(serde_json::Value::deserialize(d)?.as_bool())
 }
 
 /// Also reads the bare array an earlier script wrote, with the reboot state unknown.
@@ -315,6 +324,12 @@ mod tests {
             RebootRequired::Unknown
         );
         assert_eq!(reboot("not json"), RebootRequired::Unknown);
+        // A non-boolean reboot state keeps the Update results.
+        let odd = parse_results(
+            br#"{"Updates":[{"UpdateID":"a","ResultCode":2}],"RebootRequired":{"x":1}}"#,
+        )
+        .unwrap();
+        assert_eq!((odd.updates.len(), odd.reboot), (1, None));
     }
 
     #[test]
