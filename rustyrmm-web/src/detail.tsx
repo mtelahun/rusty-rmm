@@ -1,8 +1,8 @@
 import { Fragment } from "preact";
 import { useEffect, useState } from "preact/hooks";
 import { timestampDate, timestampFromDate, type Timestamp } from "@bufbuild/protobuf/wkt";
-import { Interpreter, RebootPolicy, UpdateResultStatus, UpdateSelection, type ProcessInfo, type Sample } from "./gen/rustyrmm/common/v1/common_pb";
-import { BehindReason, CommandStatus, ComplianceState, UpdateInstallStatus, type CommandRecord, type Endpoint, type Environment, type ListPendingUpdatesResponse, type UpdateInstallRecord } from "./gen/rustyrmm/operator/v1/operator_pb";
+import { Interpreter, RebootPolicy, RebootRequired, UpdateResultStatus, UpdateSelection, type ProcessInfo, type Sample } from "./gen/rustyrmm/common/v1/common_pb";
+import { BehindReason, CommandStatus, ComplianceState, UpdateInstallRebootState, UpdateInstallStatus, type CommandRecord, type Endpoint, type Environment, type ListPendingUpdatesResponse, type UpdateInstallRecord } from "./gen/rustyrmm/operator/v1/operator_pb";
 import { all, api, COMPLIANCE_LABELS, message, needsLogin, THRESHOLD_ERROR, thresholdMinutes, when } from "./api";
 
 const RANGES: [number, string][] = [
@@ -255,9 +255,16 @@ function Updates({ endpoint, failed }: { endpoint: Endpoint; failed: (e: unknown
   );
 }
 
+const REBOOT_CHOICES: [RebootPolicy, string][] = [
+  [RebootPolicy.NEVER, "Don't reboot"],
+  [RebootPolicy.IF_REQUIRED, "Reboot if required"],
+  [RebootPolicy.ALWAYS, "Always reboot"],
+];
+
 function InstallButton({ id, installed, failed }: { id: string; installed: () => void; failed: (e: unknown) => void }) {
   const [open, setOpen] = useState(false);
   const [securityOnly, setSecurityOnly] = useState(false);
+  const [reboot, setReboot] = useState(RebootPolicy.NEVER);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
@@ -265,7 +272,7 @@ function InstallButton({ id, installed, failed }: { id: string; installed: () =>
     e.preventDefault();
     setBusy(true);
     try {
-      await api.installUpdates({ endpointId: id, securityOnly, reboot: RebootPolicy.NEVER });
+      await api.installUpdates({ endpointId: id, securityOnly, reboot });
       setOpen(false);
       installed();
     } catch (err) {
@@ -278,6 +285,7 @@ function InstallButton({ id, installed, failed }: { id: string; installed: () =>
 
   function show() {
     setSecurityOnly(false);
+    setReboot(RebootPolicy.NEVER);
     setError("");
     setOpen(true);
   }
@@ -293,7 +301,12 @@ function InstallButton({ id, installed, failed }: { id: string; installed: () =>
           <label class="check">
             <input type="radio" name="selection" checked={securityOnly} onChange={() => setSecurityOnly(true)} /> Security Updates only
           </label>
-          <p class="muted">The Endpoint will not be rebooted.</p>
+          {REBOOT_CHOICES.map(([policy, label]) => (
+            <label class="check" key={policy}>
+              <input type="radio" name="reboot" checked={reboot === policy} onChange={() => setReboot(policy)} /> {label}
+            </label>
+          ))}
+          {reboot === RebootPolicy.ALWAYS && <p class="muted">The Endpoint restarts about a minute after the install, even if nothing was installed.</p>}
           {error && <p class="error" role="alert">{error}</p>}
           <button type="submit" disabled={busy}>{busy ? "Installing…" : "Install"}</button>
           <button type="button" onClick={() => setOpen(false)}>Cancel</button>
@@ -312,6 +325,27 @@ const INSTALL_STATE: Record<number, string> = {
   [UpdateInstallStatus.REJECTED_BUSY]: "Rejected (busy)",
   [UpdateInstallStatus.SKIPPED_OFFLINE]: "Skipped (Offline)",
 };
+
+const REBOOT_STATE: Record<number, string> = {
+  [UpdateInstallRebootState.NOT_NEEDED]: "Not needed",
+  [UpdateInstallRebootState.UNKNOWN]: "Unknown",
+  [UpdateInstallRebootState.REBOOTING]: "Rebooting",
+  [UpdateInstallRebootState.REBOOT_FAILED]: "Reboot failed",
+  [UpdateInstallRebootState.BACK]: "Back",
+  [UpdateInstallRebootState.NOT_BACK]: "Not back",
+};
+
+function rebootCell(i: UpdateInstallRecord) {
+  const label = i.reboot === RebootPolicy.IF_REQUIRED || i.reboot === RebootPolicy.ALWAYS ? REBOOT_STATE[i.rebootState] : undefined;
+  if (!label) return "—";
+  return (
+    <>
+      {label}
+      {i.rebootStateAt ? ` ${when(i.rebootStateAt)}` : ""}
+      {i.rebootError && <div class="muted">{i.rebootError}</div>}
+    </>
+  );
+}
 
 function UpdateInstalls({ id, macos, reloads, failed }: { id: string; macos: boolean; reloads: number; failed: (e: unknown) => void }) {
   const [installs, setInstalls] = useState<UpdateInstallRecord[] | undefined>(undefined);
@@ -347,6 +381,7 @@ function UpdateInstalls({ id, macos, reloads, failed }: { id: string; macos: boo
                 <th>State</th>
                 <th>Requested</th>
                 <th>Selection</th>
+                <th>Reboot</th>
                 <th>Results</th>
               </tr>
             </thead>
@@ -356,6 +391,7 @@ function UpdateInstalls({ id, macos, reloads, failed }: { id: string; macos: boo
                   <td>{INSTALL_STATE[i.status] ?? "Unknown"}</td>
                   <td>{when(i.createdAt)}</td>
                   <td>{i.selection === UpdateSelection.SECURITY ? "Security" : "All"}</td>
+                  <td>{rebootCell(i)}</td>
                   <td>
                     {i.results.map((r) => (
                       <div key={r.package}>
@@ -448,6 +484,11 @@ function Inventory({ endpoint }: { endpoint: Endpoint }) {
     ["Last seen", endpoint.online ? "now" : when(endpoint.lastSeenAt)],
     ["Up since", endpoint.bootTime ? when(endpoint.bootTime) : ""],
   ];
+  if (endpoint.rebootRequired === RebootRequired.YES) {
+    rows.splice(3, 0, ["Reboot required", endpoint.rebootRequiredSince ? `Yes, since ${when(endpoint.rebootRequiredSince)}` : "Yes"]);
+  } else if (endpoint.rebootRequired === RebootRequired.UNKNOWN) {
+    rows.splice(3, 0, ["Reboot required", "Unknown"]);
+  }
   if (inv) {
     const os = inv.os;
     const cpu = inv.cpu;

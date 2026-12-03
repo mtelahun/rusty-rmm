@@ -6,7 +6,9 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use rustyrmm_proto::common::v1::{Interpreter, RebootPolicy, UpdateResultStatus, UpdateSelection};
+use rustyrmm_proto::common::v1::{
+    Interpreter, RebootPolicy, RebootRequired, UpdateResultStatus, UpdateSelection,
+};
 use rustyrmm_proto::operator::v1::*;
 use tonic::Status;
 
@@ -1035,15 +1037,44 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                         "selection",
                         "status",
                     ]);
+                    // The text table has one Reboot column; JSON carries the four fields.
+                    if json {
+                        t.headers.extend([
+                            "reboot",
+                            "reboot_state",
+                            "reboot_state_at",
+                            "reboot_error",
+                        ]);
+                    } else {
+                        t.headers.push("reboot");
+                    }
                     for u in r.update_installs {
-                        t.row(vec![
+                        let never = u.reboot != RebootPolicy::IfRequired as i32
+                            && u.reboot != RebootPolicy::Always as i32;
+                        let state = reboot_state_text(u.reboot_state);
+                        let mut row = vec![
                             u.id,
                             time(u.created_at.as_ref()),
                             u.endpoint_hostname,
                             u.operator_username,
                             selection_text(u.selection),
                             update_install_status_text(u.status),
-                        ]);
+                        ];
+                        if json {
+                            row.extend([
+                                reboot_policy_text(u.reboot),
+                                state,
+                                time(u.reboot_state_at.as_ref()),
+                                u.reboot_error,
+                            ]);
+                        } else {
+                            row.push(if never || state.is_empty() {
+                                "—".into()
+                            } else {
+                                state
+                            });
+                        }
+                        t.row(row);
                     }
                     println!("{}", t.render(json));
                 }
@@ -1290,8 +1321,9 @@ async fn wait_for(api: &mut Api, id: String, json: bool) -> anyhow::Result<ExitC
     }
 }
 
-/// Polls until the Update Install ends, prints it with each Update's result, and exits 0 only
-/// if it Succeeded.
+/// Polls until the Update Install ends (and, with a reboot policy, its reboot state settles),
+/// prints it with each Update's result, and exits 0 only if it Succeeded and did not fail to
+/// reboot or come back.
 async fn wait_for_update_install(
     api: &mut Api,
     id: String,
@@ -1305,18 +1337,66 @@ async fn wait_for_update_install(
             .map_err(status)?
             .into_inner();
         let unfinished = [UpdateInstallStatus::Requested, UpdateInstallStatus::Running];
-        if unfinished.iter().any(|s| *s as i32 == r.status) {
+        if unfinished.iter().any(|s| *s as i32 == r.status) || !reboot_settled(&r) {
             tokio::time::sleep(Duration::from_secs(2)).await;
             continue;
         }
-        let succeeded = r.status == UpdateInstallStatus::Succeeded as i32;
+        let ok = wait_succeeded(&r);
         println!("{}", update_install_details(r, json));
-        return Ok(if succeeded {
+        return Ok(if ok {
             ExitCode::SUCCESS
         } else {
             ExitCode::FAILURE
         });
     }
+}
+
+/// False while an ended install with a reboot policy has no final reboot state yet. Only
+/// Succeeded installs wait: the Server sets a reboot state for a Failed outcome only if the
+/// Agent decided one, so waiting on a Failed install could hang.
+fn reboot_settled(r: &UpdateInstallRecord) -> bool {
+    let policy = RebootPolicy::try_from(r.reboot).unwrap_or(RebootPolicy::Never);
+    if policy == RebootPolicy::Never || r.status != UpdateInstallStatus::Succeeded as i32 {
+        return true;
+    }
+    !matches!(
+        UpdateInstallRebootState::try_from(r.reboot_state),
+        Ok(UpdateInstallRebootState::Unspecified | UpdateInstallRebootState::Rebooting) | Err(_)
+    )
+}
+
+/// The `--wait` exit decision for an ended, settled install.
+fn wait_succeeded(r: &UpdateInstallRecord) -> bool {
+    let policy = RebootPolicy::try_from(r.reboot).unwrap_or(RebootPolicy::Never);
+    let bad_reboot = policy != RebootPolicy::Never
+        && matches!(
+            UpdateInstallRebootState::try_from(r.reboot_state),
+            Ok(UpdateInstallRebootState::NotBack | UpdateInstallRebootState::RebootFailed)
+        );
+    r.status == UpdateInstallStatus::Succeeded as i32 && !bad_reboot
+}
+
+fn reboot_policy_text(policy: i32) -> String {
+    match RebootPolicy::try_from(policy) {
+        Ok(RebootPolicy::IfRequired) => "if-required",
+        Ok(RebootPolicy::Always) => "always",
+        _ => "never",
+    }
+    .into()
+}
+
+/// Empty when the Server has not set a state.
+fn reboot_state_text(state: i32) -> String {
+    match UpdateInstallRebootState::try_from(state) {
+        Ok(UpdateInstallRebootState::NotNeeded) => "not needed",
+        Ok(UpdateInstallRebootState::Unknown) => "unknown",
+        Ok(UpdateInstallRebootState::Rebooting) => "rebooting",
+        Ok(UpdateInstallRebootState::RebootFailed) => "reboot failed",
+        Ok(UpdateInstallRebootState::Back) => "back",
+        Ok(UpdateInstallRebootState::NotBack) => "not back",
+        _ => "",
+    }
+    .into()
 }
 
 fn update_install_details(r: UpdateInstallRecord, json: bool) -> String {
@@ -1346,6 +1426,10 @@ fn update_install_details(r: UpdateInstallRecord, json: bool) -> String {
             ("status", update_install_status_text(r.status)),
             ("created", time(r.created_at.as_ref())),
             ("finished", time(r.finished_at.as_ref())),
+            ("reboot", reboot_policy_text(r.reboot)),
+            ("reboot state", reboot_state_text(r.reboot_state)),
+            ("reboot state at", time(r.reboot_state_at.as_ref())),
+            ("reboot error", r.reboot_error),
             ("updates", results),
         ],
         json,
@@ -1542,6 +1626,19 @@ fn endpoint_fields(e: Endpoint) -> Vec<(&'static str, String)> {
             ),
         ),
         ("agent version", inv.agent_version),
+        (
+            "reboot required",
+            match e.reboot_required.map(RebootRequired::try_from) {
+                Some(Ok(RebootRequired::Yes)) => "yes",
+                Some(Ok(RebootRequired::No)) => "no",
+                _ => "unknown",
+            }
+            .into(),
+        ),
+        (
+            "reboot required since",
+            time(e.reboot_required_since.as_ref()),
+        ),
     ];
     if let Some(c) = &compliance {
         fields.push(("compliance", state));
@@ -1626,6 +1723,82 @@ mod tests {
         assert_eq!(v["days"], "mon,wed");
         assert_eq!(v["start"], "02:00");
         assert!(render_policy(&p, false).contains("enabled         true"));
+    }
+
+    fn install(
+        reboot: RebootPolicy,
+        status: UpdateInstallStatus,
+        state: i32,
+    ) -> UpdateInstallRecord {
+        UpdateInstallRecord {
+            reboot: reboot as i32,
+            status: status as i32,
+            reboot_state: state,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn wait_decision_follows_the_reboot_state() {
+        use UpdateInstallRebootState as S;
+        let ok = UpdateInstallStatus::Succeeded;
+        for (state, settled, exit_ok) in [
+            (S::NotNeeded, true, true),
+            (S::Back, true, true),
+            (S::Unknown, true, true),
+            (S::NotBack, true, false),
+            (S::RebootFailed, true, false),
+            (S::Rebooting, false, true),
+            (S::Unspecified, false, true),
+        ] {
+            let r = install(RebootPolicy::IfRequired, ok, state as i32);
+            assert_eq!(reboot_settled(&r), settled, "{state:?}");
+            if settled {
+                assert_eq!(wait_succeeded(&r), exit_ok, "{state:?}");
+            }
+        }
+        // Never ignores the reboot state.
+        let r = install(RebootPolicy::Never, ok, S::NotBack as i32);
+        assert!(reboot_settled(&r) && wait_succeeded(&r));
+        let r = install(RebootPolicy::Never, ok, S::Unspecified as i32);
+        assert!(reboot_settled(&r));
+        // Installs that cannot reboot do not wait, and never exit zero.
+        for status in [
+            UpdateInstallStatus::Interrupted,
+            UpdateInstallStatus::RejectedBusy,
+            UpdateInstallStatus::SkippedOffline,
+            UpdateInstallStatus::Failed,
+        ] {
+            let r = install(RebootPolicy::Always, status, S::Unspecified as i32);
+            assert!(reboot_settled(&r) && !wait_succeeded(&r));
+        }
+    }
+
+    #[test]
+    fn reboot_keys_in_details_and_endpoint_fields() {
+        let r = install(
+            RebootPolicy::Always,
+            UpdateInstallStatus::Succeeded,
+            UpdateInstallRebootState::NotBack as i32,
+        );
+        let v: serde_json::Value = serde_json::from_str(&update_install_details(r, true)).unwrap();
+        assert_eq!(v["reboot"], "always");
+        assert_eq!(v["reboot_state"], "not back");
+        assert_eq!(v["reboot_state_at"], time(None));
+        assert_eq!(v["reboot_error"], "");
+        let get =
+            |f: &[(&str, String)], k: &str| f.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone());
+        let f = endpoint_fields(Endpoint::default());
+        assert_eq!(get(&f, "reboot required").as_deref(), Some("unknown"));
+        assert!(get(&f, "reboot required since").is_some());
+        let e = Endpoint {
+            reboot_required: Some(RebootRequired::Yes as i32),
+            ..Default::default()
+        };
+        assert_eq!(
+            get(&endpoint_fields(e), "reboot required").as_deref(),
+            Some("yes")
+        );
     }
 
     #[test]
