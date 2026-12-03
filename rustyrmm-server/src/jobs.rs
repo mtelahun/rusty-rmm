@@ -104,6 +104,7 @@ const NO_LONGER_BEHIND: i16 = 4;
 const BEHIND: i16 = 2;
 const WENT_NOT_BACK: i16 = 5;
 const BACK_AFTER_REBOOT: i16 = 6;
+const BACK_WITHOUT_REBOOTING: i16 = 7;
 /// `alerts.kind` of a not back after reboot Alert.
 const NOT_BACK: i16 = 3;
 
@@ -339,9 +340,10 @@ async fn notify_recipients(
                         NO_LONGER_BEHIND => Some(false),
                         _ => None,
                     },
-                    not_back: match kind {
-                        WENT_NOT_BACK => Some(true),
-                        BACK_AFTER_REBOOT => Some(false),
+                    reboot: match kind {
+                        WENT_NOT_BACK => Some(email::Reboot::NotBack),
+                        BACK_AFTER_REBOOT => Some(email::Reboot::Back),
+                        BACK_WITHOUT_REBOOTING => Some(email::Reboot::BackWithoutRebooting),
                         _ => None,
                     },
                 },
@@ -520,6 +522,8 @@ struct NotBackCandidate {
     alert_last_seen_at: Option<DateTime<Utc>>,
     /// The open Alert's Update Install is still *not back*.
     alert_not_back: bool,
+    /// The open Alert's Update Install is *back*.
+    alert_back: bool,
     install_id: Option<Uuid>,
     install_finished_at: Option<DateTime<Utc>>,
     /// Some Alert (open or resolved) already belongs to `install_id`.
@@ -546,6 +550,7 @@ pub async fn check_not_back_alerts(
                     AS threshold_minutes,
                 a.id AS alert_id, a.last_seen_at AS alert_last_seen_at,
                 coalesce(ai.reboot_state = $1, false) AS alert_not_back,
+                coalesce(ai.reboot_state = $2, false) AS alert_back,
                 i.id AS install_id, i.finished_at AS install_finished_at,
                 EXISTS (SELECT 1 FROM alerts h WHERE h.update_install_id = i.id) AS install_alerted
          FROM endpoints e
@@ -559,6 +564,7 @@ pub async fn check_not_back_alerts(
             OR (i.id IS NOT NULL AND e.revoked_at IS NULL AND e.alerts_enabled)",
     )
     .bind(UpdateInstallRebootState::NotBack as i16)
+    .bind(UpdateInstallRebootState::Back as i16)
     .fetch_all(pool)
     .await?;
     let mut changed = 0;
@@ -575,8 +581,13 @@ pub async fn check_not_back_alerts(
                     .execute(&mut *tx)
                     .await?;
                 // Alerts turned off, or the Endpoint Revoked: resolve silently.
+                let kind = if c.alert_back {
+                    BACK_AFTER_REBOOT
+                } else {
+                    BACK_WITHOUT_REBOOTING
+                };
                 (c.alerts_enabled && !c.revoked)
-                    .then(|| (BACK_AFTER_REBOOT, c.alert_last_seen_at.unwrap_or(now), None))
+                    .then(|| (kind, c.alert_last_seen_at.unwrap_or(now), None))
             }
             (None, Some(install))
                 if !online && !c.install_alerted && now - started_at > threshold =>
@@ -1821,6 +1832,42 @@ mod tests {
             count(&pool, "SELECT count(*) FROM notifications WHERE kind = 6").await,
             2
         );
+        assert_eq!(
+            count(&pool, "SELECT count(*) FROM notifications WHERE kind = 7").await,
+            0
+        );
+    }
+
+    #[sqlx::test]
+    async fn back_without_rebooting_when_the_install_ends_reboot_failed(pool: PgPool) {
+        let (env, _, _) = alert_env(&pool).await;
+        let (_, install) = not_back_endpoint(&pool, env, 1).await;
+        let sessions = Sessions::default();
+        assert_eq!(check_not_back(&pool, &sessions).await, 1);
+
+        sqlx::query("UPDATE update_installs SET reboot_state = $2 WHERE id = $1")
+            .bind(install)
+            .bind(UpdateInstallRebootState::RebootFailed as i16)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(check_not_back(&pool, &sessions).await, 1);
+        assert_eq!(
+            count(
+                &pool,
+                "SELECT count(*) FROM alerts WHERE resolved_at IS NULL"
+            )
+            .await,
+            0
+        );
+        assert_eq!(
+            count(&pool, "SELECT count(*) FROM notifications WHERE kind = 7").await,
+            2
+        );
+        assert_eq!(
+            count(&pool, "SELECT count(*) FROM notifications WHERE kind = 6").await,
+            0
+        );
     }
 
     #[sqlx::test]
@@ -1834,7 +1881,7 @@ mod tests {
         let _reg = sessions.register(ep, tx);
         assert_eq!(check_not_back(&pool, &sessions).await, 1);
         assert_eq!(
-            count(&pool, "SELECT count(*) FROM notifications WHERE kind = 6").await,
+            count(&pool, "SELECT count(*) FROM notifications WHERE kind = 7").await,
             2
         );
         assert_eq!(check_not_back(&pool, &sessions).await, 0);
