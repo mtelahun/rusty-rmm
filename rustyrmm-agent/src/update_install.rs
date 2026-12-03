@@ -60,6 +60,9 @@ pub struct Record {
     /// The Server acknowledged the outcome; set before `shutdown` runs so it never runs twice.
     #[serde(default)]
     pub reboot_acked: bool,
+    /// When `reboot_acked` was set (Unix seconds); absent in records from older Agents.
+    #[serde(default)]
+    pub reboot_acked_at: Option<i64>,
 }
 
 /// The state of an install unit.
@@ -200,6 +203,7 @@ impl<H: Host> Installer<H> {
         };
         if self.same_boot(record.reboot_boot_time) {
             record.reboot_acked = true;
+            record.reboot_acked_at = Some(unix(SystemTime::now()));
             // Saved first: a restart after this point must not reboot again.
             if save(&self.dir, &record).is_ok() {
                 let Err(e) = self.host.reboot().await else {
@@ -231,8 +235,14 @@ impl<H: Host> Installer<H> {
     async fn begin(&self, req: UpdateInstallRequest) -> Begin {
         let now = SystemTime::now();
         match load(&self.dir) {
-            // A reboot was issued and the machine has since booted: nothing is pending.
-            Some(r) if r.reboot_acked && !self.same_boot(r.reboot_boot_time) => {
+            // A reboot was issued and the machine has since booted, or it never came (cancelled
+            // with `shutdown -c`): nothing is pending.
+            Some(r)
+                if r.reboot_acked
+                    && (!self.same_boot(r.reboot_boot_time)
+                        || r.reboot_acked_at
+                            .is_some_and(|t| unix(now) - t > REBOOT_OVERDUE_SECS)) =>
+            {
                 forget(&self.dir, &r.id)
             }
             Some(_) => {
@@ -257,6 +267,7 @@ impl<H: Host> Installer<H> {
             reboot_policy: req.reboot,
             reboot_boot_time: None,
             reboot_acked: false,
+            reboot_acked_at: None,
         };
         // The id becomes part of a unit and file name: only a Server-made UUID is accepted.
         let pending = if valid_id(&record.id) {
@@ -548,6 +559,10 @@ fn forget(dir: &Path, id: &str) {
     let _ = std::fs::remove_file(result_path(dir, id));
     let _ = std::fs::remove_file(script_path(dir, id));
 }
+
+/// `shutdown -r +1` reboots within a minute or two; a reboot still missing after this long on
+/// the same boot was cancelled, and the Agent stops refusing installs as busy.
+const REBOOT_OVERDUE_SECS: i64 = 10 * 60;
 
 fn unix(t: SystemTime) -> i64 {
     t.duration_since(SystemTime::UNIX_EPOCH)
@@ -1110,6 +1125,7 @@ mod tests {
             reboot_policy: 0,
             reboot_boot_time: None,
             reboot_acked: false,
+            reboot_acked_at: None,
         };
 
         // The unit ended while the Agent was down and nothing was recorded: Interrupted.
@@ -1197,6 +1213,7 @@ mod tests {
             reboot_policy: 0,
             reboot_boot_time: None,
             reboot_acked: false,
+            reboot_acked_at: None,
         };
         let json = br#"[{"UpdateID":"u1","ResultCode":2,"HResult":0},{"UpdateID":"u2","ResultCode":4,"HResult":1}]"#;
 
@@ -1312,6 +1329,7 @@ mod tests {
             reboot_policy: RebootPolicy::Always as i32,
             reboot_boot_time: None,
             reboot_acked: false,
+            reboot_acked_at: None,
         };
         save(dir.path(), &record).unwrap();
         installer.clone().reattach().await;
@@ -1353,6 +1371,21 @@ mod tests {
             .boot
             .store(2000, std::sync::atomic::Ordering::SeqCst);
         assert!(!matches!(restarted.begin(request()).await, Begin::Busy(_)));
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_reboot_stops_being_busy_once_overdue() {
+        let dir = tempfile::tempdir().unwrap();
+        let installer = rebooting(dir.path(), Fake::new(&[&[]], &[])).await;
+        installer.acknowledge(ID, &ack_tx()).await;
+        assert_eq!(shutdowns(&installer), 1);
+        // Same boot, shortly after the shutdown was issued: still busy.
+        assert!(matches!(installer.begin(request()).await, Begin::Busy(_)));
+        // Same boot, past the overdue window (someone ran `shutdown -c`): not busy.
+        let mut record = load(dir.path()).unwrap();
+        record.reboot_acked_at = Some(record.reboot_acked_at.unwrap() - REBOOT_OVERDUE_SECS - 60);
+        save(dir.path(), &record).unwrap();
+        assert!(!matches!(installer.begin(request()).await, Begin::Busy(_)));
     }
 
     #[tokio::test]
