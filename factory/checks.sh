@@ -26,4 +26,8 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 
 # Web UI: generates the client from the protos (into gitignored src/gen), type-checks, bundles.
-(cd rustyrmm-web && npm ci --prefer-offline --no-audit --no-fund && npm run build)
+# One web step at a time on this machine: the builder's Stop hook and the gate can run this
+# script at once, and concurrent `npm ci` runs (same worktree, or sharing ~/.npm) break each other.
+mkdir -p "$HOME/.cache/rusty-rmm-factory"
+(cd rustyrmm-web && flock "$HOME/.cache/rusty-rmm-factory/web.lock" \
+  sh -c 'npm ci --prefer-offline --no-audit --no-fund && npm run build')
