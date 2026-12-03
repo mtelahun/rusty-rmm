@@ -313,6 +313,10 @@ async fn operator_pairs_an_agent_and_runs_a_command(pool: PgPool) {
         assert_eq!(installs[0]["id"], security["id"], "newest first");
         assert_eq!(installs[1]["id"], all["id"]);
         assert_eq!(installs[1]["selection"], "all");
+        for key in ["reboot", "reboot_state", "reboot_state_at", "reboot_error"] {
+            assert!(installs[0].get(key).is_some(), "installs rows have {key}");
+            assert!(all.get(key).is_some(), "install record has {key}");
+        }
         let help = String::from_utf8_lossy(&help.stdout);
         assert!(help.contains("--security") && help.contains("--wait"));
         assert!(help.contains("--reboot") && help.contains("always"));
