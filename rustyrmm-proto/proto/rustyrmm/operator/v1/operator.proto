@@ -369,6 +369,8 @@ enum NotificationKind {
   NOTIFICATION_KIND_BACK_ONLINE = 2;
   NOTIFICATION_KIND_WENT_BEHIND = 3;
   NOTIFICATION_KIND_NO_LONGER_BEHIND = 4;
+  NOTIFICATION_KIND_NOT_BACK_AFTER_REBOOT = 5;
+  NOTIFICATION_KIND_BACK_AFTER_REBOOT = 6;
 }
 
 message Notification {
@@ -376,6 +378,7 @@ message Notification {
   string hostname = 2;
   string environment_id = 3;
   NotificationKind kind = 4;
+  // When the Endpoint was last seen; for the reboot kinds, when the Update Install finished.
   google.protobuf.Timestamp last_seen_at = 5;
   // How long the Endpoint was Offline; back online only.
   optional google.protobuf.Duration offline_duration = 6;

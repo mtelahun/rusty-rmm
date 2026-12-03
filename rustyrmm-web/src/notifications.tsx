@@ -8,6 +8,8 @@ const KIND_LABELS: Record<number, string> = {
   [NotificationKind.BACK_ONLINE]: "Back online",
   [NotificationKind.WENT_BEHIND]: "Went behind",
   [NotificationKind.NO_LONGER_BEHIND]: "No longer behind",
+  [NotificationKind.NOT_BACK_AFTER_REBOOT]: "Not back after reboot",
+  [NotificationKind.BACK_AFTER_REBOOT]: "Back after reboot",
 };
 
 function duration(d: Duration): string {
@@ -78,7 +80,11 @@ export function Notifications({ onSessionEnded, onChanged }: { onSessionEnded: (
               <tr key={n.id} class={n.readAt ? undefined : "unread"}>
                 <td>{KIND_LABELS[n.kind]}</td>
                 <td>{n.hostname}</td>
-                <td>{when(n.lastSeenAt)}</td>
+                <td>
+                  {n.kind === NotificationKind.NOT_BACK_AFTER_REBOOT || n.kind === NotificationKind.BACK_AFTER_REBOOT
+                    ? `Update Install finished ${when(n.lastSeenAt)}`
+                    : when(n.lastSeenAt)}
+                </td>
                 <td>{n.offlineDuration ? `Offline for ${duration(n.offlineDuration)}` : ""}</td>
                 <td>
                   {!n.readAt && (
