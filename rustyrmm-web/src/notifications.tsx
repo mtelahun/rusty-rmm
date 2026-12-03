@@ -10,6 +10,7 @@ const KIND_LABELS: Record<number, string> = {
   [NotificationKind.NO_LONGER_BEHIND]: "No longer behind",
   [NotificationKind.NOT_BACK_AFTER_REBOOT]: "Not back after reboot",
   [NotificationKind.BACK_AFTER_REBOOT]: "Back after reboot",
+  [NotificationKind.BACK_WITHOUT_REBOOTING]: "Back without rebooting",
 };
 
 function duration(d: Duration): string {
@@ -81,7 +82,9 @@ export function Notifications({ onSessionEnded, onChanged }: { onSessionEnded: (
                 <td>{KIND_LABELS[n.kind]}</td>
                 <td>{n.hostname}</td>
                 <td>
-                  {n.kind === NotificationKind.NOT_BACK_AFTER_REBOOT || n.kind === NotificationKind.BACK_AFTER_REBOOT
+                  {n.kind === NotificationKind.NOT_BACK_AFTER_REBOOT ||
+                  n.kind === NotificationKind.BACK_AFTER_REBOOT ||
+                  n.kind === NotificationKind.BACK_WITHOUT_REBOOTING
                     ? `Update Install finished ${when(n.lastSeenAt)}`
                     : when(n.lastSeenAt)}
                 </td>

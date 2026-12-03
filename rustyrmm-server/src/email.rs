@@ -97,8 +97,15 @@ pub struct Change {
     pub offline_seconds: Option<i64>,
     /// Some(true) for "went behind", Some(false) for "no longer behind"; None for offline changes.
     pub behind: Option<bool>,
-    /// Some(true) for "not back after reboot", Some(false) for "back after reboot".
-    pub not_back: Option<bool>,
+    /// Some for the reboot kinds.
+    pub reboot: Option<Reboot>,
+}
+
+#[derive(Clone, Copy)]
+pub enum Reboot {
+    NotBack,
+    Back,
+    BackWithoutRebooting,
 }
 
 /// Replaces control characters (CR and LF included) so a name cannot add lines or headers.
@@ -115,11 +122,12 @@ fn endpoints(n: usize) -> String {
 /// The (subject, plain-text body) of one Operator's digest for one Environment.
 pub fn digest(environment: &str, public_url: &str, changes: &[Change]) -> (String, String) {
     let environment = clean(environment);
-    let mut lists: [Vec<&Change>; 6] = Default::default();
+    let mut lists: [Vec<&Change>; 7] = Default::default();
     for c in changes {
-        let i = match (c.not_back, c.behind, c.offline_seconds) {
-            (Some(true), _, _) => 4,
-            (Some(false), _, _) => 5,
+        let i = match (c.reboot, c.behind, c.offline_seconds) {
+            (Some(Reboot::NotBack), _, _) => 4,
+            (Some(Reboot::Back), _, _) => 5,
+            (Some(Reboot::BackWithoutRebooting), _, _) => 6,
             (None, Some(true), _) => 2,
             (None, Some(false), _) => 3,
             (None, None, None) => 0,
@@ -134,6 +142,7 @@ pub fn digest(environment: &str, public_url: &str, changes: &[Change]) -> (Strin
         "no longer behind",
         "not back after reboot",
         "back after reboot",
+        "back without rebooting",
     ];
     let mut parts = lists
         .iter()
@@ -156,6 +165,7 @@ pub fn digest(environment: &str, public_url: &str, changes: &[Change]) -> (Strin
         "No longer behind",
         "Not back after reboot",
         "Back after reboot",
+        "Back without rebooting",
     ]
     .into_iter()
     .zip(lists)
@@ -166,7 +176,7 @@ pub fn digest(environment: &str, public_url: &str, changes: &[Change]) -> (Strin
         body.push_str(&format!("{title}:\n"));
         for c in list {
             let seen = c.last_seen_at.format("%Y-%m-%d %H:%M UTC");
-            let detail = match (c.not_back, c.offline_seconds) {
+            let detail = match (c.reboot, c.offline_seconds) {
                 (Some(_), _) => format!("after the Update Install finished {seen}"),
                 (None, Some(s)) => format!("was offline {} min since {seen}", s / 60),
                 (None, None) => format!("last seen {seen}"),
@@ -320,7 +330,7 @@ mod tests {
             last_seen_at: Utc::now(),
             offline_seconds,
             behind: None,
-            not_back: None,
+            reboot: None,
         }
     }
 
@@ -357,24 +367,34 @@ mod tests {
 
     #[test]
     fn not_back_after_reboot_changes_name_the_update_install() {
-        let not_back = |h, b| Change {
-            not_back: Some(b),
+        let not_back = |h, r| Change {
+            reboot: Some(r),
             ..change(h, None)
         };
         let url = "https://rmm.example.com";
-        let (subject, body) = digest("lab", url, &[not_back("a", true)]);
+        let (subject, body) = digest("lab", url, &[not_back("a", Reboot::NotBack)]);
         assert_eq!(subject, "1 Endpoint in lab not back after reboot");
         assert!(body.starts_with("Not back after reboot:\n- a (after the Update Install finished "));
         let (subject, body) = digest(
             "lab",
             url,
-            &[change("c", None), not_back("a", true), not_back("b", false)],
+            &[
+                change("c", None),
+                not_back("a", Reboot::NotBack),
+                not_back("b", Reboot::Back),
+                not_back("d", Reboot::BackWithoutRebooting),
+            ],
         );
         assert_eq!(
             subject,
-            "lab: 1 Endpoint went offline, 1 not back after reboot, 1 back after reboot"
+            "lab: 1 Endpoint went offline, 1 not back after reboot, 1 back after reboot, 1 back without rebooting"
         );
         assert!(body.contains("Back after reboot:\n- b (after the Update Install finished "));
+        let (subject, body) = digest("lab", url, &[not_back("a", Reboot::BackWithoutRebooting)]);
+        assert_eq!(subject, "1 Endpoint in lab back without rebooting");
+        assert!(
+            body.starts_with("Back without rebooting:\n- a (after the Update Install finished ")
+        );
     }
 
     #[test]
