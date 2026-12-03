@@ -262,6 +262,19 @@ form.inline {
   gap: 0.25rem;
 }
 
+.stack fieldset {
+  display: grid;
+  gap: 0.25rem;
+  border: 0;
+  padding: 0;
+  margin: 0;
+  min-width: 0;
+}
+
+.stack legend {
+  padding: 0;
+}
+
 tr.selected {
   background: color-mix(in srgb, var(--accent) 12%, transparent);
 }

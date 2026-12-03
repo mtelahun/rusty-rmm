@@ -295,18 +295,24 @@ function InstallButton({ id, installed, failed }: { id: string; installed: () =>
       {!open && <button onClick={show}>Install</button>}
       {open && (
         <form class="stack" onSubmit={submit}>
-          <label class="check">
-            <input type="radio" name="selection" checked={!securityOnly} onChange={() => setSecurityOnly(false)} /> All pending Updates
-          </label>
-          <label class="check">
-            <input type="radio" name="selection" checked={securityOnly} onChange={() => setSecurityOnly(true)} /> Security Updates only
-          </label>
-          {REBOOT_CHOICES.map(([policy, label]) => (
-            <label class="check" key={policy}>
-              <input type="radio" name="reboot" checked={reboot === policy} onChange={() => setReboot(policy)} /> {label}
+          <fieldset>
+            <legend>Updates</legend>
+            <label class="check">
+              <input type="radio" name="selection" checked={!securityOnly} onChange={() => setSecurityOnly(false)} /> All pending Updates
             </label>
-          ))}
-          {reboot === RebootPolicy.ALWAYS && <p class="muted">The Endpoint restarts about a minute after the install, even if nothing was installed.</p>}
+            <label class="check">
+              <input type="radio" name="selection" checked={securityOnly} onChange={() => setSecurityOnly(true)} /> Security Updates only
+            </label>
+          </fieldset>
+          <fieldset>
+            <legend>Reboot</legend>
+            {REBOOT_CHOICES.map(([policy, label]) => (
+              <label class="check" key={policy}>
+                <input type="radio" name="reboot" checked={reboot === policy} onChange={() => setReboot(policy)} /> {label}
+              </label>
+            ))}
+            {reboot === RebootPolicy.ALWAYS && <p class="muted">The Endpoint restarts about a minute after the install, even if nothing was installed.</p>}
+          </fieldset>
           {error && <p class="error" role="alert">{error}</p>}
           <button type="submit" disabled={busy}>{busy ? "Installing…" : "Install"}</button>
           <button type="button" onClick={() => setOpen(false)}>Cancel</button>
