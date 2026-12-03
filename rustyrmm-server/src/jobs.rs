@@ -34,7 +34,8 @@ impl Default for Retention {
 pub const OUTCOME_UNKNOWN_GRACE: Duration = Duration::from_secs(300);
 
 /// Runs forever: the Command sweep, offline Alerts, reboot states, not back and Behind Alerts every
-/// minute; rollups and retention every 5 minutes. `started_at` is when the Server started: Agents need a threshold's time to reconnect.
+/// minute; rollups and retention every 5 minutes. `started_at` is when the Server started: Agents
+/// need a threshold's time to reconnect.
 pub async fn run(
     pool: PgPool,
     retention: Retention,
@@ -523,16 +524,14 @@ struct NotBackCandidate {
     install_finished_at: Option<DateTime<Utc>>,
     /// Some Alert (open or resolved) already belongs to `install_id`.
     install_alerted: bool,
-    /// An offline Alert is open: it stands for this outage.
-    offline: bool,
 }
 
 /// Opens a not back after reboot Alert (an error) for each Endpoint that is not Online and has an
-/// Update Install in *not back*, unless an offline Alert is open, and resolves it once that
-/// install is no longer *not back* or the Endpoint is Online (or Revoked, or has alerts off:
-/// silently). Skips the startup grace like `check_offline_alerts` and notifies like it. An
-/// Update Install gets at most one Alert, so one resolved by hand is not reopened. Returns the
-/// Alerts opened plus resolved.
+/// Update Install in *not back*, resolving its open offline Alert silently (it supersedes it), and
+/// resolves it once that install is no longer *not back* or the Endpoint is Online (or Revoked, or
+/// has alerts off: silently). Skips the startup grace like `check_offline_alerts` and notifies
+/// like it. An Update Install gets at most one Alert, so one resolved by hand is not reopened.
+/// Returns the Alerts opened plus resolved.
 pub async fn check_not_back_alerts(
     pool: &PgPool,
     sessions: &Sessions,
@@ -548,9 +547,7 @@ pub async fn check_not_back_alerts(
                 a.id AS alert_id, a.last_seen_at AS alert_last_seen_at,
                 coalesce(ai.reboot_state = $1, false) AS alert_not_back,
                 i.id AS install_id, i.finished_at AS install_finished_at,
-                EXISTS (SELECT 1 FROM alerts h WHERE h.update_install_id = i.id) AS install_alerted,
-                EXISTS (SELECT 1 FROM alerts o
-                        WHERE o.endpoint_id = e.id AND o.kind = 1 AND o.resolved_at IS NULL) AS offline
+                EXISTS (SELECT 1 FROM alerts h WHERE h.update_install_id = i.id) AS install_alerted
          FROM endpoints e
          JOIN environments env ON env.id = e.environment_id
          LEFT JOIN alerts a ON a.endpoint_id = e.id AND a.kind = 3 AND a.resolved_at IS NULL
@@ -582,8 +579,18 @@ pub async fn check_not_back_alerts(
                     .then(|| (BACK_AFTER_REBOOT, c.alert_last_seen_at.unwrap_or(now), None))
             }
             (None, Some(install))
-                if !online && !c.install_alerted && !c.offline && now - started_at > threshold =>
+                if !online && !c.install_alerted && now - started_at > threshold =>
             {
+                // Supersedes the open offline Alert: no "back online", the Endpoint is still away.
+                sqlx::query(
+                    "UPDATE alerts SET resolved_at = $2
+                     WHERE endpoint_id = $1 AND kind = $3 AND resolved_at IS NULL",
+                )
+                .bind(c.id)
+                .bind(now)
+                .bind(OFFLINE)
+                .execute(&mut *tx)
+                .await?;
                 // The Notification's time is when the Update Install finished.
                 let finished = c.install_finished_at.unwrap_or(now);
                 sqlx::query(
@@ -1824,7 +1831,7 @@ mod tests {
         assert_eq!(check_not_back(&pool, &sessions).await, 1);
 
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
-        let reg = sessions.register(ep, tx);
+        let _reg = sessions.register(ep, tx);
         assert_eq!(check_not_back(&pool, &sessions).await, 1);
         assert_eq!(
             count(&pool, "SELECT count(*) FROM notifications WHERE kind = 6").await,
@@ -1832,36 +1839,66 @@ mod tests {
         );
         assert_eq!(check_not_back(&pool, &sessions).await, 0);
         // Offline again with the install still not back: no new Alert.
-        drop(reg);
+        sessions.disconnect(ep);
         assert_eq!(check_not_back(&pool, &sessions).await, 0);
         assert_eq!(count(&pool, "SELECT count(*) FROM alerts").await, 1);
     }
 
     #[sqlx::test]
-    async fn not_back_and_offline_alerts_do_not_open_alongside_each_other(pool: PgPool) {
+    async fn a_not_back_alert_supersedes_the_open_offline_alert_and_blocks_a_new_one(pool: PgPool) {
         let (env, _, _) = alert_env(&pool).await;
         let now = Utc::now();
         let started = now - chrono::Duration::hours(2);
         let sessions = Sessions::default();
-        let (not_back, _) = not_back_endpoint(&pool, env, 1).await;
-        assert_eq!(check_not_back(&pool, &sessions).await, 1);
-        // Past its offline threshold, but the not back Alert stands for the outage.
-        let offline = seen_endpoint(&pool, env, now, 60).await;
-        assert_eq!(
-            check_offline_alerts(&pool, &sessions, started, now, None)
+        let ep = seen_endpoint(&pool, env, now, 60).await;
+        let offline = || async {
+            check_offline_alerts(&pool, &sessions, started, Utc::now(), None)
                 .await
-                .unwrap(),
-            1
+                .unwrap()
+        };
+        assert_eq!(offline().await, 1);
+
+        // The install turns not back: the offline Alert is resolved (not by hand) and kind 3 opens.
+        install_since(&pool, ep, UpdateInstallRebootState::NotBack, 1).await;
+        assert_eq!(check_not_back(&pool, &sessions).await, 1);
+        let alerts: Vec<(i16, bool, bool)> = sqlx::query_as(
+            "SELECT kind, resolved_at IS NULL, resolved_by_hand FROM alerts ORDER BY kind",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            alerts,
+            vec![(OFFLINE, false, false), (NOT_BACK, true, false)]
         );
-        // The offline Alert came first: no not back Alert alongside it.
-        install_since(&pool, offline, UpdateInstallRebootState::NotBack, 1).await;
+        // Still away: no "back online", just "not back after reboot".
+        let kinds: Vec<i16> = sqlx::query_scalar("SELECT kind FROM notifications ORDER BY kind")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            kinds,
+            [WENT_OFFLINE, WENT_OFFLINE, WENT_NOT_BACK, WENT_NOT_BACK]
+        );
+
+        // While kind 3 is open, the Endpoint past its threshold gets no offline Alert.
+        assert_eq!(offline().await, 0);
+        assert_eq!(count(&pool, "SELECT count(*) FROM alerts").await, 2);
+
+        // Online resolves kind 3; a later outage gets an offline Alert as usual.
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let _reg = sessions.register(ep, tx);
+        assert_eq!(check_not_back(&pool, &sessions).await, 1);
+        assert_eq!(offline().await, 0);
+        sessions.disconnect(ep);
+        assert_eq!(offline().await, 1);
         assert_eq!(check_not_back(&pool, &sessions).await, 0);
-        let alerts: Vec<(Uuid, i16)> =
-            sqlx::query_as("SELECT endpoint_id, kind FROM alerts ORDER BY kind")
+        let open: Vec<i16> =
+            sqlx::query_scalar("SELECT kind FROM alerts WHERE resolved_at IS NULL")
                 .fetch_all(&pool)
                 .await
                 .unwrap();
-        assert_eq!(alerts, vec![(offline, OFFLINE), (not_back, NOT_BACK)]);
+        assert_eq!(open, [OFFLINE]);
     }
 
     #[sqlx::test]
