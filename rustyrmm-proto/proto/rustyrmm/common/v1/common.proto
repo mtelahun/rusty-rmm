@@ -190,6 +190,8 @@ message UpdateInstallRequest {
   string id = 1;
   UpdateSelection selection = 2;
   RebootPolicy reboot = 3;
+  // Install keys of pending Updates the Server found held; the Agent never installs them.
+  repeated string held = 4;
 }
 
 enum UpdateInstallOutcomeKind {
@@ -211,6 +213,10 @@ enum UpdateResultStatus {
   UPDATE_RESULT_STATUS_FAILED = 2;
   // Selected but not pending at request time.
   UPDATE_RESULT_STATUS_NOT_PENDING = 3;
+  // Pending and selected, but held: not installed.
+  UPDATE_RESULT_STATUS_HELD = 4;
+  // Pending and selected, but it needs a held package: not installed.
+  UPDATE_RESULT_STATUS_BLOCKED_BY_HOLD = 5;
 }
 
 message UpdateResult {

@@ -1411,6 +1411,8 @@ fn update_install_details(r: UpdateInstallRecord, json: bool) -> String {
                     None => "failed".into(),
                 },
                 Ok(UpdateResultStatus::NotPending) => "not pending".into(),
+                Ok(UpdateResultStatus::Held) => "held".into(),
+                Ok(UpdateResultStatus::BlockedByHold) => "blocked by hold".into(),
                 _ => "unknown".into(),
             };
             format!("{}: {status}", u.package)
@@ -1430,6 +1432,7 @@ fn update_install_details(r: UpdateInstallRecord, json: bool) -> String {
             ("reboot state", reboot_state_text(r.reboot_state)),
             ("reboot state at", time(r.reboot_state_at.as_ref())),
             ("reboot error", r.reboot_error),
+            ("held", r.held.join(", ")),
             ("updates", results),
         ],
         json,
@@ -1772,6 +1775,28 @@ mod tests {
             let r = install(RebootPolicy::Always, status, S::Unspecified as i32);
             assert!(reboot_settled(&r) && !wait_succeeded(&r));
         }
+    }
+
+    #[test]
+    fn held_results_and_keys_in_details() {
+        let result =
+            |package: &str, status: UpdateResultStatus| rustyrmm_proto::common::v1::UpdateResult {
+                package: package.into(),
+                status: status as i32,
+                exit_code: None,
+            };
+        let r = UpdateInstallRecord {
+            held: vec!["openssl".into(), "kb5034441".into()],
+            results: vec![
+                result("openssl", UpdateResultStatus::Held),
+                result("curl", UpdateResultStatus::BlockedByHold),
+            ],
+            ..Default::default()
+        };
+        let text = update_install_details(r, false);
+        assert!(text.contains("openssl: held"), "{text}");
+        assert!(text.contains("curl: blocked by hold"), "{text}");
+        assert!(text.contains("openssl, kb5034441"), "{text}");
     }
 
     #[test]
