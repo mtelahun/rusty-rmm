@@ -83,6 +83,25 @@ message PendingUpdate {
   optional string advisory_id = 7;
 }
 
+// The software installed on an Endpoint, one entry per package or application. Sent apart
+// from Inventory, only when it changed.
+message InstalledSoftware {
+  // False when the list could not be read or is unsupported on this OS: `items` is then
+  // meaningless and the Server keeps its last list.
+  bool known = 1;
+  repeated SoftwareItem items = 2;
+  google.protobuf.Timestamp collected_at = 3;
+}
+
+// One installed package (dpkg, rpm) or application (Windows uninstall registry, macOS).
+message SoftwareItem {
+  string name = 1;
+  // Empty when the OS does not record one.
+  string version = 2;
+  optional string publisher = 3;
+  optional string architecture = 4;
+}
+
 // One point-in-time Monitoring measurement from an Endpoint.
 message Sample {
   google.protobuf.Timestamp collected_at = 1;

@@ -7,7 +7,7 @@ use chrono::{DateTime, Utc};
 use prost::Message;
 use rustyrmm_proto::common::v1::{
     CommandResult, DiskSample, InterfaceSample, Interpreter, Inventory, RebootPolicy, Sample,
-    UpdateResult, UpdateSelection, UpdateStatus,
+    SoftwareItem, UpdateResult, UpdateSelection, UpdateStatus,
 };
 use rustyrmm_proto::operator::v1::operator_service_server::OperatorService;
 use rustyrmm_proto::operator::v1::*;
@@ -979,6 +979,42 @@ impl OperatorService for OperatorApi {
                         }
                     },
                 )
+                .collect(),
+        }))
+    }
+
+    async fn list_installed_software(
+        &self,
+        req: Request<ListInstalledSoftwareRequest>,
+    ) -> Result<Response<ListInstalledSoftwareResponse>, Status> {
+        let operator = authenticate(&self.pool, &req).await?;
+        let id = parse_id(&req.into_inner().endpoint_id, "endpoint_id")?;
+        self.require_endpoint(&operator, id).await?;
+        let reported_at: Option<DateTime<Utc>> =
+            sqlx::query_scalar("SELECT software_reported_at FROM endpoints WHERE id = $1")
+                .bind(id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(internal)?
+                .ok_or_else(no_endpoint)?;
+        let rows: Vec<(String, String, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT name, version, publisher, architecture FROM installed_software
+             WHERE endpoint_id = $1 ORDER BY lower(name), name, version, architecture",
+        )
+        .bind(id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(internal)?;
+        Ok(Response::new(ListInstalledSoftwareResponse {
+            reported_at: reported_at.map(ts),
+            items: rows
+                .into_iter()
+                .map(|(name, version, publisher, architecture)| SoftwareItem {
+                    name,
+                    version,
+                    publisher,
+                    architecture,
+                })
                 .collect(),
         }))
     }
@@ -3695,6 +3731,84 @@ mod tests {
             code(
                 client
                     .list_pending_updates(ask(Uuid::now_v7(), &admin))
+                    .await
+            ),
+            tonic::Code::NotFound
+        );
+    }
+
+    #[sqlx::test]
+    async fn list_installed_software_is_ordered_and_access_controlled(pool: PgPool) {
+        let (mut client, pool) = start(pool).await;
+        let admin = login(&mut client, "admin", PASSWORD).await.unwrap();
+        add_user(&mut client, &admin, "eve").await;
+        let eve = login(&mut client, "eve", PASSWORD).await.unwrap();
+        let (env, ep) = (Uuid::now_v7(), Uuid::now_v7());
+        sqlx::query("INSERT INTO environments (id, name) VALUES ($1, 'lab')")
+            .bind(env)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO endpoints (id, environment_id, hostname) VALUES ($1, $2, 'h')")
+            .bind(ep)
+            .bind(env)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let ask = |id: Uuid, t: &str| {
+            authed(
+                ListInstalledSoftwareRequest {
+                    endpoint_id: id.to_string(),
+                },
+                t,
+            )
+        };
+
+        let r = client
+            .list_installed_software(ask(ep, &admin))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(r.reported_at.is_none(), "never reported");
+        assert!(r.items.is_empty());
+
+        crate::ingest::installed_software(
+            &pool,
+            ep,
+            &rustyrmm_proto::common::v1::InstalledSoftware {
+                known: true,
+                items: ["zsh", "Bash", "curl"]
+                    .into_iter()
+                    .map(|name| SoftwareItem {
+                        name: name.into(),
+                        version: "1".into(),
+                        publisher: None,
+                        architecture: Some("amd64".into()),
+                    })
+                    .collect(),
+                collected_at: None,
+            },
+        )
+        .await
+        .unwrap();
+        let r = client
+            .list_installed_software(ask(ep, &admin))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(r.reported_at.is_some());
+        let names: Vec<_> = r.items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, ["Bash", "curl", "zsh"], "by name, ignoring case");
+        assert_eq!(r.items[0].architecture.as_deref(), Some("amd64"));
+
+        assert_eq!(
+            code(client.list_installed_software(ask(ep, &eve)).await),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            code(
+                client
+                    .list_installed_software(ask(Uuid::now_v7(), &admin))
                     .await
             ),
             tonic::Code::NotFound

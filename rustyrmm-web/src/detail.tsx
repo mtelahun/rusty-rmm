@@ -1,7 +1,7 @@
 import { Fragment } from "preact";
 import { useEffect, useState } from "preact/hooks";
 import { timestampDate, timestampFromDate, type Timestamp } from "@bufbuild/protobuf/wkt";
-import { Interpreter, RebootPolicy, RebootRequired, UpdateResultStatus, UpdateSelection, type ProcessInfo, type Sample } from "./gen/rustyrmm/common/v1/common_pb";
+import { Interpreter, RebootPolicy, RebootRequired, UpdateResultStatus, UpdateSelection, type ProcessInfo, type Sample, type SoftwareItem } from "./gen/rustyrmm/common/v1/common_pb";
 import { BehindReason, CommandStatus, ComplianceState, UpdateInstallRebootState, UpdateInstallStatus, type CommandRecord, type Endpoint, type Environment, type ListPendingUpdatesResponse, type UpdateInstallRecord } from "./gen/rustyrmm/operator/v1/operator_pb";
 import { all, api, COMPLIANCE_LABELS, message, needsLogin, THRESHOLD_ERROR, thresholdMinutes, when } from "./api";
 
@@ -103,6 +103,7 @@ export function EndpointDetail({ id, onSessionEnded }: { id: string; onSessionEn
       <Updates endpoint={endpoint} failed={failed} />
       <AlertSettings key={endpoint.id} endpoint={endpoint} saved={load} failed={failed} />
       <Inventory endpoint={endpoint} />
+      <Software id={id} failed={failed} />
       <Charts id={id} failed={failed} />
       <Processes id={id} failed={failed} />
       <Commands endpoint={endpoint} failed={failed} />
@@ -526,6 +527,75 @@ function Inventory({ endpoint }: { endpoint: Endpoint }) {
           </Fragment>
         ))}
       </dl>
+    </section>
+  );
+}
+
+function Software({ id, failed }: { id: string; failed: (e: unknown) => void }) {
+  const [result, setResult] = useState<{ items: SoftwareItem[]; at: Timestamp | undefined } | undefined>(undefined);
+  const [filter, setFilter] = useState("");
+
+  useEffect(() => {
+    api
+      .listInstalledSoftware({ endpointId: id })
+      .then((r) => {
+        setResult({ items: r.items, at: r.reportedAt });
+      })
+      .catch(failed);
+  }, [id]);
+
+  const needle = filter.trim().toLowerCase();
+  const shown = result?.items.filter((i) => !needle || `${i.name}\n${i.publisher ?? ""}`.toLowerCase().includes(needle)) ?? [];
+
+  return (
+    <section>
+      <div class="toolbar">
+        <h3>Software</h3>
+        {result && result.items.length > 0 && (
+          <input
+            type="search"
+            placeholder="Filter by name or publisher"
+            aria-label="Filter software"
+            value={filter}
+            onInput={(e) => {
+              setFilter(e.currentTarget.value);
+            }}
+          />
+        )}
+      </div>
+      {!result && <p class="muted">Loading…</p>}
+      {result && !result.at && <p class="muted">The Agent hasn't reported its installed software yet.</p>}
+      {result?.at && (
+        <>
+          <p class="muted">
+            {needle ? `${shown.length} of ${result.items.length}` : result.items.length} installed, as reported {ago(result.at)}
+          </p>
+          {shown.length > 0 && (
+            <div class="scroll">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Name</th>
+                    <th>Version</th>
+                    <th>Publisher</th>
+                    <th>Architecture</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {shown.map((i, n) => (
+                    <tr key={`${i.name}\n${i.version}\n${i.architecture ?? ""}\n${n}`}>
+                      <td>{i.name}</td>
+                      <td>{i.version || "-"}</td>
+                      <td>{i.publisher ?? "-"}</td>
+                      <td>{i.architecture ?? "-"}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </>
+      )}
     </section>
   );
 }

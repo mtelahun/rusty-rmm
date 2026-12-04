@@ -2,7 +2,7 @@
 
 use chrono::{DateTime, Utc};
 use prost::Message;
-use rustyrmm_proto::common::v1::{Inventory, PendingUpdates, Sample};
+use rustyrmm_proto::common::v1::{InstalledSoftware, Inventory, PendingUpdates, Sample};
 use rustyrmm_proto::operator::v1::UpdateInstallRebootState;
 use serde_json::json;
 use sqlx::PgPool;
@@ -112,6 +112,47 @@ pub async fn pending_updates(
     tx.commit().await
 }
 
+/// At most this many installed software entries are stored per Endpoint; the rest are dropped.
+pub const MAX_SOFTWARE_ITEMS: usize = 20_000;
+
+/// Replaces the Endpoint's installed software with a known list and records when it was
+/// reported. An unknown list changes nothing.
+pub async fn installed_software(
+    pool: &PgPool,
+    endpoint_id: Uuid,
+    list: &InstalledSoftware,
+) -> sqlx::Result<()> {
+    if !list.known {
+        return Ok(());
+    }
+    let items = &list.items[..list.items.len().min(MAX_SOFTWARE_ITEMS)];
+    let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
+    let versions: Vec<&str> = items.iter().map(|i| i.version.as_str()).collect();
+    let publishers: Vec<Option<&str>> = items.iter().map(|i| i.publisher.as_deref()).collect();
+    let archs: Vec<Option<&str>> = items.iter().map(|i| i.architecture.as_deref()).collect();
+    let mut tx = pool.begin().await?;
+    sqlx::query("DELETE FROM installed_software WHERE endpoint_id = $1")
+        .bind(endpoint_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "INSERT INTO installed_software (endpoint_id, name, version, publisher, architecture)
+         SELECT $1, * FROM UNNEST($2::text[], $3::text[], $4::text[], $5::text[])",
+    )
+    .bind(endpoint_id)
+    .bind(&names)
+    .bind(&versions)
+    .bind(&publishers)
+    .bind(&archs)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("UPDATE endpoints SET software_reported_at = now() WHERE id = $1")
+        .bind(endpoint_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await
+}
+
 pub async fn sample(pool: &PgPool, endpoint_id: Uuid, s: &Sample) -> sqlx::Result<()> {
     let disks: Vec<_> = s
         .disks
@@ -214,7 +255,7 @@ fn to_bigint(v: u64) -> i64 {
 mod tests {
     use super::*;
     use rustyrmm_proto::common::v1::{
-        PendingUpdate, RebootRequired, UpdateInstallOutcome, UpdateInstallOutcomeKind,
+        PendingUpdate, RebootRequired, SoftwareItem, UpdateInstallOutcome, UpdateInstallOutcomeKind,
     };
 
     async fn endpoint(pool: &PgPool) -> Uuid {
@@ -340,6 +381,95 @@ mod tests {
             .await
             .unwrap();
         assert!(rows(&pool, ep).await.is_empty(), "cascade");
+    }
+
+    fn software(names: &[(&str, &str)]) -> InstalledSoftware {
+        InstalledSoftware {
+            known: true,
+            items: names
+                .iter()
+                .map(|(name, version)| SoftwareItem {
+                    name: name.to_string(),
+                    version: version.to_string(),
+                    publisher: Some("Acme".into()),
+                    architecture: None,
+                })
+                .collect(),
+            collected_at: None,
+        }
+    }
+
+    async fn software_rows(pool: &PgPool, ep: Uuid) -> Vec<(String, String, Option<String>)> {
+        sqlx::query_as(
+            "SELECT name, version, publisher FROM installed_software
+             WHERE endpoint_id = $1 ORDER BY name, version",
+        )
+        .bind(ep)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    async fn software_reported_at(pool: &PgPool, ep: Uuid) -> Option<DateTime<Utc>> {
+        sqlx::query_scalar("SELECT software_reported_at FROM endpoints WHERE id = $1")
+            .bind(ep)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    #[sqlx::test]
+    async fn a_known_software_list_replaces_the_last_one(pool: PgPool) {
+        let ep = endpoint(&pool).await;
+        assert!(software_reported_at(&pool, ep).await.is_none());
+        installed_software(
+            &pool,
+            ep,
+            &software(&[("curl", "1"), ("vim", "1"), ("vim", "2")]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(software_rows(&pool, ep).await.len(), 3);
+        assert!(software_reported_at(&pool, ep).await.is_some());
+        installed_software(&pool, ep, &software(&[("vim", "3")]))
+            .await
+            .unwrap();
+        assert_eq!(
+            software_rows(&pool, ep).await,
+            [("vim".to_string(), "3".to_string(), Some("Acme".to_string()))]
+        );
+        installed_software(&pool, ep, &software(&[])).await.unwrap();
+        assert!(software_rows(&pool, ep).await.is_empty());
+    }
+
+    #[sqlx::test]
+    async fn an_unknown_software_list_keeps_the_last_one(pool: PgPool) {
+        let ep = endpoint(&pool).await;
+        installed_software(&pool, ep, &software(&[("curl", "1")]))
+            .await
+            .unwrap();
+        let reported = software_reported_at(&pool, ep).await;
+        installed_software(&pool, ep, &InstalledSoftware::default())
+            .await
+            .unwrap();
+        assert_eq!(software_rows(&pool, ep).await.len(), 1);
+        assert_eq!(software_reported_at(&pool, ep).await, reported);
+    }
+
+    #[sqlx::test]
+    async fn a_software_list_is_capped(pool: PgPool) {
+        let ep = endpoint(&pool).await;
+        let names: Vec<(String, String)> = (0..MAX_SOFTWARE_ITEMS + 5)
+            .map(|i| (format!("pkg{i}"), "1".to_string()))
+            .collect();
+        let refs: Vec<(&str, &str)> = names
+            .iter()
+            .map(|(n, v)| (n.as_str(), v.as_str()))
+            .collect();
+        installed_software(&pool, ep, &software(&refs))
+            .await
+            .unwrap();
+        assert_eq!(software_rows(&pool, ep).await.len(), MAX_SOFTWARE_ITEMS);
     }
 
     fn security_list(updates: &[(&str, &str, bool)]) -> PendingUpdates {

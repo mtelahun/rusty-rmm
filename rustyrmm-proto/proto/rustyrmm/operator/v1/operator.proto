@@ -84,6 +84,9 @@ service OperatorService {
   // The last known pending Updates of an Endpoint, security first.
   rpc ListPendingUpdates(ListPendingUpdatesRequest) returns (ListPendingUpdatesResponse);
 
+  // The last known installed software of an Endpoint, by name.
+  rpc ListInstalledSoftware(ListInstalledSoftwareRequest) returns (ListInstalledSoftwareResponse);
+
   // UNAVAILABLE when the Endpoint is Offline; Commands are never queued.
   rpc RunCommand(RunCommandRequest) returns (RunCommandResponse);
   rpc GetCommand(GetCommandRequest) returns (CommandRecord);
@@ -537,6 +540,17 @@ message PendingUpdate {
   google.protobuf.Timestamp first_seen_at = 7;
   // The active Hold that matches this Update, if any.
   optional Hold hold = 8;
+}
+
+message ListInstalledSoftwareRequest {
+  string endpoint_id = 1;
+}
+
+message ListInstalledSoftwareResponse {
+  // When the Agent last reported a list; unset when it never has. The Agent reports the list
+  // when it changes and when its Session starts.
+  google.protobuf.Timestamp reported_at = 1;
+  repeated rustyrmm.common.v1.SoftwareItem items = 2;
 }
 
 message GetProcessListRequest {
