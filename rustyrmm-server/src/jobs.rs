@@ -12,6 +12,7 @@ use uuid::Uuid;
 use crate::commands;
 use crate::email;
 use crate::sessions::Sessions;
+use crate::update_policy_runs;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Retention {
@@ -33,7 +34,7 @@ impl Default for Retention {
 // Fixed by Grilling: Command execution limits.
 pub const OUTCOME_UNKNOWN_GRACE: Duration = Duration::from_secs(300);
 
-/// Runs forever: the Command sweep, offline Alerts, reboot states, not back and Behind Alerts every
+/// Runs forever: the Command sweep, offline Alerts, reboot states, Update policies, not back and Behind Alerts every
 /// minute; rollups and retention every 5 minutes. `started_at` is when the Server started: Agents
 /// need a threshold's time to reconnect.
 pub async fn run(
@@ -64,6 +65,10 @@ pub async fn run(
         report(
             "reboot states",
             check_reboot_states(&pool, &sessions, started_at, Utc::now()).await,
+        );
+        report(
+            "update policies",
+            update_policy_runs::run_policies(&pool, &sessions, started_at, Utc::now()).await,
         );
         report(
             "not back alerts",
