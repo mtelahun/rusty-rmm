@@ -229,7 +229,9 @@ pub async fn record_outcome(
         "UPDATE update_installs
          SET status = $3, results = $4, updates_regular = $5, updates_security = $6,
              started_at = COALESCE(started_at, $7), finished_at = $8,
-             reboot_state = $13,
+             reboot_state = CASE WHEN $13 = $15 AND EXISTS (
+                 SELECT 1 FROM update_policy_runs WHERE update_install_id = $1 AND window_end <= now()
+             ) THEN $14 ELSE $13 END,
              reboot_state_at = CASE WHEN $13 = 0 THEN NULL ELSE now() END
          WHERE id = $1 AND endpoint_id = $2
            AND (status IN ($9, $10) OR (status = $11 AND $12))",
@@ -260,6 +262,8 @@ pub async fn record_outcome(
         Ok(RebootDecision::Rebooting) => UpdateInstallRebootState::Rebooting,
         _ => UpdateInstallRebootState::Unspecified,
     } as i16)
+    .bind(UpdateInstallRebootState::RebootDeferred as i16)
+    .bind(UpdateInstallRebootState::Rebooting as i16)
     .execute(pool)
     .await?;
     // Only a stored outcome counts: a resend must not reset the time.
@@ -277,6 +281,10 @@ pub async fn record_outcome(
         .bind(endpoint_id)
         .execute(pool)
         .await?;
+        // The Endpoint was busy: the policy run gets its attempt back and retries later.
+        if status == UpdateInstallStatus::RejectedBusy {
+            crate::update_policy_runs::retry_busy(pool, id).await?;
+        }
     }
     Ok(())
 }
@@ -307,12 +315,27 @@ pub async fn record_reboot_failed(
     Ok(())
 }
 
-pub fn ack(id: String) -> ServerMessage {
-    ServerMessage {
+/// The acknowledgement of a stored outcome. Whether the Agent must not reboot comes from the
+/// stored state, so a resent outcome gets the same answer.
+pub async fn ack(pool: &PgPool, id: String) -> sqlx::Result<ServerMessage> {
+    let reboot_deferred = match id.parse::<Uuid>() {
+        Ok(uuid) => {
+            sqlx::query_scalar::<_, i16>("SELECT reboot_state FROM update_installs WHERE id = $1")
+                .bind(uuid)
+                .fetch_optional(pool)
+                .await?
+                .is_some_and(|s| s == UpdateInstallRebootState::RebootDeferred as i16)
+        }
+        Err(_) => false,
+    };
+    Ok(ServerMessage {
         message: Some(server_message::Message::UpdateInstallAck(
-            UpdateInstallAck { id },
+            UpdateInstallAck {
+                id,
+                reboot_deferred,
+            },
         )),
-    }
+    })
 }
 
 #[cfg(test)]
@@ -487,5 +510,88 @@ mod tests {
             .unwrap();
         assert_eq!(status, UpdateInstallStatus::SkippedOffline);
         assert_eq!(stored_held(&pool, id).await, ["vim"]);
+    }
+
+    /// Stores a rebooting outcome for a Running install, linked from a run (if `window_end`
+    /// is given) that ends at `window_end`; returns the install and the outcome sent.
+    async fn rebooting_outcome(
+        pool: &PgPool,
+        ep: Uuid,
+        window_end: Option<&str>,
+    ) -> (Uuid, UpdateInstallOutcome) {
+        let id = Uuid::now_v7();
+        sqlx::query("INSERT INTO update_installs (id, endpoint_id, endpoint_hostname, operator_username, selection, reboot, status) VALUES ($1, $2, 'a', 'policy', 1, 1, $3)")
+            .bind(id)
+            .bind(ep)
+            .bind(UpdateInstallStatus::Running as i16)
+            .execute(pool)
+            .await
+            .unwrap();
+        if let Some(end) = window_end {
+            sqlx::query("INSERT INTO update_policy_runs (endpoint_id, window_start, window_end, state, selection, reboot, update_install_id) VALUES ($1, $2::timestamptz - interval '3 hours', $2::timestamptz, 2, 1, 1, $3)")
+                .bind(ep)
+                .bind(end)
+                .bind(id)
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+        let outcome = UpdateInstallOutcome {
+            id: id.to_string(),
+            kind: UpdateInstallOutcomeKind::Finished as i32,
+            reboot_decision: RebootDecision::Rebooting as i32,
+            reboot_required: RebootRequired::Yes as i32,
+            ..Default::default()
+        };
+        record_outcome(pool, ep, &outcome).await.unwrap();
+        (id, outcome)
+    }
+
+    async fn reboot_state(pool: &PgPool, id: Uuid) -> i16 {
+        sqlx::query_scalar("SELECT reboot_state FROM update_installs WHERE id = $1")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    async fn deferred(pool: &PgPool, id: Uuid) -> bool {
+        let message = ack(pool, id.to_string()).await.unwrap().message;
+        let Some(server_message::Message::UpdateInstallAck(a)) = message else {
+            panic!("expected UpdateInstallAck");
+        };
+        a.reboot_deferred
+    }
+
+    #[sqlx::test]
+    async fn a_late_scheduled_outcome_defers_the_reboot(pool: PgPool) {
+        let (_, ep) = endpoint(&pool).await;
+        let (id, outcome) = rebooting_outcome(&pool, ep, Some("2000-01-01T00:00:00Z")).await;
+        let deferred_state = UpdateInstallRebootState::RebootDeferred as i16;
+        assert_eq!(reboot_state(&pool, id).await, deferred_state);
+        let required: i16 =
+            sqlx::query_scalar("SELECT reboot_required FROM endpoints WHERE id = $1")
+                .bind(ep)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(required, RebootRequired::Yes as i16);
+        assert!(deferred(&pool, id).await);
+        // A resend changes nothing.
+        record_outcome(&pool, ep, &outcome).await.unwrap();
+        assert_eq!(reboot_state(&pool, id).await, deferred_state);
+        assert!(deferred(&pool, id).await);
+    }
+
+    #[sqlx::test]
+    async fn in_window_and_on_demand_outcomes_still_reboot(pool: PgPool) {
+        let (_, ep) = endpoint(&pool).await;
+        let rebooting = UpdateInstallRebootState::Rebooting as i16;
+        let (id, _) = rebooting_outcome(&pool, ep, Some("2999-01-01T00:00:00Z")).await;
+        assert_eq!(reboot_state(&pool, id).await, rebooting);
+        assert!(!deferred(&pool, id).await);
+        let (id, _) = rebooting_outcome(&pool, ep, None).await;
+        assert_eq!(reboot_state(&pool, id).await, rebooting);
+        assert!(!deferred(&pool, id).await);
     }
 }

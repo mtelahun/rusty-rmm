@@ -178,6 +178,22 @@ pub async fn run_policies(
 }
 
 /// Sets a pending row's state, install and next attempt. Returns the rows changed.
+/// The Agent rejected a started run's install as busy: back to pending, to retry later.
+pub async fn retry_busy(pool: &PgPool, install: Uuid) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE update_policy_runs
+         SET state = $2, next_attempt_at = now() + make_interval(secs => $3)
+         WHERE update_install_id = $1 AND state = $4",
+    )
+    .bind(install)
+    .bind(PENDING)
+    .bind(BUSY_RETRY.num_seconds() as f64)
+    .bind(STARTED)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 async fn set_state(
     pool: &PgPool,
     (endpoint_id, window_start): (Uuid, DateTime<Utc>),
@@ -204,6 +220,7 @@ async fn set_state(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustyrmm_proto::common::v1::{UpdateInstallOutcome, UpdateInstallOutcomeKind};
 
     fn utc(s: &str) -> DateTime<Utc> {
         s.parse().unwrap()
@@ -367,6 +384,80 @@ mod tests {
         assert_eq!(tick(&pool, &sessions, "2026-06-03T03:00:00Z").await, 0);
         assert_eq!(installs(&pool, ep).await.len(), 1);
         assert_eq!(runs(&pool, ep).await.len(), 1);
+    }
+
+    /// Starts the policy install at `OPEN`, then stores `outcome` for it as the Endpoint's.
+    async fn started_then(
+        pool: &PgPool,
+        sessions: &Sessions,
+        ep: Uuid,
+        kind: UpdateInstallOutcomeKind,
+    ) -> Uuid {
+        tick(pool, sessions, OPEN).await;
+        let id = installs(pool, ep).await[0].0;
+        let outcome = UpdateInstallOutcome {
+            id: id.to_string(),
+            kind: kind as i32,
+            ..Default::default()
+        };
+        update_installs::record_outcome(pool, ep, &outcome)
+            .await
+            .unwrap();
+        id
+    }
+
+    #[sqlx::test]
+    async fn agent_busy_retries_in_15_minutes_then_misses_busy(pool: PgPool) {
+        let (_, ep) = endpoint(&pool).await;
+        let sessions = Sessions::default();
+        let _on = online(&sessions, ep);
+        started_then(&pool, &sessions, ep, UpdateInstallOutcomeKind::RejectedBusy).await;
+        let (state, wait): (i16, f64) = sqlx::query_as(
+            "SELECT state, extract(epoch FROM next_attempt_at - now())::float8
+             FROM update_policy_runs",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(state, PENDING);
+        assert!((wait - 900.0).abs() < 60.0, "{wait}");
+        // The test clock is fake: pin the attempt to 02:45.
+        sqlx::query("UPDATE update_policy_runs SET next_attempt_at = $1")
+            .bind(utc("2026-06-03T02:45:00Z"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(tick(&pool, &sessions, "2026-06-03T02:44:00Z").await, 0);
+        assert_eq!(installs(&pool, ep).await.len(), 1);
+        assert_eq!(tick(&pool, &sessions, "2026-06-03T02:45:00Z").await, 1);
+        assert_eq!(installs(&pool, ep).await.len(), 2);
+        assert_eq!(runs(&pool, ep).await[0].0, STARTED);
+        // Busy again, window closed.
+        sqlx::query("UPDATE update_policy_runs SET state = $1, next_attempt_at = $2")
+            .bind(PENDING)
+            .bind(utc("2026-06-03T03:00:00Z"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(tick(&pool, &sessions, "2026-06-03T05:00:00Z").await, 1);
+        assert_eq!(runs(&pool, ep).await[0].0, MISSED_BUSY);
+    }
+
+    #[sqlx::test]
+    async fn a_failed_outcome_leaves_the_run_started(pool: PgPool) {
+        let (_, ep) = endpoint(&pool).await;
+        let sessions = Sessions::default();
+        let _on = online(&sessions, ep);
+        started_then(
+            &pool,
+            &sessions,
+            ep,
+            UpdateInstallOutcomeKind::FailedToStart,
+        )
+        .await;
+        assert_eq!(runs(&pool, ep).await[0].0, STARTED);
+        assert_eq!(tick(&pool, &sessions, "2026-06-03T03:00:00Z").await, 0);
+        assert_eq!(installs(&pool, ep).await.len(), 1);
     }
 
     #[sqlx::test]

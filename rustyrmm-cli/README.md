@@ -22,7 +22,7 @@ rustyrmm updates installs [<endpoint>]           # Update Installs, newest first
 ```
 
 With a reboot policy, `--wait` also waits for the reboot state to settle (not needed, unknown, back,
-not back, reboot failed). The install record and `updates installs --json` carry `reboot`,
+not back, reboot failed, reboot deferred). The install record and `updates installs --json` carry `reboot`,
 `reboot_state`, `reboot_state_at` and `reboot_error`; `endpoint show` prints `reboot required` and
 `reboot required since`.
 

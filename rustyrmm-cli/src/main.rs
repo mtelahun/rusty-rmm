@@ -1394,6 +1394,7 @@ fn reboot_state_text(state: i32) -> String {
         Ok(UpdateInstallRebootState::RebootFailed) => "reboot failed",
         Ok(UpdateInstallRebootState::Back) => "back",
         Ok(UpdateInstallRebootState::NotBack) => "not back",
+        Ok(UpdateInstallRebootState::RebootDeferred) => "reboot deferred",
         _ => "",
     }
     .into()
@@ -1704,6 +1705,14 @@ fn password(from_stdin: bool, label: &str) -> anyhow::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reboot_deferred_has_text() {
+        assert_eq!(
+            reboot_state_text(UpdateInstallRebootState::RebootDeferred as i32),
+            "reboot deferred"
+        );
+    }
 
     #[test]
     fn policy_json_is_typed() {

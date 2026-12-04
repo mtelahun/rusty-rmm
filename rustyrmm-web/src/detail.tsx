@@ -340,6 +340,7 @@ const REBOOT_STATE: Record<number, string> = {
   [UpdateInstallRebootState.REBOOT_FAILED]: "Reboot failed",
   [UpdateInstallRebootState.BACK]: "Back",
   [UpdateInstallRebootState.NOT_BACK]: "Not back",
+  [UpdateInstallRebootState.REBOOT_DEFERRED]: "Reboot deferred",
 };
 
 function rebootCell(i: UpdateInstallRecord) {

@@ -242,15 +242,20 @@ impl<H: Host> Installer<H> {
     }
 
     /// The Server stored the outcome: forget the Update Install, or, when it decided to
-    /// reboot and the machine is still on the same boot, run `shutdown` and keep the record
+    /// reboot (unless the Server deferred it) and the machine is still on the same boot, run `shutdown` and keep the record
     /// (busy) until the next boot. A `shutdown` failure goes to `tx` once; it is not resent.
-    pub async fn acknowledge(&self, id: &str, tx: &mpsc::Sender<AgentMessage>) {
+    pub async fn acknowledge(
+        &self,
+        id: &str,
+        reboot_deferred: bool,
+        tx: &mpsc::Sender<AgentMessage>,
+    ) {
         let Some(mut record) =
             load(&self.dir).filter(|r| r.id == id && r.outcome.is_some() && !r.reboot_acked)
         else {
             return;
         };
-        if self.same_boot(record.reboot_boot_time) {
+        if !reboot_deferred && self.same_boot(record.reboot_boot_time) {
             record.reboot_acked = true;
             record.reboot_acked_at = Some(unix(SystemTime::now()));
             // Saved first: a restart after this point must not reboot again.
@@ -1132,9 +1137,9 @@ mod tests {
 
         // Every Session pass resends it until the Server's acknowledgement for this id.
         assert_eq!(installer.unsent(), Some(outcome.clone()));
-        installer.acknowledge("another-id", &ack_tx()).await;
+        installer.acknowledge("another-id", false, &ack_tx()).await;
         assert_eq!(installer.unsent(), Some(outcome));
-        installer.acknowledge(ID, &ack_tx()).await;
+        installer.acknowledge(ID, false, &ack_tx()).await;
         assert_eq!(installer.unsent(), None);
         assert!(!dir.path().join(STATE).exists());
     }
@@ -1483,7 +1488,7 @@ mod tests {
         );
         installer.clone().reattach().await;
         assert_eq!(installer.unsent(), Some(outcome));
-        installer.acknowledge(ID, &ack_tx()).await;
+        installer.acknowledge(ID, false, &ack_tx()).await;
         assert_eq!(installer.unsent(), None);
         assert!(!dir.path().join(STATE).exists());
         assert!(!log_path(dir.path(), ID).exists());
@@ -1543,7 +1548,7 @@ mod tests {
         let o = installer.unsent().unwrap();
         assert_eq!(kind(&o), K::FailedToStart);
         assert_eq!(o.reboot_decision, 0);
-        installer.acknowledge(ID, &ack_tx()).await;
+        installer.acknowledge(ID, false, &ack_tx()).await;
         // Rejected busy (the lock is held).
         let dir = tempfile::tempdir().unwrap();
         let host = Fake {
@@ -1555,7 +1560,7 @@ mod tests {
         let o = installer.unsent().unwrap();
         assert_eq!(kind(&o), K::RejectedBusy);
         assert_eq!(o.reboot_decision, 0);
-        installer.acknowledge(ID, &ack_tx()).await;
+        installer.acknowledge(ID, false, &ack_tx()).await;
         assert_eq!(shutdowns(&installer), 0);
         // Interrupted: the unit is gone and was never seen.
         let dir = tempfile::tempdir().unwrap();
@@ -1581,7 +1586,7 @@ mod tests {
         let o = installer.unsent().unwrap();
         assert_eq!(kind(&o), K::Interrupted);
         assert_eq!(o.reboot_decision, 0);
-        installer.acknowledge(ID, &ack_tx()).await;
+        installer.acknowledge(ID, false, &ack_tx()).await;
         assert_eq!(shutdowns(&installer), 0);
     }
 
@@ -1590,10 +1595,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let installer = rebooting(dir.path(), Fake::new(&[&[]], &[])).await;
         assert_eq!(shutdowns(&installer), 0, "not before the Ack");
-        installer.acknowledge("another-id", &ack_tx()).await;
+        installer.acknowledge("another-id", false, &ack_tx()).await;
         assert_eq!(shutdowns(&installer), 0);
-        installer.acknowledge(ID, &ack_tx()).await;
-        installer.acknowledge(ID, &ack_tx()).await;
+        installer.acknowledge(ID, false, &ack_tx()).await;
+        installer.acknowledge(ID, false, &ack_tx()).await;
         assert_eq!(shutdowns(&installer), 1);
         assert_eq!(installer.unsent(), None);
 
@@ -1602,7 +1607,7 @@ mod tests {
         host.boot.store(1000, std::sync::atomic::Ordering::SeqCst);
         let restarted = Installer::new(dir.path(), host);
         restarted.clone().reattach().await;
-        restarted.acknowledge(ID, &ack_tx()).await;
+        restarted.acknowledge(ID, false, &ack_tx()).await;
         assert_eq!(shutdowns(&restarted), 0);
 
         // A new request is busy while the reboot is pending ...
@@ -1622,7 +1627,7 @@ mod tests {
     async fn a_cancelled_reboot_stops_being_busy_once_overdue() {
         let dir = tempfile::tempdir().unwrap();
         let installer = rebooting(dir.path(), Fake::new(&[&[]], &[])).await;
-        installer.acknowledge(ID, &ack_tx()).await;
+        installer.acknowledge(ID, false, &ack_tx()).await;
         assert_eq!(shutdowns(&installer), 1);
         // Same boot, shortly after the shutdown was issued: still busy.
         assert!(matches!(installer.begin(request()).await, Begin::Busy(_)));
@@ -1641,7 +1646,17 @@ mod tests {
             .host
             .boot
             .store(5000, std::sync::atomic::Ordering::SeqCst);
-        installer.acknowledge(ID, &ack_tx()).await;
+        installer.acknowledge(ID, false, &ack_tx()).await;
+        assert_eq!(shutdowns(&installer), 0);
+        assert_eq!(installer.unsent(), None);
+        assert!(!dir.path().join(STATE).exists());
+    }
+
+    #[tokio::test]
+    async fn a_deferred_reboot_forgets_without_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let installer = rebooting(dir.path(), Fake::new(&[&[]], &[])).await;
+        installer.acknowledge(ID, true, &ack_tx()).await;
         assert_eq!(shutdowns(&installer), 0);
         assert_eq!(installer.unsent(), None);
         assert!(!dir.path().join(STATE).exists());
@@ -1656,7 +1671,7 @@ mod tests {
         };
         let installer = rebooting(dir.path(), host).await;
         let (tx, mut rx) = mpsc::channel(8);
-        installer.acknowledge(ID, &tx).await;
+        installer.acknowledge(ID, false, &tx).await;
         let Some(agent_message::Message::UpdateInstallRebootFailed(f)) =
             rx.recv().await.unwrap().message
         else {

@@ -197,11 +197,14 @@ async fn run_session(
                 // Acknowledged on every receipt (duplicates too) once stored, so the Agent
                 // stops resending; a storage error leaves it unacknowledged to be resent.
                 match update_installs::record_outcome(&pool, endpoint_id, &outcome).await {
-                    Ok(()) => {
-                        if let Some(outbound) = sessions.sender(endpoint_id) {
-                            let _ = outbound.send(Ok(update_installs::ack(outcome.id))).await;
+                    Ok(()) => match update_installs::ack(&pool, outcome.id).await {
+                        Ok(ack) => {
+                            if let Some(outbound) = sessions.sender(endpoint_id) {
+                                let _ = outbound.send(Ok(ack)).await;
+                            }
                         }
-                    }
+                        Err(e) => log_err(Err(e)),
+                    },
                     Err(e) => log_err(Err(e)),
                 }
             }
