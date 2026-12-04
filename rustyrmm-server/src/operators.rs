@@ -68,7 +68,11 @@ pub async fn add_operator(
     password: &str,
     email: &str,
 ) -> Result<Uuid, AddOperatorError> {
-    if username.is_empty() || username.chars().any(char::is_whitespace) {
+    // `policy` is the requester of scheduled Update Installs.
+    if username.is_empty()
+        || username.chars().any(char::is_whitespace)
+        || username.eq_ignore_ascii_case(crate::update_policy_runs::REQUESTER)
+    {
         return Err(AddOperatorError::InvalidUsername);
     }
     if password.chars().count() < MIN_PASSWORD_LEN {
@@ -182,6 +186,14 @@ mod tests {
     use argon2::password_hash::{phc::PasswordHash, PasswordVerifier};
 
     const GOOD_PASSWORD: &str = "correct horse battery";
+
+    #[sqlx::test]
+    async fn the_policy_username_is_reserved(pool: PgPool) {
+        for name in ["policy", "Policy"] {
+            let r = add_operator(&pool, name, GOOD_PASSWORD, "p@example.com").await;
+            assert!(matches!(r, Err(AddOperatorError::InvalidUsername)));
+        }
+    }
 
     #[sqlx::test]
     async fn stores_a_verifiable_argon2_hash(pool: PgPool) {

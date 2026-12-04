@@ -1,5 +1,5 @@
 //! Update windows: when an Update policy lets Updates install on an Endpoint. Pure maths, no
-//! database; the scheduler that uses it is not built yet.
+//! database; `update_policy_runs` is the scheduler that uses it.
 
 use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveTime, TimeZone, Utc};
 use chrono_tz::Tz;
