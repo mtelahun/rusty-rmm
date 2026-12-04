@@ -665,6 +665,8 @@ message UpdateInstallRecord {
   optional google.protobuf.Timestamp reboot_state_at = 14;
   // Why the reboot failed, when reboot_state is reboot failed.
   string reboot_error = 15;
+  // The install keys the Server held at request time.
+  repeated string held = 16;
 }
 
 enum UpdateInstallRebootState {

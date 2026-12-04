@@ -57,6 +57,9 @@ pub struct Results {
         deserialize_with = "bool_or_unknown"
     )]
     pub reboot: Option<bool>,
+    /// The UpdateIDs the script left out because a held key names them (by KB).
+    #[serde(default, rename = "Held")]
+    pub held: Vec<String>,
 }
 
 /// A non-boolean reboot state is unknown; it must not lose the per-Update results with it.
@@ -77,6 +80,7 @@ pub fn parse_results(json: &[u8]) -> Option<Results> {
         File::Array(updates) => Results {
             updates,
             reboot: None,
+            held: Vec::new(),
         },
     })
 }
@@ -123,11 +127,21 @@ pub fn windows_results(selection: &[String], before: &[String], wua: &[Wua]) -> 
 /// The results of an ended install, from its result file; None if the task left none.
 pub fn read_results(record: &Record, dir: &Path) -> Option<Vec<UpdateResult>> {
     let wua = parse_results(&std::fs::read(result_path(dir, &record.id)).ok()?)?;
-    Some(windows_results(
-        &record.pending,
-        &record.pending,
-        &wua.updates,
-    ))
+    let mut install = record.install();
+    let (script_held, _): (Vec<String>, Vec<String>) = wua
+        .held
+        .iter()
+        .cloned()
+        .partition(|id| install.contains(id));
+    install.retain(|id| !script_held.contains(id));
+    let mut done = windows_results(&install, &install, &wua.updates);
+    done.extend(script_held.into_iter().map(|package| UpdateResult {
+        package,
+        status: UpdateResultStatus::Held as i32,
+        exit_code: None,
+    }));
+    done.extend(record.skipped());
+    Some(done)
 }
 
 pub fn task_name(id: &str) -> Option<String> {
@@ -246,6 +260,7 @@ mod host {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::update_install::Manager;
 
     const ID: &str = "0193a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b";
 
@@ -300,6 +315,49 @@ mod tests {
             .unwrap()
             .updates
             .is_empty());
+    }
+
+    #[test]
+    fn held_updates_are_not_installed_and_end_held() {
+        let (a, b, c) = ("id-a", "id-b", "id-c");
+        let dir = tempfile::tempdir().unwrap();
+        // `id-a` is held by its UpdateID; the script left `id-c` out because of its KB.
+        let record = Record {
+            id: ID.into(),
+            unit: String::new(),
+            security: false,
+            manager: Manager::Windows,
+            pending: names(&[a, b, c]),
+            started_at: 0,
+            exit_code: None,
+            outcome: None,
+            reboot_policy: 0,
+            reboot_boot_time: None,
+            reboot_acked: false,
+            reboot_acked_at: None,
+            held: names(&[a, "KB5034441"]),
+            blocked: Vec::new(),
+        };
+        std::fs::write(
+            result_path(dir.path(), &record.id),
+            format!(r#"{{"Updates":[{{"UpdateID":"{b}","ResultCode":2}}],"Held":["{c}"]}}"#),
+        )
+        .unwrap();
+        let got: Vec<(String, i32)> = read_results(&record, dir.path())
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.package, r.status))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (b.into(), UpdateResultStatus::Installed as i32),
+                (c.into(), UpdateResultStatus::Held as i32),
+                (a.into(), UpdateResultStatus::Held as i32),
+            ]
+        );
+        // The script itself drops held Updates before building the collection.
+        assert!(INSTALL_SCRIPT.contains("Test-Held $u"));
     }
 
     #[test]

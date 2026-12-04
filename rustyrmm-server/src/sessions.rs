@@ -45,6 +45,8 @@ impl Default for Settings {
 
 struct Handle {
     id: u64,
+    /// The Agent's Hello `protocol_version`.
+    protocol_version: u32,
     outbound: Outbound,
     close: Arc<Notify>,
 }
@@ -74,13 +76,19 @@ pub struct Registration {
 
 impl Sessions {
     /// Registers a Session, replacing (and closing) any existing one for the Endpoint.
-    pub fn register(&self, endpoint_id: Uuid, outbound: Outbound) -> Registration {
+    pub fn register(
+        &self,
+        endpoint_id: Uuid,
+        outbound: Outbound,
+        protocol_version: u32,
+    ) -> Registration {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let close = Arc::new(Notify::new());
         let old = self.live.lock().unwrap().insert(
             endpoint_id,
             Handle {
                 id,
+                protocol_version,
                 outbound,
                 close: close.clone(),
             },
@@ -90,6 +98,15 @@ impl Sessions {
             old.close.notify_one();
         }
         Registration { id, close }
+    }
+
+    /// The live Session's Agent protocol version, if the Endpoint is Online.
+    pub fn protocol_version(&self, endpoint_id: Uuid) -> Option<u32> {
+        self.live
+            .lock()
+            .unwrap()
+            .get(&endpoint_id)
+            .map(|h| h.protocol_version)
     }
 
     /// The live Session's outbound channel, if the Endpoint is Online.
@@ -208,8 +225,8 @@ mod tests {
         let ep = Uuid::now_v7();
         let (tx1, _rx1) = mpsc::channel(1);
         let (tx2, _rx2) = mpsc::channel(1);
-        let first = sessions.register(ep, tx1);
-        let second = sessions.register(ep, tx2);
+        let first = sessions.register(ep, tx1, 2);
+        let second = sessions.register(ep, tx2, 2);
 
         // The first Session is told to close...
         tokio::time::timeout(Duration::from_secs(1), first.close.notified())
@@ -228,7 +245,7 @@ mod tests {
         let sessions = Sessions::default();
         let ep = Uuid::now_v7();
         let (tx, _rx) = mpsc::channel(1);
-        let reg = sessions.register(ep, tx);
+        let reg = sessions.register(ep, tx, 2);
         sessions.disconnect(ep);
         assert!(!sessions.is_online(ep));
         tokio::time::timeout(Duration::from_secs(1), reg.close.notified())
