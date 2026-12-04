@@ -166,8 +166,11 @@ pub async fn run_policies(
             Ok((_, UpdateInstallStatus::RejectedBusy)) => {
                 set_state(pool, key, PENDING, None, Some(now + BUSY_RETRY)).await?
             }
-            // Offline (a race), or no supported inventory yet: try again next tick.
-            Ok(_) | Err(RequestError::NotFound | RequestError::Unsupported) => 0,
+            // Offline (a race), no supported inventory yet, or a Hold the Agent is too old to honour: try again next tick.
+            Ok(_)
+            | Err(
+                RequestError::NotFound | RequestError::Unsupported | RequestError::HoldsUnsupported,
+            ) => 0,
             Err(RequestError::Db(e)) => return Err(e),
         };
     }
@@ -263,7 +266,7 @@ mod tests {
 
     fn online(sessions: &Sessions, ep: Uuid) -> impl Sized {
         let (tx, rx) = tokio::sync::mpsc::channel(8);
-        (rx, sessions.register(ep, tx))
+        (rx, sessions.register(ep, tx, 2))
     }
 
     /// `run_policies` with a Server that started long ago.
