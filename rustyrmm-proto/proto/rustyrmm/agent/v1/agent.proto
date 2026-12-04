@@ -57,6 +57,7 @@ message AgentMessage {
     CheckUpdatesDone check_updates_done = 10;
     // Sent once, when `shutdown` failed after the Server acknowledged the outcome.
     UpdateInstallRebootFailed update_install_reboot_failed = 11;
+    rustyrmm.common.v1.InstalledSoftware installed_software = 12;
   }
 }
 

@@ -99,6 +99,10 @@ One span of time allowed by an Update policy. It opens at the policy's start tim
 A rule that stops RustyRMM installing matching Updates on an Environment's Endpoints or on one Endpoint, until it is removed or expires. An Operator can still install a held Update by name.
 _Avoid_: Exclusion, deferral, pin
 
+**Installed software**:
+The packages (dpkg, rpm) or applications (Windows uninstall registry, macOS Applications) on an Endpoint, each with a name, version and, where the OS records them, publisher and architecture. Reported by the Agent apart from the Inventory, when it changes and when its Session starts; the Server keeps only the latest list.
+_Avoid_: Programs, apps (as the general term)
+
 **Inventory**:
 The descriptive snapshot of an Endpoint: hardware, OS, network and update status. Contrast with a Sample, which is a point-in-time measurement.
 _Avoid_: Endpoint Information, facts, specs

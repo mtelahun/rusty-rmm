@@ -5,7 +5,7 @@ use std::time::{Duration, Instant, SystemTime};
 use rustyrmm_proto::agent::v1::{agent_message, AgentMessage, CheckUpdatesDone};
 use rustyrmm_proto::common::v1::{
     CpuInfo, DiskInfo, DiskSample, InterfaceSample, Inventory, NetworkInterface, OsInfo,
-    PendingUpdates, ProcessInfo, Sample,
+    PendingUpdates, ProcessInfo, Sample, SoftwareItem,
 };
 use sysinfo::{
     CpuRefreshKind, Disks, MemoryRefreshKind, Networks, ProcessRefreshKind, ProcessesToUpdate,
@@ -294,10 +294,12 @@ pub async fn send_samples(tx: mpsc::Sender<AgentMessage>, every: Duration) {
 }
 
 /// Sends the Inventory now, then every `every` if it changed (ignoring `collected_at`).
-/// The pending Updates go in their own message, also only when they changed.
+/// The pending Updates and the installed software go in their own messages, also only when
+/// they changed; an unknown software list is not sent.
 pub async fn send_inventory(tx: mpsc::Sender<AgentMessage>, every: Duration) {
     let mut last: Option<Inventory> = None;
     let mut last_pending: Option<PendingUpdates> = None;
+    let mut last_software: Option<Vec<SoftwareItem>> = None;
     let mut tick = interval(every);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
@@ -325,6 +327,15 @@ pub async fn send_inventory(tx: mpsc::Sender<AgentMessage>, every: Duration) {
                 return; // Session closed.
             }
             last_pending = Some(pending);
+        }
+        let software = crate::software::collect().await;
+        if software.known && last_software.as_ref() != Some(&software.items) {
+            let items = software.items.clone();
+            let m = message(agent_message::Message::InstalledSoftware(software));
+            if tx.send(m).await.is_err() {
+                return; // Session closed.
+            }
+            last_software = Some(items);
         }
     }
 }
