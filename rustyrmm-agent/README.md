@@ -24,5 +24,11 @@ After a restart the Agent reattaches to the unit, and resends the outcome until 
 acknowledges it, then deletes both files. A unit that ended while the Agent was down, with no
 outcome recorded, is reported Interrupted.
 
+The request also names the install keys of held Updates. The Agent leaves those out and, with a
+dry run (`apt-get -s install`, `dnf --assumeno upgrade`), the pending Updates that would install
+or upgrade a held package. They end `held` and `blocked by hold`, which are not failures. When
+nothing is left, no package manager runs. On Windows the install script skips Updates a held key
+names by UpdateID or KB.
+
 `rustyrmm-agent install-service` (or `pair --install-service`) also writes `/etc/needrestart/conf.d/rustyrmm.conf` so
 needrestart does not restart the Agent after an install; `uninstall-service` removes it.

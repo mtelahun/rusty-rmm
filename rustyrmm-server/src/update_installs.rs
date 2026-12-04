@@ -1,6 +1,7 @@
 //! Update Installs: sent over a live Session, run by the Agent apart from itself, outcome
 //! stored once and acknowledged on every receipt.
 
+use chrono::Utc;
 use prost::Message;
 use rustyrmm_proto::agent::v1::{server_message, ServerMessage, UpdateInstallAck};
 use rustyrmm_proto::common::v1::{
@@ -12,7 +13,12 @@ use serde_json::json;
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::holds::matching_hold;
+use crate::operator_service::holds_for;
 use crate::sessions::Sessions;
+
+/// The first Agent protocol version that enforces `UpdateInstallRequest.held`.
+const HOLDS_PROTOCOL_VERSION: u32 = 2;
 
 #[derive(Debug, thiserror::Error)]
 pub enum RequestError {
@@ -20,6 +26,8 @@ pub enum RequestError {
     NotFound,
     #[error("Update Install is only supported on Linux (apt, dnf) and Windows Endpoints")]
     Unsupported,
+    #[error("this Agent is too old to honour Holds; upgrade it or remove the Holds")]
+    HoldsUnsupported,
     #[error(transparent)]
     Db(#[from] sqlx::Error),
 }
@@ -57,17 +65,44 @@ pub async fn request(
         return Err(RequestError::Unsupported);
     }
 
+    // The pending Updates of the selection that an active Hold holds, matched now.
+    let environment_id: Uuid =
+        sqlx::query_scalar("SELECT environment_id FROM endpoints WHERE id = $1")
+            .bind(new.endpoint_id)
+            .fetch_one(pool)
+            .await?;
+    let holds = holds_for(pool, environment_id, Some(new.endpoint_id), false).await?;
+    let now = Utc::now();
+    let held: Vec<String> = sqlx::query_scalar(
+        "SELECT install_key FROM pending_updates
+         WHERE endpoint_id = $1 AND (NOT $2 OR security IS TRUE) ORDER BY install_key",
+    )
+    .bind(new.endpoint_id)
+    .bind(new.selection == UpdateSelection::Security)
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .filter(|k: &String| matching_hold(&holds, k, now).is_some())
+    .collect();
+    if !held.is_empty()
+        && sessions
+            .protocol_version(new.endpoint_id)
+            .is_some_and(|v| v < HOLDS_PROTOCOL_VERSION)
+    {
+        return Err(RequestError::HoldsUnsupported);
+    }
+
     let id = Uuid::now_v7();
     let Some(outbound) = sessions.sender(new.endpoint_id) else {
-        insert(pool, id, &new, UpdateInstallStatus::SkippedOffline).await?;
+        insert(pool, id, &new, &held, UpdateInstallStatus::SkippedOffline).await?;
         return Ok((id, UpdateInstallStatus::SkippedOffline));
     };
     // The partial unique index decides "busy", so two concurrent requests cannot both pass.
     // Stored before sending so a fast "started" or outcome always finds its row.
-    match insert(pool, id, &new, UpdateInstallStatus::Requested).await {
+    match insert(pool, id, &new, &held, UpdateInstallStatus::Requested).await {
         Ok(()) => {}
         Err(sqlx::Error::Database(db)) if db.is_unique_violation() => {
-            insert(pool, id, &new, UpdateInstallStatus::RejectedBusy).await?;
+            insert(pool, id, &new, &held, UpdateInstallStatus::RejectedBusy).await?;
             return Ok((id, UpdateInstallStatus::RejectedBusy));
         }
         Err(e) => return Err(e.into()),
@@ -79,6 +114,7 @@ pub async fn request(
                 id: id.to_string(),
                 selection: new.selection as i32,
                 reboot: new.reboot as i32,
+                held,
             },
         )),
     };
@@ -94,12 +130,13 @@ async fn insert(
     pool: &PgPool,
     id: Uuid,
     new: &NewUpdateInstall,
+    held: &[String],
     status: UpdateInstallStatus,
 ) -> sqlx::Result<()> {
     sqlx::query(
         "INSERT INTO update_installs (id, endpoint_id, endpoint_hostname, operator_username,
-                                     selection, reboot, status)
-         SELECT $1, id, hostname, $2, $3, $4, $5 FROM endpoints WHERE id = $6",
+                                     selection, reboot, status, held)
+         SELECT $1, id, hostname, $2, $3, $4, $5, $7 FROM endpoints WHERE id = $6",
     )
     .bind(id)
     .bind(&new.operator_username)
@@ -107,6 +144,7 @@ async fn insert(
     .bind(new.reboot as i16)
     .bind(status as i16)
     .bind(new.endpoint_id)
+    .bind(held)
     .execute(pool)
     .await?;
     Ok(())
@@ -151,7 +189,10 @@ pub fn final_status(outcome: &UpdateInstallOutcome) -> Option<UpdateInstallStatu
             let ok = outcome.results.iter().all(|r| {
                 matches!(
                     UpdateResultStatus::try_from(r.status),
-                    Ok(UpdateResultStatus::Installed | UpdateResultStatus::NotPending)
+                    Ok(UpdateResultStatus::Installed
+                        | UpdateResultStatus::NotPending
+                        | UpdateResultStatus::Held
+                        | UpdateResultStatus::BlockedByHold)
                 )
             });
             if ok {
@@ -271,5 +312,180 @@ pub fn ack(id: String) -> ServerMessage {
         message: Some(server_message::Message::UpdateInstallAck(
             UpdateInstallAck { id },
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustyrmm_proto::common::v1::OsInfo;
+    use tokio::sync::mpsc::Receiver;
+    use tonic::Status;
+
+    /// A Linux Endpoint in an Environment, with pending Updates `openssl` and `curl`.
+    async fn endpoint(pool: &PgPool) -> (Uuid, Uuid) {
+        let (env, ep) = (Uuid::now_v7(), Uuid::now_v7());
+        sqlx::query("INSERT INTO environments (id, name) VALUES ($1, 'lab')")
+            .bind(env)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO endpoints (id, environment_id, hostname) VALUES ($1, $2, 'a')")
+            .bind(ep)
+            .bind(env)
+            .execute(pool)
+            .await
+            .unwrap();
+        let inventory = Inventory {
+            os: Some(OsInfo {
+                family: "linux".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        sqlx::query("INSERT INTO inventories (endpoint_id, collected_at, received_at, inventory) VALUES ($1, now(), now(), $2)")
+            .bind(ep)
+            .bind(inventory.encode_to_vec())
+            .execute(pool)
+            .await
+            .unwrap();
+        for key in ["openssl", "curl", "vim"] {
+            sqlx::query("INSERT INTO pending_updates (endpoint_id, install_key, title, new_version) VALUES ($1, $2, $2, '2')")
+                .bind(ep)
+                .bind(key)
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+        (env, ep)
+    }
+
+    /// `endpoint_id` None: an Environment Hold.
+    async fn hold(pool: &PgPool, env: Uuid, ep: Option<Uuid>, pattern: &str, state: &str) -> Uuid {
+        let id = Uuid::now_v7();
+        let (expires, ended) = match state {
+            "expired" => ("now() - interval '1 hour'", "NULL"),
+            "ended" => ("NULL", "now()"),
+            _ => ("NULL", "NULL"),
+        };
+        sqlx::query(&format!(
+            "INSERT INTO holds (id, environment_id, endpoint_id, os, match_pattern, note, created_by, expires_at, ended_at)
+             VALUES ($1, $2, $3, 1, $4, '', 'alice', {expires}, {ended})"
+        ))
+        .bind(id)
+        .bind(env)
+        .bind(ep)
+        .bind(pattern)
+        .execute(pool)
+        .await
+        .unwrap();
+        id
+    }
+
+    fn online(
+        sessions: &Sessions,
+        ep: Uuid,
+        version: u32,
+    ) -> (
+        Receiver<Result<ServerMessage, Status>>,
+        crate::sessions::Registration,
+    ) {
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        let reg = sessions.register(ep, tx, version);
+        (rx, reg)
+    }
+
+    fn new(ep: Uuid, selection: UpdateSelection) -> NewUpdateInstall {
+        NewUpdateInstall {
+            endpoint_id: ep,
+            operator_username: "alice".into(),
+            selection,
+            reboot: RebootPolicy::Never,
+        }
+    }
+
+    async fn stored_held(pool: &PgPool, id: Uuid) -> Vec<String> {
+        sqlx::query_scalar("SELECT held FROM update_installs WHERE id = $1")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    fn sent_held(msg: ServerMessage) -> Vec<String> {
+        let Some(server_message::Message::UpdateInstall(req)) = msg.message else {
+            panic!("expected UpdateInstallRequest, got {msg:?}");
+        };
+        req.held
+    }
+
+    #[sqlx::test]
+    async fn active_holds_name_the_held_pending_updates(pool: PgPool) {
+        let (env, ep) = endpoint(&pool).await;
+        hold(&pool, env, None, "open*", "active").await;
+        hold(&pool, env, Some(ep), "curl", "active").await;
+        let sessions = Sessions::default();
+        let (mut rx, _reg) = online(&sessions, ep, 2);
+        let (id, status) = request(&pool, &sessions, new(ep, UpdateSelection::All))
+            .await
+            .unwrap();
+        assert_eq!(status, UpdateInstallStatus::Requested);
+        let held = vec!["curl".to_string(), "openssl".to_string()];
+        assert_eq!(sent_held(rx.recv().await.unwrap().unwrap()), held);
+        assert_eq!(stored_held(&pool, id).await, held);
+    }
+
+    #[sqlx::test]
+    async fn expired_and_removed_holds_hold_nothing(pool: PgPool) {
+        let (env, ep) = endpoint(&pool).await;
+        hold(&pool, env, None, "open*", "expired").await;
+        hold(&pool, env, Some(ep), "curl", "ended").await;
+        let sessions = Sessions::default();
+        let (mut rx, _reg) = online(&sessions, ep, 2);
+        let (id, _) = request(&pool, &sessions, new(ep, UpdateSelection::All))
+            .await
+            .unwrap();
+        assert!(sent_held(rx.recv().await.unwrap().unwrap()).is_empty());
+        assert!(stored_held(&pool, id).await.is_empty());
+    }
+
+    #[sqlx::test]
+    async fn an_agent_without_hold_support_is_refused_only_when_a_hold_matches(pool: PgPool) {
+        let (env, ep) = endpoint(&pool).await;
+        hold(&pool, env, Some(ep), "curl", "active").await;
+        let sessions = Sessions::default();
+        let (mut rx, _reg) = online(&sessions, ep, 1);
+        let err = request(&pool, &sessions, new(ep, UpdateSelection::All))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, RequestError::HoldsUnsupported));
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM update_installs")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, 0);
+        assert!(rx.try_recv().is_err());
+
+        // The same Endpoint without a matching Hold starts normally.
+        sqlx::query("UPDATE holds SET match_pattern = 'nothing'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let (_, status) = request(&pool, &sessions, new(ep, UpdateSelection::All))
+            .await
+            .unwrap();
+        assert_eq!(status, UpdateInstallStatus::Requested);
+        assert!(sent_held(rx.recv().await.unwrap().unwrap()).is_empty());
+    }
+
+    #[sqlx::test]
+    async fn an_offline_endpoint_keeps_the_held_keys_on_its_record(pool: PgPool) {
+        let (env, ep) = endpoint(&pool).await;
+        hold(&pool, env, None, "vim", "active").await;
+        let (id, status) = request(&pool, &Sessions::default(), new(ep, UpdateSelection::All))
+            .await
+            .unwrap();
+        assert_eq!(status, UpdateInstallStatus::SkippedOffline);
+        assert_eq!(stored_held(&pool, id).await, ["vim"]);
     }
 }

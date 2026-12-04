@@ -407,9 +407,14 @@ function UpdateInstalls({ id, macos, reloads, failed }: { id: string; macos: boo
                           ? "installed"
                           : r.status === UpdateResultStatus.FAILED
                             ? `failed${r.exitCode === undefined ? "" : ` (exit code ${r.exitCode})`}`
-                            : "not pending"}
+                            : r.status === UpdateResultStatus.HELD
+                              ? "held"
+                              : r.status === UpdateResultStatus.BLOCKED_BY_HOLD
+                                ? "blocked by hold"
+                                : "not pending"}
                       </div>
                     ))}
+                    {i.held.length > 0 && <div class="muted">Held: {i.held.join(", ")}</div>}
                   </td>
                 </tr>
               ))}

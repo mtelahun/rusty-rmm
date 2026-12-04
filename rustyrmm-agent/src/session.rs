@@ -23,7 +23,7 @@ use crate::telemetry;
 use crate::update_install::{self, Installer};
 
 /// Sent in Hello; the Server refuses Agents below its minimum.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 /// Renew the certificate when it expires within this window.
 pub const RENEW_WITHIN: Duration = Duration::from_secs(30 * 86_400);
 const RENEW_CHECK_EVERY: Duration = Duration::from_secs(86_400);

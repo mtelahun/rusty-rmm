@@ -949,7 +949,9 @@ impl OperatorService for OperatorApi {
             .fetch_all(&self.pool)
             .await
             .map_err(internal)?;
-        let holds = self.holds_for(environment_id, Some(id), false).await?;
+        let holds = holds_for(&self.pool, environment_id, Some(id), false)
+            .await
+            .map_err(internal)?;
         let now = Utc::now();
         Ok(Response::new(ListPendingUpdatesResponse {
             refreshed_at: refreshed_at.map(ts),
@@ -1145,7 +1147,7 @@ impl OperatorService for OperatorApi {
         let id = match update_installs::request(&self.pool, &self.sessions, new).await {
             Ok((id, _)) => id,
             Err(RequestError::NotFound) => return Err(no_endpoint()),
-            Err(e @ RequestError::Unsupported) => {
+            Err(e @ (RequestError::Unsupported | RequestError::HoldsUnsupported)) => {
                 return Err(Status::failed_precondition(e.to_string()))
             }
             Err(RequestError::Db(e)) => return Err(internal(e)),
@@ -1255,9 +1257,9 @@ impl OperatorService for OperatorApi {
             .hold_scope(&operator, r.environment_id, r.endpoint_id)
             .await?;
         Ok(Response::new(ListHoldsResponse {
-            holds: self
-                .holds_for(environment_id, endpoint_id, r.include_ended)
-                .await?,
+            holds: holds_for(&self.pool, environment_id, endpoint_id, r.include_ended)
+                .await
+                .map_err(internal)?,
         }))
     }
 
@@ -1730,7 +1732,7 @@ fn command_from_row(r: CommandRow) -> CommandRecord {
 
 const UPDATE_INSTALL_SELECT: &str = "SELECT id, endpoint_id, endpoint_hostname, operator_username,
         selection, reboot, status, created_at, started_at, finished_at, results,
-        updates_regular, updates_security, reboot_state, reboot_state_at, reboot_error
+        updates_regular, updates_security, reboot_state, reboot_state_at, reboot_error, held
      FROM update_installs";
 
 #[derive(sqlx::FromRow)]
@@ -1751,6 +1753,7 @@ struct UpdateInstallRow {
     reboot_state: i16,
     reboot_state_at: Option<DateTime<Utc>>,
     reboot_error: Option<String>,
+    held: Vec<String>,
 }
 
 fn update_install_from_row(r: UpdateInstallRow) -> UpdateInstallRecord {
@@ -1765,6 +1768,7 @@ fn update_install_from_row(r: UpdateInstallRow) -> UpdateInstallRecord {
         reboot_state: r.reboot_state.into(),
         reboot_state_at: r.reboot_state_at.map(ts),
         reboot_error: r.reboot_error.unwrap_or_default(),
+        held: r.held,
         status: r.status.into(),
         created_at: Some(ts(r.created_at)),
         started_at: r.started_at.map(ts),
@@ -1964,27 +1968,26 @@ impl OperatorApi {
         }
         Ok(())
     }
+}
 
-    /// The Environment's Holds, plus the Endpoint's own when given; oldest first.
-    async fn holds_for(
-        &self,
-        environment_id: Uuid,
-        endpoint_id: Option<Uuid>,
-        include_ended: bool,
-    ) -> Result<Vec<Hold>, Status> {
-        let rows = sqlx::query_as::<_, HoldRow>(&format!(
-            "{HOLD_SELECT} WHERE environment_id = $1 AND (endpoint_id IS NULL OR endpoint_id = $2)
-             AND ($3 OR (ended_at IS NULL AND (expires_at IS NULL OR expires_at > now())))
-             ORDER BY created_at, id"
-        ))
-        .bind(environment_id)
-        .bind(endpoint_id)
-        .bind(include_ended)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(internal)?;
-        Ok(rows.into_iter().map(hold_from_row).collect())
-    }
+/// The Environment's Holds, plus the Endpoint's own when given; oldest first.
+pub(crate) async fn holds_for(
+    pool: &PgPool,
+    environment_id: Uuid,
+    endpoint_id: Option<Uuid>,
+    include_ended: bool,
+) -> sqlx::Result<Vec<Hold>> {
+    let rows = sqlx::query_as::<_, HoldRow>(&format!(
+        "{HOLD_SELECT} WHERE environment_id = $1 AND (endpoint_id IS NULL OR endpoint_id = $2)
+         AND ($3 OR (ended_at IS NULL AND (expires_at IS NULL OR expires_at > now())))
+         ORDER BY created_at, id"
+    ))
+    .bind(environment_id)
+    .bind(endpoint_id)
+    .bind(include_ended)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(hold_from_row).collect())
 }
 
 type TokenRow = (Uuid, Uuid, DateTime<Utc>, DateTime<Utc>, bool);
@@ -2871,7 +2874,7 @@ mod tests {
         crate::sessions::Registration,
     ) {
         let (tx, rx) = tokio::sync::mpsc::channel(8);
-        let reg = sessions.register(ep, tx);
+        let reg = sessions.register(ep, tx, 2);
         (rx, reg)
     }
 

@@ -128,7 +128,9 @@ impl AgentService for AgentApi {
 
         // The registry holds the only sender: when the Session is removed or replaced, the
         // outbound stream ends and the Agent sees its Session close.
-        let registration = self.sessions.register(endpoint_id, outbound);
+        let registration = self
+            .sessions
+            .register(endpoint_id, outbound, hello.protocol_version);
         tokio::spawn(run_session(
             self.pool.clone(),
             self.sessions.clone(),

@@ -1060,7 +1060,7 @@ mod tests {
 
         // Two more go Offline while one comes Back Online: one mixed digest.
         let (tx, _rx) = tokio::sync::mpsc::channel(8);
-        let _reg = sessions.register(eps[0], tx);
+        let _reg = sessions.register(eps[0], tx, 2);
         seen_endpoint(&pool, env, now, 60).await;
         seen_endpoint(&pool, env, now, 60).await;
         sqlx::query("DELETE FROM email_outbox")
@@ -1170,7 +1170,7 @@ mod tests {
 
         // Back Online: resolved, and each recipient hears how long it was Offline.
         let (tx, _rx) = tokio::sync::mpsc::channel(8);
-        let _reg = sessions.register(ep, tx);
+        let _reg = sessions.register(ep, tx, 2);
         assert_eq!(
             check_offline_alerts(&pool, &sessions, started, now, None)
                 .await
@@ -1391,7 +1391,7 @@ mod tests {
 
         // Online clears the flag; going Offline again opens a new Alert.
         let (tx, rx) = tokio::sync::mpsc::channel(8);
-        let reg = sessions.register(ep, tx);
+        let reg = sessions.register(ep, tx, 2);
         check_offline_alerts(&pool, &sessions, started, now, None)
             .await
             .unwrap();
@@ -1704,7 +1704,7 @@ mod tests {
         let online = endpoint(&pool).await;
         let sessions = Sessions::default();
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
-        let _reg = sessions.register(online, tx);
+        let _reg = sessions.register(online, tx, 2);
         let young = install_since(&pool, offline, S::Rebooting, 29).await;
         let gone = install_since(&pool, offline, S::Rebooting, 31).await;
         let stuck = install_since(&pool, online, S::Rebooting, 31).await;
@@ -1763,7 +1763,7 @@ mod tests {
         let other = endpoint(&pool).await;
         let stuck = install_since(&pool, other, S::NotBack, 1).await;
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
-        let _reg = sessions.register(other, tx);
+        let _reg = sessions.register(other, tx, 2);
         assert_eq!(
             check_reboot_states(&pool, &sessions, started, now)
                 .await
@@ -1883,7 +1883,7 @@ mod tests {
         assert_eq!(check_not_back(&pool, &sessions).await, 1);
 
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
-        let _reg = sessions.register(ep, tx);
+        let _reg = sessions.register(ep, tx, 2);
         assert_eq!(check_not_back(&pool, &sessions).await, 1);
         assert_eq!(
             count(&pool, "SELECT count(*) FROM notifications WHERE kind = 7").await,
@@ -1939,7 +1939,7 @@ mod tests {
 
         // Online resolves kind 3; a later outage gets an offline Alert as usual.
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
-        let _reg = sessions.register(ep, tx);
+        let _reg = sessions.register(ep, tx, 2);
         assert_eq!(check_not_back(&pool, &sessions).await, 1);
         assert_eq!(offline().await, 0);
         sessions.disconnect(ep);

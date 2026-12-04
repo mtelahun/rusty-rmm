@@ -63,6 +63,47 @@ pub struct Record {
     /// When `reboot_acked` was set (Unix seconds); absent in records from older Agents.
     #[serde(default)]
     pub reboot_acked_at: Option<i64>,
+    /// The install keys the Server held at request time.
+    #[serde(default)]
+    pub held: Vec<String>,
+    /// Pending packages dropped because installing them would touch a held package.
+    #[serde(default)]
+    pub blocked: Vec<String>,
+}
+
+impl Record {
+    /// Whether the Server's held key `key` holds `package` (dnf keys are `name.arch`).
+    fn holds(&self, package: &str) -> bool {
+        self.held.iter().any(|k| {
+            k == package
+                || (self.manager == Manager::Dnf
+                    && k.rsplit_once('.').is_some_and(|(name, _)| name == package))
+        })
+    }
+
+    /// The pending packages that may be installed: neither held nor blocked by a Hold.
+    pub fn install(&self) -> Vec<String> {
+        let mut set = self.pending.clone();
+        set.retain(|p| !self.holds(p) && !self.blocked.contains(p));
+        set
+    }
+
+    /// The results of the pending packages left out of `install`.
+    pub fn skipped(&self) -> Vec<UpdateResult> {
+        let result = |package: &String, status: UpdateResultStatus| UpdateResult {
+            package: package.clone(),
+            status: status as i32,
+            exit_code: None,
+        };
+        self.pending
+            .iter()
+            .filter_map(|p| match () {
+                _ if self.holds(p) => Some(result(p, UpdateResultStatus::Held)),
+                _ if self.blocked.contains(p) => Some(result(p, UpdateResultStatus::BlockedByHold)),
+                _ => None,
+            })
+            .collect()
+    }
 }
 
 /// The state of an install unit.
@@ -86,6 +127,16 @@ pub trait Host: Send + Sync + 'static {
     /// Why an install can't start now (the package manager's lock is held, a reboot is
     /// pending), or None.
     fn busy(&self, manager: Manager) -> impl Future<Output = Option<String>> + Send;
+    /// The packages of `set` that installing would pull a package of `held` into (it would be
+    /// installed or upgraded). Only called when there are Holds.
+    fn blocked(
+        &self,
+        _manager: Manager,
+        _set: &[String],
+        _held: &[String],
+    ) -> impl Future<Output = Vec<String>> + Send {
+        async { Vec::new() }
+    }
     /// Starts the install apart from the Agent; returns once it is started.
     fn start(&self, record: &Record, dir: &Path)
         -> impl Future<Output = anyhow::Result<()>> + Send;
@@ -104,12 +155,10 @@ pub trait Host: Send + Sync + 'static {
                 return None;
             }
             let (_, after) = self.pending(record.security).await?;
-            Some(results(
-                &record.pending,
-                &record.pending,
-                &after,
-                record.exit_code,
-            ))
+            let install = record.install();
+            let mut done = results(&install, &install, &after, record.exit_code);
+            done.extend(record.skipped());
+            Some(done)
         }
     }
     /// The read-only Update check (counts).
@@ -268,6 +317,8 @@ impl<H: Host> Installer<H> {
             reboot_boot_time: None,
             reboot_acked: false,
             reboot_acked_at: None,
+            held: req.held,
+            blocked: Vec::new(),
         };
         // The id becomes part of a unit and file name: only a Server-made UUID is accepted.
         let pending = if valid_id(&record.id) {
@@ -298,15 +349,32 @@ impl<H: Host> Installer<H> {
                 )
                 .await;
         }
-        if record.pending.is_empty() {
+        // Drop what would drag in a held package, until the rest installs cleanly.
+        let held: Vec<String> = record
+            .pending
+            .iter()
+            .filter(|p| record.holds(p))
+            .cloned()
+            .collect();
+        while !held.is_empty() {
+            let set = record.install();
+            let blocked = self.host.blocked(manager, &set, &held).await;
+            let blocked: Vec<String> = set.into_iter().filter(|p| blocked.contains(p)).collect();
+            if blocked.is_empty() {
+                break;
+            }
+            record.blocked.extend(blocked);
+        }
+        if record.install().is_empty() {
             // Nothing to do; never run the package manager without packages (dnf would
             // upgrade everything).
             let check = self.host.check().await;
+            let skipped = record.skipped();
             return self
                 .record(
                     record,
                     UpdateInstallOutcomeKind::Finished,
-                    Vec::new(),
+                    skipped,
                     Some(check),
                 )
                 .await;
@@ -497,6 +565,38 @@ pub fn systemd_run_args(
     args
 }
 
+/// Whether a dry run of installing `set` touches a package of `held`. An unreadable dry run
+/// counts as touching: a held package must never be installed.
+#[cfg(not(windows))]
+async fn touches(manager: Manager, set: &[String], held: &[String]) -> bool {
+    let (cmd, args): (&str, &[&str]) = match manager {
+        Manager::Apt => ("apt-get", &["-s", "-q", "install"]),
+        Manager::Dnf => ("dnf", &["-y", "--assumeno", "upgrade"]),
+        Manager::Windows => return false,
+    };
+    let args: Vec<&str> = args
+        .iter()
+        .copied()
+        .chain(set.iter().map(String::as_str))
+        .collect();
+    updates::output(cmd, &args)
+        .await
+        .is_none_or(|(_, out)| dry_run_touches(manager, &out, held))
+}
+
+/// Whether a dry run's output installs or upgrades any package of `held` (names): apt prints
+/// `Inst <name> …`; dnf's transaction table starts a row with `<name> <arch> …`.
+pub fn dry_run_touches(manager: Manager, out: &str, held: &[String]) -> bool {
+    out.lines().any(|l| {
+        let mut cols = l.split_whitespace();
+        let name = match manager {
+            Manager::Apt => (cols.next() == Some("Inst")).then(|| cols.next()).flatten(),
+            _ => cols.next(),
+        };
+        name.is_some_and(|n| held.iter().any(|h| h == n))
+    })
+}
+
 /// `systemctl show -p LoadState -p ActiveState -p ExecMainStatus` output. A collected unit
 /// shows `LoadState=not-found` (with a meaningless `ExecMainStatus=0`).
 pub fn parse_unit(out: &str) -> Unit {
@@ -650,11 +750,30 @@ impl Host for System {
             .then(|| "the package manager's lock is held".into())
     }
 
+    async fn blocked(&self, manager: Manager, set: &[String], held: &[String]) -> Vec<String> {
+        if !touches(manager, set, held).await {
+            return Vec::new();
+        }
+        // The set as a whole touches a held package: find which packages do it alone. If none
+        // does, they only do it together, so none can be installed.
+        let mut culprits = Vec::new();
+        for p in set {
+            if touches(manager, std::slice::from_ref(p), held).await {
+                culprits.push(p.clone());
+            }
+        }
+        if culprits.is_empty() {
+            set.to_vec()
+        } else {
+            culprits
+        }
+    }
+
     async fn start(&self, record: &Record, dir: &Path) -> anyhow::Result<()> {
         let args = systemd_run_args(
             &record.unit,
             record.manager,
-            &record.pending,
+            &record.install(),
             &log_path(dir, &record.id),
         );
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -790,6 +909,9 @@ mod tests {
         boot: std::sync::atomic::AtomicU64,
         shutdowns: std::sync::atomic::AtomicU32,
         shutdown_error: Option<String>,
+        /// (dependant, held package it would pull in), as a dry run would show.
+        needs: Vec<(String, String)>,
+        installs: Mutex<Vec<Vec<String>>>,
     }
 
     impl Fake {
@@ -812,8 +934,13 @@ mod tests {
                 .clone()
                 .or_else(|| self.locked.then(|| "locked".into()))
         }
+        async fn blocked(&self, _: Manager, set: &[String], held: &[String]) -> Vec<String> {
+            let hit = |p: &String| self.needs.iter().any(|(a, h)| a == p && held.contains(h));
+            set.iter().filter(|p| hit(p)).cloned().collect()
+        }
         async fn start(&self, record: &Record, _: &Path) -> anyhow::Result<()> {
             self.runs.lock().unwrap().push(vec![record.unit.clone()]);
+            self.installs.lock().unwrap().push(record.install());
             Ok(())
         }
         async fn unit(&self, _: &str) -> Unit {
@@ -1111,6 +1238,118 @@ mod tests {
         assert!(installer.host.runs.lock().unwrap().is_empty());
     }
 
+    fn held_request(held: &[&str]) -> UpdateInstallRequest {
+        UpdateInstallRequest {
+            held: names(held),
+            ..request()
+        }
+    }
+
+    fn statuses(outcome: &UpdateInstallOutcome) -> Vec<(&str, i32)> {
+        outcome
+            .results
+            .iter()
+            .map(|r| (r.package.as_str(), r.status))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_held_package_is_not_installed_and_ends_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Fake::new(
+            &[&["openssl", "curl", "vim"], &[]],
+            &[Unit::Exited(Some(0))],
+        );
+        let installer = Installer::new(dir.path(), host);
+        let (tx, _rx) = mpsc::channel(4);
+        installer.clone().request(held_request(&["curl"]), tx).await;
+        assert_eq!(
+            *installer.host.installs.lock().unwrap(),
+            [names(&["openssl", "vim"])]
+        );
+        let outcome = installer.unsent().unwrap();
+        assert_eq!(
+            statuses(&outcome),
+            [
+                ("openssl", UpdateResultStatus::Installed as i32),
+                ("vim", UpdateResultStatus::Installed as i32),
+                ("curl", UpdateResultStatus::Held as i32),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_dependant_of_a_held_package_is_blocked_by_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = Fake::new(&[&["a", "h", "b"], &["a", "h"]], &[Unit::Exited(Some(0))]);
+        host.needs = vec![("a".into(), "h".into())];
+        let installer = Installer::new(dir.path(), host);
+        let (tx, _rx) = mpsc::channel(4);
+        installer.clone().request(held_request(&["h"]), tx).await;
+        assert_eq!(*installer.host.installs.lock().unwrap(), [names(&["b"])]);
+        let outcome = installer.unsent().unwrap();
+        assert_eq!(
+            statuses(&outcome),
+            [
+                ("b", UpdateResultStatus::Installed as i32),
+                ("a", UpdateResultStatus::BlockedByHold as i32),
+                ("h", UpdateResultStatus::Held as i32),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn everything_held_runs_no_package_manager() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = Fake::new(&[&["a", "h"]], &[]);
+        host.needs = vec![("a".into(), "h".into())];
+        let installer = Installer::new(dir.path(), host);
+        installer.begin(held_request(&["h"])).await;
+        let outcome = installer.unsent().unwrap();
+        assert_eq!(kind(&outcome), UpdateInstallOutcomeKind::Finished);
+        assert_eq!(
+            statuses(&outcome),
+            [
+                ("a", UpdateResultStatus::BlockedByHold as i32),
+                ("h", UpdateResultStatus::Held as i32),
+            ]
+        );
+        assert!(installer.host.runs.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn dry_runs_show_held_packages_being_touched() {
+        let apt = "Inst a [1] (2 stable)\nConf a (2 stable)\nInst h [1] (2 stable)\n";
+        assert!(dry_run_touches(Manager::Apt, apt, &names(&["h"])));
+        assert!(!dry_run_touches(Manager::Apt, apt, &names(&["Conf", "x"])));
+        let dnf = "Upgrading:\n h   x86_64  2.0  updates  1 k\n a   noarch  2.0  updates  1 k\n";
+        assert!(dry_run_touches(Manager::Dnf, dnf, &names(&["h"])));
+        assert!(!dry_run_touches(Manager::Dnf, dnf, &names(&["z"])));
+    }
+
+    #[test]
+    fn a_dnf_key_holds_its_package_without_the_arch() {
+        let mut record = Record {
+            id: ID.into(),
+            unit: String::new(),
+            security: false,
+            manager: Manager::Dnf,
+            pending: names(&["openssl", "curl"]),
+            started_at: 0,
+            exit_code: None,
+            outcome: None,
+            reboot_policy: 0,
+            reboot_boot_time: None,
+            reboot_acked: false,
+            reboot_acked_at: None,
+            held: names(&["openssl.x86_64"]),
+            blocked: Vec::new(),
+        };
+        assert_eq!(record.install(), names(&["curl"]));
+        record.manager = Manager::Apt;
+        assert_eq!(record.install(), names(&["openssl", "curl"]));
+    }
+
     #[tokio::test]
     async fn reattach_after_a_restart() {
         let record = Record {
@@ -1126,6 +1365,8 @@ mod tests {
             reboot_boot_time: None,
             reboot_acked: false,
             reboot_acked_at: None,
+            held: Vec::new(),
+            blocked: Vec::new(),
         };
 
         // The unit ended while the Agent was down and nothing was recorded: Interrupted.
@@ -1214,6 +1455,8 @@ mod tests {
             reboot_boot_time: None,
             reboot_acked: false,
             reboot_acked_at: None,
+            held: Vec::new(),
+            blocked: Vec::new(),
         };
         let json = br#"[{"UpdateID":"u1","ResultCode":2,"HResult":0},{"UpdateID":"u2","ResultCode":4,"HResult":1}]"#;
 
@@ -1330,6 +1573,8 @@ mod tests {
             reboot_boot_time: None,
             reboot_acked: false,
             reboot_acked_at: None,
+            held: Vec::new(),
+            blocked: Vec::new(),
         };
         save(dir.path(), &record).unwrap();
         installer.clone().reattach().await;
