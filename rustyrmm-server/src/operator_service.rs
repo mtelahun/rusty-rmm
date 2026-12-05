@@ -1077,6 +1077,99 @@ impl OperatorService for OperatorApi {
         }))
     }
 
+    async fn search_installed_software(
+        &self,
+        req: Request<SearchInstalledSoftwareRequest>,
+    ) -> Result<Response<SearchInstalledSoftwareResponse>, Status> {
+        let operator = authenticate(&self.pool, &req).await?;
+        let req = req.into_inner();
+        let name = req.name.trim();
+        if name.is_empty() {
+            return Err(Status::invalid_argument("name must not be empty"));
+        }
+        // shortcut: offset paging (installed_software has no unique key), slow on deep pages;
+        // switch to a keyset if results ever run to many thousands of rows.
+        let offset: i64 = match req.page_token.as_str() {
+            "" => 0,
+            t => t
+                .parse::<u32>()
+                .map_err(|_| Status::invalid_argument("page_token is not valid"))?
+                .into(),
+        };
+        let page = Page::new(req.page_size, "")?;
+        let environment = req.environment.trim();
+        // Same NOT_FOUND whether the Environment is missing or out of reach.
+        let environment_id: Option<Uuid> = if environment.is_empty() {
+            None
+        } else {
+            Some(
+                sqlx::query_scalar(
+                    "SELECT id FROM environments
+                     WHERE (id::text = lower($1) OR name = $1)
+                       AND ($2 OR id IN (SELECT environment_id FROM environment_members WHERE operator_id = $3))
+                     ORDER BY id::text = lower($1) DESC LIMIT 1",
+                )
+                .bind(environment)
+                .bind(operator.is_admin)
+                .bind(operator.id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(internal)?
+                .ok_or_else(|| Status::not_found("no such Environment"))?,
+            )
+        };
+        let pattern = name
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        let rows: Vec<(String, Uuid, String, String, String, Option<String>)> = sqlx::query_as(
+            "SELECT e.hostname, e.id, v.name, s.name, s.version, s.publisher
+             FROM installed_software s
+             JOIN endpoints e ON e.id = s.endpoint_id
+             JOIN environments v ON v.id = e.environment_id
+             WHERE lower(s.name) LIKE '%' || lower($1) || '%' ESCAPE '\\'
+               AND ($2 = '' OR s.version = $2)
+               AND ($3::uuid IS NULL OR e.environment_id = $3)
+               AND ($4 OR e.environment_id IN (SELECT environment_id FROM environment_members WHERE operator_id = $5))
+             ORDER BY s.name, s.version, e.id, s.architecture, s.publisher
+             LIMIT $6 OFFSET $7",
+        )
+        .bind(&pattern)
+        .bind(&req.version)
+        .bind(environment_id)
+        .bind(operator.is_admin)
+        .bind(operator.id)
+        .bind(page.fetch())
+        .bind(offset)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(internal)?;
+        let more = rows.len() > page.size as usize;
+        Ok(Response::new(SearchInstalledSoftwareResponse {
+            matches: rows
+                .into_iter()
+                .take(page.size as usize)
+                .map(
+                    |(hostname, endpoint_id, environment, name, version, publisher)| {
+                        InstalledSoftwareMatch {
+                            hostname,
+                            endpoint_id: endpoint_id.to_string(),
+                            environment,
+                            name,
+                            version,
+                            publisher,
+                        }
+                    },
+                )
+                .collect(),
+            next_page_token: if more {
+                (offset + i64::from(page.size)).to_string()
+            } else {
+                String::new()
+            },
+        }))
+    }
+
     async fn run_command(
         &self,
         req: Request<RunCommandRequest>,
@@ -4197,6 +4290,188 @@ mod tests {
             ),
             tonic::Code::NotFound
         );
+    }
+
+    #[sqlx::test]
+    async fn search_installed_software_matches_across_endpoints_and_respects_access(pool: PgPool) {
+        let (mut client, pool) = start(pool).await;
+        let admin = login(&mut client, "admin", PASSWORD).await.unwrap();
+        add_user(&mut client, &admin, "eve").await;
+        let eve = login(&mut client, "eve", PASSWORD).await.unwrap();
+        let eve_id: Uuid = sqlx::query_scalar("SELECT id FROM operators WHERE username = 'eve'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let (lab, prod) = (Uuid::now_v7(), Uuid::now_v7());
+        for (id, name) in [(lab, "lab"), (prod, "prod")] {
+            sqlx::query("INSERT INTO environments (id, name) VALUES ($1, $2)")
+                .bind(id)
+                .bind(name)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO environment_members (environment_id, operator_id) VALUES ($1, $2)",
+        )
+        .bind(lab)
+        .bind(eve_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let seed = |env: Option<Uuid>,
+                    host: &'static str,
+                    items: &'static [(&'static str, &'static str)]| {
+            let pool = pool.clone();
+            async move {
+                let ep = Uuid::now_v7();
+                sqlx::query(
+                    "INSERT INTO endpoints (id, environment_id, hostname) VALUES ($1, $2, $3)",
+                )
+                .bind(ep)
+                .bind(env)
+                .bind(host)
+                .execute(&pool)
+                .await
+                .unwrap();
+                crate::ingest::installed_software(
+                    &pool,
+                    ep,
+                    &rustyrmm_proto::common::v1::InstalledSoftware {
+                        known: true,
+                        items: items
+                            .iter()
+                            .map(|(name, version)| SoftwareItem {
+                                name: (*name).into(),
+                                version: (*version).into(),
+                                publisher: Some("pub".into()),
+                                architecture: None,
+                            })
+                            .collect(),
+                        collected_at: None,
+                    },
+                )
+                .await
+                .unwrap();
+                ep
+            }
+        };
+        let a = seed(
+            Some(lab),
+            "a",
+            &[("openssl", "3.0"), ("libssl3", "3.1"), ("curl", "8")],
+        )
+        .await;
+        seed(Some(prod), "b", &[("OpenSSL", "3.0"), ("100%_pure", "1")]).await;
+        seed(None, "gone", &[("openssl", "3.0")]).await;
+        let search =
+            |token: &str, name: &str, version: &str, environment: &str, size: u32, page: &str| {
+                authed(
+                    SearchInstalledSoftwareRequest {
+                        name: name.into(),
+                        version: version.into(),
+                        environment: environment.into(),
+                        page_size: size,
+                        page_token: page.into(),
+                    },
+                    token,
+                )
+            };
+        let find = |token: &str, name: &str, version: &str, environment: &str| {
+            let req = search(token, name, version, environment, 0, "");
+            let mut c = client.clone();
+            async move { c.search_installed_software(req).await }
+        };
+
+        let r = find(&admin, "SSL", "", "").await.unwrap().into_inner();
+        let got: Vec<_> = r
+            .matches
+            .iter()
+            .map(|m| (m.hostname.as_str(), m.name.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [("a", "libssl3"), ("b", "OpenSSL"), ("a", "openssl")],
+            "no deleted Endpoint"
+        );
+        let m = &r.matches[0];
+        assert_eq!(
+            (
+                m.endpoint_id.as_str(),
+                m.environment.as_str(),
+                m.version.as_str()
+            ),
+            (a.to_string().as_str(), "lab", "3.1")
+        );
+        assert_eq!(m.publisher.as_deref(), Some("pub"));
+
+        let r = find(&admin, "ssl", "3.0", "prod")
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(r.matches.len(), 1);
+        let r = find(&admin, "ssl", "", &lab.to_string())
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(r.matches.len(), 2, "environment by id");
+        let r = find(&admin, "%_", "", "").await.unwrap().into_inner();
+        assert_eq!(r.matches.len(), 1, "wildcards are literal");
+        assert!(
+            find(&admin, "pure", "", "")
+                .await
+                .unwrap()
+                .into_inner()
+                .matches
+                .len()
+                == 1
+        );
+        assert!(find(&admin, "c_rl", "", "")
+            .await
+            .unwrap()
+            .into_inner()
+            .matches
+            .is_empty());
+
+        let r = find(&eve, "ssl", "", "").await.unwrap().into_inner();
+        assert!(r.matches.iter().all(|m| m.environment == "lab") && r.matches.len() == 2);
+        let denied = find(&eve, "ssl", "", "prod").await.unwrap_err();
+        let missing = find(&eve, "ssl", "", "nope").await.unwrap_err();
+        assert_eq!(denied.code(), tonic::Code::NotFound);
+        assert_eq!(
+            (denied.code(), denied.message()),
+            (missing.code(), missing.message())
+        );
+
+        assert_eq!(
+            find(&admin, "  ", "", "").await.unwrap_err().code(),
+            tonic::Code::InvalidArgument
+        );
+        assert_eq!(
+            client
+                .search_installed_software(search(&admin, "ssl", "", "", 0, "x"))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::InvalidArgument
+        );
+
+        let mut seen = Vec::new();
+        let mut token = String::new();
+        loop {
+            let r = client
+                .search_installed_software(search(&admin, "ssl", "", "", 1, &token))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(r.matches.len(), 1);
+            seen.push((r.matches[0].hostname.clone(), r.matches[0].name.clone()));
+            if r.next_page_token.is_empty() {
+                break;
+            }
+            token = r.next_page_token;
+        }
+        assert_eq!(seen.len(), 3, "each row exactly once");
     }
 
     fn code<T>(r: Result<Response<T>, Status>) -> tonic::Code {
