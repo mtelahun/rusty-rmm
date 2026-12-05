@@ -578,6 +578,13 @@ enum TagAction {
     Rm,
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum ComplianceFilter {
+    Compliant,
+    Behind,
+    Unknown,
+}
+
 #[derive(Subcommand)]
 enum EndpointCmd {
     List {
@@ -599,6 +606,9 @@ enum EndpointCmd {
         /// Only Endpoints with this Tag.
         #[arg(long)]
         tag: Option<String>,
+        /// Only Endpoints in this Compliance state.
+        #[arg(long, value_enum)]
+        compliance: Option<ComplianceFilter>,
     },
     Show {
         endpoint: String,
@@ -1199,6 +1209,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     offline,
                     os,
                     tag,
+                    compliance,
                 } => {
                     let environment_id = match env {
                         Some(e) => Some(environment_id(&mut api, &e).await?),
@@ -1219,6 +1230,11 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                         online: (online || offline).then_some(online),
                         os_family: os,
                         tag,
+                        compliance_state: compliance.map(|c| match c {
+                            ComplianceFilter::Compliant => ComplianceState::Compliant as i32,
+                            ComplianceFilter::Behind => ComplianceState::Behind as i32,
+                            ComplianceFilter::Unknown => ComplianceState::Unknown as i32,
+                        }),
                         ..Default::default()
                     };
                     for e in endpoints(&mut api, filter).await? {

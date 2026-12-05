@@ -27,7 +27,7 @@ Get information about the Endpoint:
 - client version
 - Agent updates from the Server - an Admin puts Agent release binaries in the Server's Agent releases folder (`<version>/<target>/rustyrmm-agent`); an Operator updates one Endpoint's Agent or every Online Agent of an Environment (`rustyrmm agent update`, or the Agent section of the Endpoint page). The Agent downloads it over its mTLS port, checks size, SHA-256 and `--version`, swaps it in (keeping the old binary) and restarts its service; the update succeeds when it reconnects on the new version, fails on the Agent's error or after 30 minutes. History with `rustyrmm agent updates`
 - Watched services per Endpoint - add services to or exclude them from the Environment's watch list for one Endpoint, applied when its Agent reconnects; `rustyrmm endpoint watch <endpoint> [--add <name>]... [--exclude <name>]...` replaces both lists, and `endpoint show` prints them and the effective list
-- Tags - free-text labels on an Endpoint (32 characters, 20 per Endpoint); `rustyrmm endpoint tag <endpoint> add|rm <tag>`, and `rustyrmm endpoint list` filters by `--search` (hostname), `--online`/`--offline`, `--os` and `--tag`
+- Tags - free-text labels on an Endpoint (32 characters, 20 per Endpoint); `rustyrmm endpoint tag <endpoint> add|rm <tag>`, and `rustyrmm endpoint list` filters by `--search` (hostname), `--online`/`--offline`, `--os`, `--tag` and `--compliance`
 
 ## Installed Software
 - the last software list an Agent reported - name, version, publisher, architecture; `rustyrmm endpoint software <endpoint> [--name <text>]`
@@ -39,7 +39,7 @@ real-time monitoring:
 - Memory usage
 - Network usage
 - process list - PID, name, PPID, state, memory usage, cpu usage, disk usage, net usage, command line
-- Webhook Notifications - an Environment's webhooks (Slack, Teams or signed generic JSON) get one post per check run's digest, retried for 24 hours (`rustyrmm env webhook add|list|rm|test`; Admins only; needs `--public-url`)
+- Webhook Notifications - an Environment's webhooks (Slack, Teams or signed generic JSON) get one post per check run's digest, retried for 24 hours (`rustyrmm env webhook add|list|rm|test`; Admins only; needs `--public-url`; also a Webhooks section on the web Environment page, Admins only, with the signing secret shown once)
 - Alerts and Notifications from the CLI - `rustyrmm alert list|resolve|snooze|note` and `rustyrmm notification list|read [--all]`
 - Audit log of Operator actions - one Audit entry per successful Command, Update Install, Agent update, Hold, Pairing Token, Revoke and delete (actor, action, Environment, target, details; scripts cut at 1,024 characters; no secrets), kept a year; `rustyrmm audit list [--env <name or id>]` shows the latest 50; the web has an Admin-only Audit page (filter by Environment) and an Audit section on each Environment, Operators see only their own Environments' entries
 
