@@ -12,6 +12,9 @@ const KINDS: [AlertKind, string][] = [
   [AlertKind.OFFLINE, "Offline"],
   [AlertKind.BEHIND, "Behind"],
   [AlertKind.NOT_BACK_AFTER_REBOOT, "Not back after reboot"],
+  [AlertKind.HIGH_CPU, "High CPU"],
+  [AlertKind.HIGH_MEMORY, "High memory"],
+  [AlertKind.DISK_ALMOST_FULL, "Disk almost full"],
 ];
 const kindName = (k: AlertKind) => KINDS.find(([v]) => v === k)?.[1] ?? "";
 const severityName = (s: AlertSeverity) => SEVERITIES.find(([v]) => v === s)?.[1] ?? "";

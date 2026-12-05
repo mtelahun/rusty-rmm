@@ -1,7 +1,7 @@
 import { useEffect, useState } from "preact/hooks";
 import { timestampDate } from "@bufbuild/protobuf/wkt";
 import type { CreatePairingTokenResponse, Environment, OperatorInfo, PairingToken } from "./gen/rustyrmm/operator/v1/operator_pb";
-import { all, api, message, needsLogin, POLICY_DAYS_ERROR, policyDays, policyStatusLines, THRESHOLD_ERROR, thresholdMinutes, when } from "./api";
+import { all, api, message, needsLogin, PERCENT_ERROR, POLICY_DAYS_ERROR, policyDays, policyStatusLines, THRESHOLD_ERROR, thresholdMinutes, thresholdPercent, when } from "./api";
 
 // Same one-liners as `rustyrmm pairing-token create` (rustyrmm-cli/src/main.rs).
 const RELEASES = "https://github.com/mtelahun/rusty-rmm/releases/latest/download";
@@ -256,6 +256,12 @@ function UpdatePolicySettings({ environment, failed }: { environment: Environmen
 
 function AlertSettings({ environment, saved, failed }: { environment: Environment; saved: () => void; failed: (e: unknown) => void }) {
   const [threshold, setThreshold] = useState(environment.offlineThresholdMinutes.toString());
+  const [percents, setPercents] = useState({
+    cpu: environment.cpuThresholdPercent.toString(),
+    memory: environment.memoryThresholdPercent.toString(),
+    disk: environment.diskThresholdPercent.toString(),
+  });
+  const [badPercent, setBadPercent] = useState(false);
   const [recipients, setRecipients] = useState(
     environment.alertRecipients.map(({ username, dashboard, email }) => ({ username, dashboard, email })),
   );
@@ -286,10 +292,22 @@ function AlertSettings({ environment, saved, failed }: { environment: Environmen
   const save = (e: Event) => {
     e.preventDefault();
     const offlineThresholdMinutes = thresholdMinutes(threshold);
+    const cpuThresholdPercent = thresholdPercent(percents.cpu);
+    const memoryThresholdPercent = thresholdPercent(percents.memory);
+    const diskThresholdPercent = thresholdPercent(percents.disk);
+    const percentsBad = cpuThresholdPercent === undefined || memoryThresholdPercent === undefined || diskThresholdPercent === undefined;
     setInvalid(offlineThresholdMinutes === undefined);
-    if (offlineThresholdMinutes === undefined || noChannel) return;
+    setBadPercent(percentsBad);
+    if (offlineThresholdMinutes === undefined || percentsBad || noChannel) return;
     api
-      .setEnvironmentAlertSettings({ environmentId: environment.id, offlineThresholdMinutes, alertRecipients: recipients })
+      .setEnvironmentAlertSettings({
+        environmentId: environment.id,
+        offlineThresholdMinutes,
+        cpuThresholdPercent,
+        memoryThresholdPercent,
+        diskThresholdPercent,
+        alertRecipients: recipients,
+      })
       .then(saved)
       .catch(failed);
   };
@@ -309,6 +327,33 @@ function AlertSettings({ environment, saved, failed }: { environment: Environmen
             }}
           />
         </label>
+        <fieldset>
+          <legend>Resource thresholds (%, 0 for off)</legend>
+          {(
+            [
+              ["cpu", "CPU (15-minute average)"],
+              ["memory", "Memory (15-minute average)"],
+              ["disk", "Disk (fullest disk)"],
+            ] as const
+          ).map(([key, label]) => (
+            <label key={key}>
+              {label}{" "}
+              <input
+                inputMode="numeric"
+                size={3}
+                value={percents[key]}
+                onInput={(e) => {
+                  setPercents({ ...percents, [key]: e.currentTarget.value });
+                }}
+              />
+            </label>
+          ))}
+        </fieldset>
+        {badPercent && (
+          <p class="error" role="alert">
+            {PERCENT_ERROR}
+          </p>
+        )}
         {noChannel && (
           <p class="error" role="alert">
             Each recipient needs Dashboard, Email or both.

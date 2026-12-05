@@ -199,6 +199,11 @@ message Environment {
   uint32 offline_threshold_minutes = 5;
   // The Operators notified about this Environment's Alerts, and how.
   repeated AlertRecipient alert_recipients = 6;
+  // Percent at which a resource Alert opens: CPU and memory as a 15-minute average, disk as the
+  // fullest disk's used space. 50..=99, or 0 when that kind of Alert is off.
+  uint32 cpu_threshold_percent = 7;
+  uint32 memory_threshold_percent = 8;
+  uint32 disk_threshold_percent = 9;
 }
 
 message AlertRecipient {
@@ -213,6 +218,10 @@ message SetEnvironmentAlertSettingsRequest {
   string environment_id = 1;
   uint32 offline_threshold_minutes = 2;
   repeated AlertRecipient alert_recipients = 3;
+  // 50..=99, or 0 to turn that kind off; absent keeps the current value.
+  optional uint32 cpu_threshold_percent = 4;
+  optional uint32 memory_threshold_percent = 5;
+  optional uint32 disk_threshold_percent = 6;
 }
 
 enum UpdateRebootPolicy {
@@ -458,6 +467,12 @@ enum NotificationKind {
   NOTIFICATION_KIND_NOT_BACK_AFTER_REBOOT = 5;
   NOTIFICATION_KIND_BACK_AFTER_REBOOT = 6;
   NOTIFICATION_KIND_BACK_WITHOUT_REBOOTING = 7;
+  NOTIFICATION_KIND_HIGH_CPU = 8;
+  NOTIFICATION_KIND_CPU_BACK_TO_NORMAL = 9;
+  NOTIFICATION_KIND_HIGH_MEMORY = 10;
+  NOTIFICATION_KIND_MEMORY_BACK_TO_NORMAL = 11;
+  NOTIFICATION_KIND_DISK_ALMOST_FULL = 12;
+  NOTIFICATION_KIND_DISK_BACK_TO_NORMAL = 13;
 }
 
 message Notification {
@@ -465,13 +480,16 @@ message Notification {
   string hostname = 2;
   string environment_id = 3;
   NotificationKind kind = 4;
-  // When the Endpoint was last seen; for the reboot kinds, when the Update Install finished.
+  // When the Endpoint was last seen; for the reboot kinds, when the Update Install finished; for
+  // the resource kinds, when the Alert opened or resolved.
   google.protobuf.Timestamp last_seen_at = 5;
   // How long the Endpoint was Offline; back online only.
   optional google.protobuf.Duration offline_duration = 6;
   google.protobuf.Timestamp created_at = 7;
   // Absent while unread.
   optional google.protobuf.Timestamp read_at = 8;
+  // The resource kinds: what was measured, e.g. "/var is 95% full"; empty otherwise.
+  string detail = 9;
 }
 
 message ListNotificationsRequest {
@@ -506,6 +524,9 @@ enum AlertKind {
   ALERT_KIND_OFFLINE = 1;
   ALERT_KIND_BEHIND = 2;
   ALERT_KIND_NOT_BACK_AFTER_REBOOT = 3;
+  ALERT_KIND_HIGH_CPU = 4;
+  ALERT_KIND_HIGH_MEMORY = 5;
+  ALERT_KIND_DISK_ALMOST_FULL = 6;
 }
 
 message Alert {

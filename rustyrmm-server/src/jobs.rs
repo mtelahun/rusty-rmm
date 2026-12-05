@@ -5,11 +5,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use rustyrmm_proto::operator::v1::{AlertSeverity, ComplianceState, UpdateInstallRebootState};
+use rustyrmm_proto::operator::v1::{
+    AlertSeverity, ComplianceState, NotificationKind, UpdateInstallRebootState,
+};
 use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::email;
+use crate::resource_alerts;
 use crate::sessions::Sessions;
 use crate::update_policy_runs;
 use crate::{agent_updates, commands};
@@ -34,7 +37,7 @@ impl Default for Retention {
 // Fixed by Grilling: Command execution limits.
 pub const OUTCOME_UNKNOWN_GRACE: Duration = Duration::from_secs(300);
 
-/// Runs forever: the Command sweep, offline Alerts, reboot states, Update policies, not back and Behind Alerts every
+/// Runs forever: the Command sweep, offline Alerts, reboot states, Update policies, not back, Behind and resource Alerts every
 /// minute; rollups and retention every 5 minutes. `started_at` is when the Server started: Agents
 /// need a threshold's time to reconnect.
 pub async fn run(
@@ -88,6 +91,10 @@ pub async fn run(
         report(
             "behind alerts",
             check_behind_alerts(&pool, Utc::now(), public_url.as_deref()).await,
+        );
+        report(
+            "resource alerts",
+            resource_alerts::check_resource_alerts(&pool, Utc::now(), public_url.as_deref()).await,
         );
         if n % 5 == 0 {
             report("sample rollup", rollup_samples(&pool).await);
@@ -292,6 +299,7 @@ pub async fn check_offline_alerts(
                 &mut tx,
                 (c.id, c.environment_id, &c.hostname),
                 (kind, seen, offline_seconds),
+                None,
                 now,
                 public_url,
             )
@@ -311,14 +319,15 @@ pub async fn check_offline_alerts(
     Ok(changed)
 }
 
-type Digests = BTreeMap<(Uuid, Uuid), (String, Vec<email::Change>)>;
+pub(crate) type Digests = BTreeMap<(Uuid, Uuid), (String, Vec<email::Change>)>;
 
 /// Inserts a dashboard Notification for each recipient of the Environment who has access and wants
 /// one. Returns the email `Change` for each emailed recipient (empty without `public_url`).
-async fn notify_recipients(
+pub(crate) async fn notify_recipients(
     tx: &mut sqlx::PgConnection,
     (endpoint_id, environment_id, hostname): (Uuid, Uuid, &str),
     (kind, seen, offline_seconds): (i16, DateTime<Utc>, Option<i64>),
+    detail: Option<&str>,
     now: DateTime<Utc>,
     public_url: Option<&str>,
 ) -> sqlx::Result<Vec<(Uuid, email::Change)>> {
@@ -342,19 +351,10 @@ async fn notify_recipients(
                 email::Change {
                     endpoint_id,
                     hostname: hostname.to_string(),
+                    kind: NotificationKind::try_from(i32::from(kind)).unwrap_or_default(),
                     last_seen_at: seen,
                     offline_seconds,
-                    behind: match kind {
-                        WENT_BEHIND => Some(true),
-                        NO_LONGER_BEHIND => Some(false),
-                        _ => None,
-                    },
-                    reboot: match kind {
-                        WENT_NOT_BACK => Some(email::Reboot::NotBack),
-                        BACK_AFTER_REBOOT => Some(email::Reboot::Back),
-                        BACK_WITHOUT_REBOOTING => Some(email::Reboot::BackWithoutRebooting),
-                        _ => None,
-                    },
+                    detail: detail.map(str::to_string),
                 },
             ));
         }
@@ -363,8 +363,8 @@ async fn notify_recipients(
         }
         sqlx::query(
             "INSERT INTO notifications (id, operator_id, environment_id, hostname, kind,
-                                        last_seen_at, offline_seconds, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+                                        last_seen_at, offline_seconds, created_at, detail)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
         )
         .bind(Uuid::now_v7())
         .bind(operator_id)
@@ -374,6 +374,7 @@ async fn notify_recipients(
         .bind(seen)
         .bind(offline_seconds)
         .bind(now)
+        .bind(detail)
         .execute(&mut *tx)
         .await?;
     }
@@ -381,7 +382,7 @@ async fn notify_recipients(
 }
 
 /// Queues one digest email per (Operator, Environment); a no-op without `public_url`.
-async fn queue_digests(pool: &PgPool, digests: Digests, public_url: Option<&str>) {
+pub(crate) async fn queue_digests(pool: &PgPool, digests: Digests, public_url: Option<&str>) {
     let Some(public_url) = public_url else {
         return;
     };
@@ -498,6 +499,7 @@ pub async fn check_behind_alerts(
                 &mut tx,
                 (c.id, c.environment_id, &c.hostname),
                 n,
+                None,
                 now,
                 public_url,
             )
@@ -637,6 +639,7 @@ pub async fn check_not_back_alerts(
                 &mut tx,
                 (c.id, c.environment_id, &c.hostname),
                 n,
+                None,
                 now,
                 public_url,
             )

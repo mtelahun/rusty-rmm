@@ -11,6 +11,12 @@ const KIND_LABELS: Record<number, string> = {
   [NotificationKind.NOT_BACK_AFTER_REBOOT]: "Not back after reboot",
   [NotificationKind.BACK_AFTER_REBOOT]: "Back after reboot",
   [NotificationKind.BACK_WITHOUT_REBOOTING]: "Back without rebooting",
+  [NotificationKind.HIGH_CPU]: "High CPU",
+  [NotificationKind.CPU_BACK_TO_NORMAL]: "CPU back to normal",
+  [NotificationKind.HIGH_MEMORY]: "High memory",
+  [NotificationKind.MEMORY_BACK_TO_NORMAL]: "Memory back to normal",
+  [NotificationKind.DISK_ALMOST_FULL]: "Disk almost full",
+  [NotificationKind.DISK_BACK_TO_NORMAL]: "Disk back to normal",
 };
 
 function duration(d: Duration): string {
@@ -71,8 +77,8 @@ export function Notifications({ onSessionEnded, onChanged }: { onSessionEnded: (
             <tr>
               <th>Kind</th>
               <th>Hostname</th>
-              <th>Last seen</th>
-              <th>Duration</th>
+              <th>When</th>
+              <th>Details</th>
               <th></th>
             </tr>
           </thead>
@@ -86,9 +92,11 @@ export function Notifications({ onSessionEnded, onChanged }: { onSessionEnded: (
                   n.kind === NotificationKind.BACK_AFTER_REBOOT ||
                   n.kind === NotificationKind.BACK_WITHOUT_REBOOTING
                     ? `Update Install finished ${when(n.lastSeenAt)}`
-                    : when(n.lastSeenAt)}
+                    : n.detail
+                      ? when(n.lastSeenAt)
+                      : `Last seen ${when(n.lastSeenAt)}`}
                 </td>
-                <td>{n.offlineDuration ? `Offline for ${duration(n.offlineDuration)}` : ""}</td>
+                <td>{n.detail || (n.offlineDuration ? `Offline for ${duration(n.offlineDuration)}` : "")}</td>
                 <td>
                   {!n.readAt && (
                     <>

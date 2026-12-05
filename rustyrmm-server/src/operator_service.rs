@@ -125,9 +125,16 @@ impl OperatorService for OperatorApi {
             ));
         }
         let id = Uuid::now_v7();
-        let (created_at, offline_threshold_minutes): (DateTime<Utc>, i32) = sqlx::query_as(
+        let (created_at, offline_threshold_minutes, cpu, memory, disk): (
+            DateTime<Utc>,
+            i32,
+            i32,
+            i32,
+            i32,
+        ) = sqlx::query_as(
             "INSERT INTO environments (id, name, owner) VALUES ($1, $2, $3)
-             RETURNING created_at, offline_threshold_minutes",
+             RETURNING created_at, offline_threshold_minutes, cpu_threshold_percent,
+                       memory_threshold_percent, disk_threshold_percent",
         )
         .bind(id)
         .bind(&name)
@@ -147,6 +154,9 @@ impl OperatorService for OperatorApi {
             owner: owner.unwrap_or_default(),
             offline_threshold_minutes: offline_threshold_minutes as u32,
             alert_recipients: Vec::new(),
+            cpu_threshold_percent: cpu as u32,
+            memory_threshold_percent: memory as u32,
+            disk_threshold_percent: disk as u32,
         }))
     }
 
@@ -284,6 +294,9 @@ impl OperatorService for OperatorApi {
         let req = req.into_inner();
         let id = parse_id(&req.environment_id, "environment_id")?;
         let minutes = threshold(req.offline_threshold_minutes)?;
+        let cpu = req.cpu_threshold_percent.map(percent).transpose()?;
+        let memory = req.memory_threshold_percent.map(percent).transpose()?;
+        let disk = req.disk_threshold_percent.map(percent).transpose()?;
         for r in &req.alert_recipients {
             if !r.dashboard && !r.email {
                 return Err(Status::invalid_argument(format!(
@@ -298,14 +311,22 @@ impl OperatorService for OperatorApi {
             }
         }
         let mut tx = self.pool.begin().await.map_err(internal)?;
-        let found =
-            sqlx::query("UPDATE environments SET offline_threshold_minutes = $2 WHERE id = $1")
-                .bind(id)
-                .bind(minutes)
-                .execute(&mut *tx)
-                .await
-                .map_err(internal)?
-                .rows_affected();
+        let found = sqlx::query(
+            "UPDATE environments SET offline_threshold_minutes = $2,
+                    cpu_threshold_percent = coalesce($3, cpu_threshold_percent),
+                    memory_threshold_percent = coalesce($4, memory_threshold_percent),
+                    disk_threshold_percent = coalesce($5, disk_threshold_percent)
+                 WHERE id = $1",
+        )
+        .bind(id)
+        .bind(minutes)
+        .bind(cpu)
+        .bind(memory)
+        .bind(disk)
+        .execute(&mut *tx)
+        .await
+        .map_err(internal)?
+        .rows_affected();
         if found == 0 {
             return Err(Status::not_found("no such Environment"));
         }
@@ -605,7 +626,7 @@ impl OperatorService for OperatorApi {
         // Newest first: ids are UUIDv7, so the token is an upper bound.
         let rows: Vec<NotificationRow> = sqlx::query_as(
             "SELECT id, hostname, environment_id, kind, last_seen_at, offline_seconds, created_at,
-                    read_at
+                    read_at, detail
              FROM notifications
              WHERE operator_id = $1 AND ($2::uuid IS NULL OR id < $2)
                AND ($4 OR environment_id IN
@@ -633,6 +654,7 @@ impl OperatorService for OperatorApi {
                         offline_seconds,
                         created_at,
                         read_at,
+                        detail,
                     )| {
                         Notification {
                             id: id.to_string(),
@@ -644,6 +666,7 @@ impl OperatorService for OperatorApi {
                                 .map(|seconds| prost_types::Duration { seconds, nanos: 0 }),
                             created_at: Some(ts(created_at)),
                             read_at: read_at.map(ts),
+                            detail: detail.unwrap_or_default(),
                         }
                     },
                 )
@@ -1545,7 +1568,8 @@ const ENVIRONMENT_SELECT: &str =
               WHERE r.environment_id = e.id ORDER BY o.username),
         ARRAY(SELECT r.email FROM environment_alert_recipients r
               JOIN operators o ON o.id = r.operator_id
-              WHERE r.environment_id = e.id ORDER BY o.username)
+              WHERE r.environment_id = e.id ORDER BY o.username),
+        ARRAY[e.cpu_threshold_percent, e.memory_threshold_percent, e.disk_threshold_percent]
      FROM environments e";
 type EnvironmentRow = (
     Uuid,
@@ -1556,17 +1580,22 @@ type EnvironmentRow = (
     Vec<String>,
     Vec<bool>,
     Vec<bool>,
+    Vec<i32>,
 );
 
 fn environment(
-    (id, name, created_at, owner, minutes, usernames, dashboards, emails): EnvironmentRow,
+    (id, name, created_at, owner, minutes, usernames, dashboards, emails, percents): EnvironmentRow,
 ) -> Environment {
+    let percent = |i: usize| percents.get(i).copied().unwrap_or(0) as u32;
     Environment {
         id: id.to_string(),
         name,
         created_at: Some(ts(created_at)),
         owner: owner.unwrap_or_default(),
         offline_threshold_minutes: minutes as u32,
+        cpu_threshold_percent: percent(0),
+        memory_threshold_percent: percent(1),
+        disk_threshold_percent: percent(2),
         alert_recipients: usernames
             .into_iter()
             .zip(dashboards)
@@ -1681,6 +1710,17 @@ async fn load_update_policy<'e>(
 }
 
 /// An offline threshold is 5 minutes to 30 days.
+/// A resource Alert threshold: 50..=99 percent, or 0 for off.
+fn percent(p: u32) -> Result<i32, Status> {
+    if p == 0 || (50..=99).contains(&p) {
+        Ok(p as i32)
+    } else {
+        Err(Status::invalid_argument(
+            "resource thresholds must be 50 to 99 percent, or 0 for off",
+        ))
+    }
+}
+
 fn threshold(minutes: u32) -> Result<i32, Status> {
     if (5..=43_200).contains(&minutes) {
         Ok(minutes as i32)
@@ -1696,7 +1736,8 @@ const ALERT_SELECT: &str = "SELECT a.id, a.endpoint_id, e.hostname, e.environmen
         (SELECT i.inventory FROM inventories i WHERE i.endpoint_id = e.id
          ORDER BY i.received_at DESC, i.id DESC LIMIT 1),
         a.severity, a.kind, a.last_seen_at, a.opened_at, a.resolved_at, a.snoozed_until,
-        (SELECT x.text FROM alert_actions x WHERE x.alert_id = a.id ORDER BY x.id DESC LIMIT 1)
+        (SELECT x.text FROM alert_actions x WHERE x.alert_id = a.id ORDER BY x.id DESC LIMIT 1),
+        a.detail
      FROM alerts a
      JOIN endpoints e ON e.id = a.endpoint_id
      JOIN environments env ON env.id = e.environment_id";
@@ -1724,6 +1765,7 @@ type AlertRow = (
     Option<DateTime<Utc>>,
     Option<DateTime<Utc>>,
     Option<String>,
+    Option<String>,
 );
 
 fn alert(
@@ -1741,6 +1783,7 @@ fn alert(
         resolved_at,
         snoozed_until,
         last_action,
+        detail,
     ): AlertRow,
 ) -> Alert {
     Alert {
@@ -1753,6 +1796,9 @@ fn alert(
             3 => format!(
                 "{hostname} has not come back since its reboot, and did not return within 30 minutes."
             ),
+            4 => format!("{hostname} has high CPU: {}.", detail.unwrap_or_default()),
+            5 => format!("{hostname} has high memory use: {}.", detail.unwrap_or_default()),
+            6 => format!("{hostname} is almost out of disk space: {}.", detail.unwrap_or_default()),
             _ => format!(
                 "{hostname} has been offline since {}",
                 last_seen_at.format("%Y-%m-%d %H:%M UTC")
@@ -1783,6 +1829,7 @@ type NotificationRow = (
     Option<i64>,
     DateTime<Utc>,
     Option<DateTime<Utc>>,
+    Option<String>,
 );
 
 /// Endpoint columns, its alert settings and latest Inventory (encoded), if any.
@@ -2575,6 +2622,7 @@ mod tests {
                 None,
                 None,
                 None,
+                Some("CPU averaged 97% over 15 minutes".into()),
             );
             alert(row).message
         };
@@ -2590,6 +2638,7 @@ mod tests {
             msg(3),
             "h has not come back since its reboot, and did not return within 30 minutes."
         );
+        assert_eq!(msg(4), "h has high CPU: CPU averaged 97% over 15 minutes.");
     }
 
     const PASSWORD: &str = "correct horse battery";
@@ -2993,6 +3042,7 @@ mod tests {
                         dashboard,
                         email,
                     }],
+                    ..Default::default()
                 },
                 &token,
             )
@@ -4682,10 +4732,60 @@ mod tests {
                             email: false,
                         })
                         .collect(),
+                    ..Default::default()
                 },
                 token,
             )
         };
+
+        // Resource thresholds: 50 to 99 percent or 0 (off); absent keeps the current value.
+        let created = client
+            .list_environments(authed(ListEnvironmentsRequest::default(), &admin))
+            .await
+            .unwrap()
+            .into_inner()
+            .environments;
+        assert_eq!(
+            (
+                created[0].cpu_threshold_percent,
+                created[0].memory_threshold_percent,
+                created[0].disk_threshold_percent
+            ),
+            (90, 90, 90)
+        );
+        for bad in [1, 49, 100] {
+            let mut req = env_settings(&admin, 15, &[]);
+            req.get_mut().disk_threshold_percent = Some(bad);
+            assert_eq!(
+                code(client.set_environment_alert_settings(req).await),
+                tonic::Code::InvalidArgument
+            );
+        }
+        let mut req = env_settings(&admin, 15, &[]);
+        req.get_mut().cpu_threshold_percent = Some(0);
+        req.get_mut().disk_threshold_percent = Some(80);
+        let set = client
+            .set_environment_alert_settings(req)
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            (
+                set.cpu_threshold_percent,
+                set.memory_threshold_percent,
+                set.disk_threshold_percent
+            ),
+            (0, 90, 80)
+        );
+        let set = client
+            .set_environment_alert_settings(env_settings(&admin, 15, &[]))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            (set.cpu_threshold_percent, set.disk_threshold_percent),
+            (0, 80)
+        );
 
         // Thresholds: 5 and 43200 minutes are the limits.
         for minutes in [4, 43_201] {
