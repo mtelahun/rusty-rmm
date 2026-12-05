@@ -26,6 +26,7 @@ Get information about the Endpoint:
 - Agent updates from the Server - an Admin puts Agent release binaries in the Server's Agent releases folder (`<version>/<target>/rustyrmm-agent`); an Operator updates one Endpoint's Agent or every Online Agent of an Environment (`rustyrmm agent update`, or the Agent section of the Endpoint page). The Agent downloads it over its mTLS port, checks size, SHA-256 and `--version`, swaps it in (keeping the old binary) and restarts its service; the update succeeds when it reconnects on the new version, fails on the Agent's error or after 30 minutes. History with `rustyrmm agent updates`
 
 ## Installed Software
+- the last software list an Agent reported - name, version, publisher, architecture; `rustyrmm endpoint software <endpoint> [--name <text>]`
 
 ## Monitoring
 real-time monitoring:
@@ -33,3 +34,4 @@ real-time monitoring:
 - Memory usage
 - Network usage
 - process list - PID, name, PPID, state, memory usage, cpu usage, disk usage, net usage, command line
+- Alerts and Notifications from the CLI - `rustyrmm alert list|resolve|snooze|note` and `rustyrmm notification list|read [--all]`
