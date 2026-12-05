@@ -495,15 +495,43 @@ enum TokenCmd {
     },
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum TagAction {
+    Add,
+    Rm,
+}
+
 #[derive(Subcommand)]
 enum EndpointCmd {
     List {
         /// Only this Environment (name or id).
         #[arg(long)]
         env: Option<String>,
+        /// Only hostnames containing this (any case).
+        #[arg(long)]
+        search: Option<String>,
+        /// Only Online Endpoints.
+        #[arg(long, conflicts_with = "offline")]
+        online: bool,
+        /// Only Offline Endpoints.
+        #[arg(long)]
+        offline: bool,
+        /// Only this OS family (linux, windows, macos).
+        #[arg(long)]
+        os: Option<String>,
+        /// Only Endpoints with this Tag.
+        #[arg(long)]
+        tag: Option<String>,
     },
     Show {
         endpoint: String,
+    },
+    /// Add or remove a Tag.
+    Tag {
+        endpoint: String,
+        #[arg(value_enum)]
+        action: TagAction,
+        tag: String,
     },
     Revoke {
         endpoint: String,
@@ -952,7 +980,14 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Cmd::Endpoint { command } => {
             let mut api = Api::from_saved().await?;
             match command {
-                EndpointCmd::List { env } => {
+                EndpointCmd::List {
+                    env,
+                    search,
+                    online,
+                    offline,
+                    os,
+                    tag,
+                } => {
                     let environment_id = match env {
                         Some(e) => Some(environment_id(&mut api, &e).await?),
                         None => None,
@@ -966,7 +1001,15 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                         "revoked",
                         "compliance",
                     ]);
-                    for e in endpoints(&mut api, environment_id).await? {
+                    let filter = ListEndpointsRequest {
+                        environment_id,
+                        hostname_contains: search,
+                        online: (online || offline).then_some(online),
+                        os_family: os,
+                        tag,
+                        ..Default::default()
+                    };
+                    for e in endpoints(&mut api, filter).await? {
                         let compliance = compliance_state(&e);
                         let os = e
                             .inventory
@@ -989,6 +1032,32 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 EndpointCmd::Show { endpoint } => {
                     let e = endpoint_by_ref(&mut api, &endpoint).await?;
                     println!("{}", details(&endpoint_fields(e), json));
+                }
+                EndpointCmd::Tag {
+                    endpoint,
+                    action,
+                    tag,
+                } => {
+                    let endpoint_id = endpoint_by_ref(&mut api, &endpoint).await?.id;
+                    let e = match action {
+                        TagAction::Add => {
+                            api.client
+                                .add_endpoint_tag(
+                                    api.req(AddEndpointTagRequest { endpoint_id, tag }),
+                                )
+                                .await
+                        }
+                        TagAction::Rm => {
+                            api.client
+                                .remove_endpoint_tag(
+                                    api.req(RemoveEndpointTagRequest { endpoint_id, tag }),
+                                )
+                                .await
+                        }
+                    }
+                    .map_err(status)?
+                    .into_inner();
+                    println!("tags: {}", e.tags.join(", "));
                 }
                 EndpointCmd::Revoke { endpoint } => {
                     let id = endpoint_by_ref(&mut api, &endpoint).await?.id;
@@ -2065,14 +2134,13 @@ async fn environment_id(api: &mut Api, name_or_id: &str) -> anyhow::Result<Strin
         .ok_or_else(|| anyhow::anyhow!("no Environment named {name_or_id:?}"))
 }
 
-async fn endpoints(api: &mut Api, environment_id: Option<String>) -> anyhow::Result<Vec<Endpoint>> {
+async fn endpoints(api: &mut Api, filter: ListEndpointsRequest) -> anyhow::Result<Vec<Endpoint>> {
     let mut all = Vec::new();
     let mut page_token = String::new();
     loop {
         let req = api.req(ListEndpointsRequest {
-            environment_id: environment_id.clone(),
-            page_size: 0,
             page_token,
+            ..filter.clone()
         });
         let r = api
             .client
@@ -2101,7 +2169,7 @@ async fn endpoint_by_ref(api: &mut Api, id_or_hostname: &str) -> anyhow::Result<
             .map_err(status)?
             .into_inner());
     }
-    let mut matches: Vec<Endpoint> = endpoints(api, None)
+    let mut matches: Vec<Endpoint> = endpoints(api, ListEndpointsRequest::default())
         .await?
         .into_iter()
         .filter(|e| e.hostname == id_or_hostname)
@@ -2210,6 +2278,7 @@ fn endpoint_fields(e: Endpoint) -> Vec<(&'static str, String)> {
         ("id", e.id),
         ("online", yes_no(e.online)),
         ("revoked", yes_no(e.revoked)),
+        ("tags", e.tags.join(", ")),
         ("last seen", time(e.last_seen_at.as_ref())),
         ("paired", time(e.paired_at.as_ref())),
         ("os", format!("{} ({})", os.name, os.family)),
@@ -2622,6 +2691,17 @@ mod tests {
         assert!(text.contains("openssl: held"), "{text}");
         assert!(text.contains("curl: blocked by hold"), "{text}");
         assert!(text.contains("openssl, kb5034441"), "{text}");
+    }
+
+    #[test]
+    fn endpoint_list_filters_and_tag_command() {
+        assert!(parse(&["endpoint", "list", "--online", "--offline"]).is_err());
+        assert!(
+            parse(&["endpoint", "list", "--search", "x", "--os", "linux", "--tag", "db"]).is_ok()
+        );
+        assert!(parse(&["endpoint", "tag", "web-01", "add", "db"]).is_ok());
+        assert!(parse(&["endpoint", "tag", "web-01", "rm", "db"]).is_ok());
+        assert!(parse(&["endpoint", "tag", "web-01", "x", "db"]).is_err());
     }
 
     #[test]

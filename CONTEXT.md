@@ -106,6 +106,10 @@ _Avoid_: Upgrade, self-update (as the general term)
 A record that an Operator (or the Update Policy sweep, as `policy`) successfully did something that changes an Environment or its Endpoints: run a Command, request an Update Install or an Agent update, add or remove a Hold, create or revoke a Pairing Token, Revoke or delete an Endpoint. It names the actor, the action, the Environment and the target, and keeps the details. Failed calls leave none. Entries are kept for a year, and Operators see only those of their own Environments.
 _Avoid_: Audit trail, activity log, history
 
+**Tag**:
+A free-text label on an Endpoint, such as `db` or `kiosk`, for finding Endpoints; it changes nothing else. At most 32 characters (control, bidi and zero-width characters are refused) and at most 20 per Endpoint. Case-sensitive, kept as typed after trimming. Any Operator with access to the Endpoint's Environment can add or remove one.
+_Avoid_: Label, group
+
 **Hold**:
 A rule that stops RustyRMM installing matching Updates on an Environment's Endpoints or on one Endpoint, until it is removed or expires. An Update Install the Server requests skips the held Updates (each ends _held_) and the Updates that would pull in a held package (each ends _blocked by hold_); neither is a failure. An Endpoint whose Agent is too old to honour Holds is refused an Update Install while a Hold matches. An Operator can still install a held Update by name.
 _Avoid_: Exclusion, deferral, pin

@@ -69,7 +69,7 @@ fn has_kb(key: &str, kb: &str) -> bool {
 
 /// Control characters, line/paragraph separators, and default-ignorable
 /// formatting characters (bidi, zero-width, variation selectors, fillers, tags).
-fn is_invisible(c: char) -> bool {
+pub(crate) fn is_invisible(c: char) -> bool {
     c.is_control()
         || matches!(c, '\u{AD}' | '\u{34F}' | '\u{61C}' | '\u{115F}'..='\u{1160}' | '\u{17B4}'..='\u{17B5}' | '\u{180B}'..='\u{180F}' | '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{3164}' | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}' | '\u{FFA0}' | '\u{E0000}'..='\u{E0FFF}')
 }
@@ -120,9 +120,41 @@ pub fn validate(
     Ok((pattern, note.to_owned()))
 }
 
+/// The trimmed Endpoint Tag, or why it is refused.
+pub fn validate_tag(tag: &str) -> Result<String, &'static str> {
+    let tag = tag.trim();
+    if tag.is_empty() {
+        return Err("tag must not be empty");
+    }
+    if tag.chars().any(is_invisible) {
+        return Err("tag must not contain control or invisible formatting characters");
+    }
+    if tag.chars().count() > 32 {
+        return Err("tag must be at most 32 characters");
+    }
+    Ok(tag.to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tag_validation() {
+        assert_eq!(validate_tag("  db "), Ok("db".into()));
+        assert_eq!(validate_tag("kiosk"), Ok("kiosk".into()));
+        assert_eq!(validate_tag("Zürich café"), Ok("Zürich café".into()));
+        assert!(validate_tag(&"é".repeat(32)).is_ok());
+        for bad in ["", "   ", &"a".repeat(33)] {
+            assert!(validate_tag(bad).is_err(), "{bad:?}");
+        }
+        for c in [
+            '\n', '\t', '\0', '\u{202E}', '\u{2066}', '\u{200B}', '\u{200D}', '\u{FEFF}',
+        ] {
+            assert!(validate_tag(&c.to_string()).is_err(), "{c:?}");
+            assert!(validate_tag(&format!("a{c}b")).is_err(), "mid {c:?}");
+        }
+    }
 
     fn hold(os: HoldOs, m: &str, endpoint: bool, created: i64) -> Hold {
         Hold {
