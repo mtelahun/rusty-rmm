@@ -35,6 +35,7 @@ real-time monitoring:
 - Network usage
 - process list - PID, name, PPID, state, memory usage, cpu usage, disk usage, net usage, command line
 - Alerts and Notifications from the CLI - `rustyrmm alert list|resolve|snooze|note` and `rustyrmm notification list|read [--all]`
+- Audit log of Operator actions - one Audit entry per successful Command, Update Install, Agent update, Hold, Pairing Token, Revoke and delete (actor, action, Environment, target, details; scripts cut at 1,024 characters; no secrets), kept a year; `rustyrmm audit list [--env <name or id>]` shows the latest 50, Operators see only their own Environments' entries
 
 ## Security
 

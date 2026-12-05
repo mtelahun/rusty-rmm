@@ -13,6 +13,7 @@ use serde_json::json;
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::audit;
 use crate::holds::matching_hold;
 use crate::operator_service::holds_for;
 use crate::sessions::Sessions;
@@ -94,15 +95,40 @@ pub async fn request(
 
     let id = Uuid::now_v7();
     let Some(outbound) = sessions.sender(new.endpoint_id) else {
-        insert(pool, id, &new, &held, UpdateInstallStatus::SkippedOffline).await?;
+        insert(
+            pool,
+            id,
+            environment_id,
+            &new,
+            &held,
+            UpdateInstallStatus::SkippedOffline,
+        )
+        .await?;
         return Ok((id, UpdateInstallStatus::SkippedOffline));
     };
     // The partial unique index decides "busy", so two concurrent requests cannot both pass.
     // Stored before sending so a fast "started" or outcome always finds its row.
-    match insert(pool, id, &new, &held, UpdateInstallStatus::Requested).await {
+    match insert(
+        pool,
+        id,
+        environment_id,
+        &new,
+        &held,
+        UpdateInstallStatus::Requested,
+    )
+    .await
+    {
         Ok(()) => {}
         Err(sqlx::Error::Database(db)) if db.is_unique_violation() => {
-            insert(pool, id, &new, &held, UpdateInstallStatus::RejectedBusy).await?;
+            insert(
+                pool,
+                id,
+                environment_id,
+                &new,
+                &held,
+                UpdateInstallStatus::RejectedBusy,
+            )
+            .await?;
             return Ok((id, UpdateInstallStatus::RejectedBusy));
         }
         Err(e) => return Err(e.into()),
@@ -120,23 +146,37 @@ pub async fn request(
     };
     if outbound.send(Ok(message)).await.is_err() {
         // The Session closed between lookup and send: it never reached the Agent.
-        set_status(pool, id, UpdateInstallStatus::SkippedOffline).await?;
+        let mut tx = pool.begin().await?;
+        set_status(&mut *tx, id, UpdateInstallStatus::SkippedOffline).await?;
+        sqlx::query(
+            "UPDATE audit_log SET detail = jsonb_set(detail, '{status}', $2)
+             WHERE detail->>'update_install_id' = $1",
+        )
+        .bind(id.to_string())
+        .bind(json!(UpdateInstallStatus::SkippedOffline.as_str_name()))
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
         return Ok((id, UpdateInstallStatus::SkippedOffline));
     }
     Ok((id, UpdateInstallStatus::Requested))
 }
 
+/// Stores the record and its audit entry in one transaction.
 async fn insert(
     pool: &PgPool,
     id: Uuid,
+    environment_id: Uuid,
     new: &NewUpdateInstall,
     held: &[String],
     status: UpdateInstallStatus,
 ) -> sqlx::Result<()> {
-    sqlx::query(
+    let mut tx = pool.begin().await?;
+    let hostname: String = sqlx::query_scalar(
         "INSERT INTO update_installs (id, endpoint_id, endpoint_hostname, operator_username,
                                      selection, reboot, status, held)
-         SELECT $1, id, hostname, $2, $3, $4, $5, $7 FROM endpoints WHERE id = $6",
+         SELECT $1, id, hostname, $2, $3, $4, $5, $7 FROM endpoints WHERE id = $6
+         RETURNING endpoint_hostname",
     )
     .bind(id)
     .bind(&new.operator_username)
@@ -145,16 +185,37 @@ async fn insert(
     .bind(status as i16)
     .bind(new.endpoint_id)
     .bind(held)
-    .execute(pool)
+    .fetch_one(&mut *tx)
     .await?;
-    Ok(())
+    audit::record(
+        &mut *tx,
+        audit::Entry {
+            actor: &new.operator_username,
+            action: audit::INSTALL_UPDATES,
+            environment_id: Some(environment_id),
+            target_id: Some(new.endpoint_id),
+            target_name: &hostname,
+            detail: json!({
+                "update_install_id": id.to_string(),
+                "selection": new.selection.as_str_name(),
+                "reboot": new.reboot.as_str_name(),
+                "status": status.as_str_name(),
+            }),
+        },
+    )
+    .await?;
+    tx.commit().await
 }
 
-async fn set_status(pool: &PgPool, id: Uuid, status: UpdateInstallStatus) -> sqlx::Result<()> {
+async fn set_status(
+    db: impl sqlx::PgExecutor<'_>,
+    id: Uuid,
+    status: UpdateInstallStatus,
+) -> sqlx::Result<()> {
     sqlx::query("UPDATE update_installs SET status = $2 WHERE id = $1")
         .bind(id)
         .bind(status as i16)
-        .execute(pool)
+        .execute(db)
         .await?;
     Ok(())
 }
@@ -593,5 +654,62 @@ mod tests {
         let (id, _) = rebooting_outcome(&pool, ep, None).await;
         assert_eq!(reboot_state(&pool, id).await, rebooting);
         assert!(!deferred(&pool, id).await);
+    }
+
+    #[sqlx::test]
+    async fn audit_entry_follows_the_install_and_names_the_requester(pool: PgPool) {
+        let (env, ep) = endpoint(&pool).await;
+        let sessions = Sessions::default();
+        let rows = || async {
+            sqlx::query_as::<_, (String, Option<Uuid>, serde_json::Value)>(
+                "SELECT actor, environment_id, detail FROM audit_log ORDER BY id",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+        };
+
+        // Offline: skipped, still one entry.
+        request(&pool, &sessions, new(ep, UpdateSelection::All))
+            .await
+            .unwrap();
+        let (_rx, _reg) = online(&sessions, ep, 2);
+        // Requested, then busy-rejected: one entry each, and the failed insert leaves none.
+        let mut policy = new(ep, UpdateSelection::Security);
+        policy.operator_username = "policy".into();
+        request(&pool, &sessions, policy).await.unwrap();
+        request(&pool, &sessions, new(ep, UpdateSelection::All))
+            .await
+            .unwrap();
+        let rows = rows().await;
+        let seen: Vec<_> = rows
+            .iter()
+            .map(|r| (r.0.as_str(), r.2["status"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("alice", "UPDATE_INSTALL_STATUS_SKIPPED_OFFLINE"),
+                ("policy", "UPDATE_INSTALL_STATUS_REQUESTED"),
+                ("alice", "UPDATE_INSTALL_STATUS_REJECTED_BUSY")
+            ]
+        );
+        assert!(rows.iter().all(|r| r.1 == Some(env)));
+        assert_eq!(rows[1].2["selection"], "UPDATE_SELECTION_SECURITY");
+
+        // Unsupported Endpoints write none.
+        let before = rows.len();
+        assert!(
+            request(&pool, &sessions, new(Uuid::now_v7(), UpdateSelection::All))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM audit_log")
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            before as i64
+        );
     }
 }
