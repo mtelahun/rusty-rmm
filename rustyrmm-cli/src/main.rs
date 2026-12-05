@@ -14,7 +14,8 @@ use tonic::Status;
 
 use output::{
     alert_details, bytes, details, parse_duration, parse_until, render_alerts,
-    render_notifications, render_software, render_updates, safe, time, Table,
+    render_notifications, render_software, render_software_matches, render_updates, safe, time,
+    Table,
 };
 use session::{connect, server_url, Api, Saved};
 
@@ -124,6 +125,11 @@ enum Cmd {
         #[command(subcommand)]
         command: AlertCmd,
     },
+    /// Search installed software across Endpoints.
+    Software {
+        #[command(subcommand)]
+        command: SoftwareCmd,
+    },
     /// Notifications: list and mark as read.
     Notification {
         #[command(subcommand)]
@@ -170,6 +176,20 @@ enum AlertCmd {
     Snooze { id: String },
     /// Add a note (one line, up to 200 characters) to an Alert.
     Note { id: String, text: String },
+}
+
+#[derive(Subcommand)]
+enum SoftwareCmd {
+    /// Find Endpoints with software whose name contains this (any case).
+    Search {
+        name: String,
+        /// Only this exact version.
+        #[arg(long)]
+        version: Option<String>,
+        /// Only this Environment (name or id).
+        #[arg(long)]
+        environment: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1217,6 +1237,43 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     println!("{}", alert_details(&a, now, json));
                 }
             }
+        }
+        Cmd::Software {
+            command:
+                SoftwareCmd::Search {
+                    name,
+                    version,
+                    environment,
+                },
+        } => {
+            let mut api = Api::from_saved().await?;
+            let environment = match environment {
+                Some(e) => environment_id(&mut api, &e).await?,
+                None => String::new(),
+            };
+            let mut all = Vec::new();
+            let mut page_token = String::new();
+            loop {
+                let req = api.req(SearchInstalledSoftwareRequest {
+                    name: name.clone(),
+                    version: version.clone().unwrap_or_default(),
+                    environment: environment.clone(),
+                    page_size: 0,
+                    page_token,
+                });
+                let r = api
+                    .client
+                    .search_installed_software(req)
+                    .await
+                    .map_err(access)?
+                    .into_inner();
+                all.extend(r.matches);
+                if r.next_page_token.is_empty() {
+                    break;
+                }
+                page_token = r.next_page_token;
+            }
+            println!("{}", render_software_matches(&all, json));
         }
         Cmd::Audit {
             command: AuditCmd::List { env },
@@ -2559,6 +2616,18 @@ mod tests {
         assert!(parse(&["notification", "read", "--all"]).is_ok());
         assert!(parse(&["endpoint", "software", "host", "--name", "Fire"]).is_ok());
         assert!(parse(&["--json", "endpoint", "software", "host"]).is_ok());
+        assert!(parse(&["software", "search", "ssl"]).is_ok());
+        assert!(parse(&[
+            "software",
+            "search",
+            "ssl",
+            "--version",
+            "3.0",
+            "--environment",
+            "lab"
+        ])
+        .is_ok());
+        assert!(parse(&["software", "search"]).is_err());
     }
 
     #[test]

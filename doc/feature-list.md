@@ -28,6 +28,7 @@ Get information about the Endpoint:
 
 ## Installed Software
 - the last software list an Agent reported - name, version, publisher, architecture; `rustyrmm endpoint software <endpoint> [--name <text>]`
+- search across Endpoints - which Endpoints have a package whose name contains some text (any case; `%`, `_` and `\` match literally), optionally at one exact version or in one Environment; Administrators search every Environment, other Operators only their own, and an Environment they cannot reach is reported as not found; results are paged and ordered by name, version and Endpoint; `rustyrmm software search <name> [--version <v>] [--environment <env>]`
 
 ## Monitoring
 real-time monitoring:
