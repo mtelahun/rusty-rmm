@@ -100,6 +100,7 @@ async fn start(pool: PgPool) -> Rig {
         ca_fingerprint: ca.fingerprint_sha256(),
         email_enabled: false,
         releases,
+        login_limiter: Default::default(),
     };
     tokio::spawn(operator_service::serve(
         api,

@@ -151,6 +151,7 @@ async fn main() -> anyhow::Result<()> {
                 ca_fingerprint: ca.fingerprint_sha256(),
                 email_enabled,
                 releases: releases.clone(),
+                login_limiter: Default::default(),
             };
             let operator_tls = operator_service::tls_config(
                 &std::fs::read_to_string(&operator_cert)?,
