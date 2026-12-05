@@ -82,23 +82,38 @@ enum Cmd {
         endpoint: Option<String>,
         /// Run on the Online Endpoints of this Environment (name or id). Offline and Revoked
         /// Endpoints are skipped, never queued.
-        #[arg(long, conflicts_with = "endpoint", requires = "interpreter")]
+        #[arg(long, conflicts_with = "endpoint")]
         environment: Option<String>,
         /// With --environment, only these Endpoints (id or hostname); repeatable.
         #[arg(long = "endpoint", requires = "environment")]
         endpoints: Vec<String>,
-        /// Defaults to powershell on Windows Endpoints, sh elsewhere; required with --environment.
-        #[arg(long, value_enum)]
+        /// Defaults to powershell on Windows Endpoints, sh elsewhere; required with --environment
+        /// unless --script is given.
+        #[arg(long, value_enum, conflicts_with = "saved")]
         interpreter: Option<Shell>,
         /// The script to run.
-        #[arg(short = 'c', conflicts_with = "file", required_unless_present = "file")]
+        #[arg(
+            short = 'c',
+            conflicts_with_all = ["file", "saved"],
+            required_unless_present_any = ["file", "saved"]
+        )]
         script: Option<String>,
         /// Read the script from a file.
-        #[arg(short = 'f')]
+        #[arg(short = 'f', conflicts_with = "saved")]
         file: Option<std::path::PathBuf>,
-        /// Seconds before the Agent kills it (default 300, max 3600).
+        /// Run the saved Script of this name instead (see `script list`).
+        #[arg(long = "script", value_name = "NAME")]
+        saved: Option<String>,
+        /// Seconds before the Agent kills it (default 300, max 3600); with --script, overrides
+        /// the Script's own timeout.
         #[arg(long, default_value_t = 0)]
         timeout: u32,
+    },
+    /// Saved Scripts. Anyone signed in can read them, so they must not contain secrets; only
+    /// Admins can add or remove them.
+    Script {
+        #[command(subcommand)]
+        command: ScriptCmd,
     },
     /// Commands that were run.
     Command {
@@ -328,6 +343,32 @@ enum EnvCmd {
         #[command(subcommand)]
         command: WebhookCmd,
     },
+}
+
+#[derive(Subcommand)]
+enum ScriptCmd {
+    /// List the saved Scripts.
+    List,
+    /// Add or replace a saved Script (Admins only). Every Operator can read Scripts: no secrets.
+    Add {
+        /// Script name (at most 64 characters); an existing name is updated, its name never changes.
+        name: String,
+        #[arg(long, value_enum)]
+        interpreter: Shell,
+        /// The script body.
+        #[arg(short = 'c', conflicts_with = "file", required_unless_present = "file")]
+        script: Option<String>,
+        /// Read the body from a file.
+        #[arg(short = 'f')]
+        file: Option<std::path::PathBuf>,
+        /// Seconds before the Agent kills it (default 300, max 3600).
+        #[arg(long, default_value_t = 0)]
+        timeout: u32,
+    },
+    /// Show a Script's settings and body.
+    Show { name: String },
+    /// Remove a Script (Admins only); Commands already run from it are kept.
+    Rm { name: String },
 }
 
 #[derive(Subcommand)]
@@ -767,12 +808,30 @@ enum AdminCmd {
     Remove { username: String },
 }
 
+fn interpreter_text(i: i32) -> String {
+    Interpreter::try_from(i)
+        .map_or("?", |i| i.as_str_name())
+        .trim_start_matches("INTERPRETER_")
+        .to_lowercase()
+}
+
 #[derive(Clone, Copy, ValueEnum)]
 enum Shell {
     Sh,
     Bash,
     Powershell,
     Cmd,
+}
+
+impl From<Shell> for Interpreter {
+    fn from(s: Shell) -> Self {
+        match s {
+            Shell::Sh => Interpreter::Sh,
+            Shell::Bash => Interpreter::Bash,
+            Shell::Powershell => Interpreter::Powershell,
+            Shell::Cmd => Interpreter::Cmd,
+        }
+    }
 }
 
 #[tokio::main]
@@ -1573,27 +1632,26 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             interpreter,
             script,
             file,
+            saved,
             timeout,
         } => {
             let mut api = Api::from_saved().await?;
             let script = match (script, file) {
                 (Some(s), _) => s,
                 (None, Some(f)) => std::fs::read_to_string(f)?,
-                (None, None) => unreachable!("clap requires -c or -f"),
+                (None, None) => String::new(), // clap requires -c, -f or --script
             };
+            let script_name = saved.unwrap_or_default();
             if let Some(environment) = environment {
                 let environment_id = environment_id(&mut api, &environment).await?;
                 let mut endpoint_ids = Vec::new();
                 for e in &endpoints {
                     endpoint_ids.push(endpoint_by_ref(&mut api, e).await?.id);
                 }
-                let interpreter = match interpreter {
-                    Some(Shell::Sh) => Interpreter::Sh,
-                    Some(Shell::Bash) => Interpreter::Bash,
-                    Some(Shell::Powershell) => Interpreter::Powershell,
-                    Some(Shell::Cmd) => Interpreter::Cmd,
-                    None => unreachable!("clap requires --interpreter with --environment"),
-                };
+                if interpreter.is_none() && script_name.is_empty() {
+                    anyhow::bail!("--environment needs --interpreter or --script");
+                }
+                let interpreter = interpreter.map_or(Interpreter::Unspecified, Interpreter::from);
                 let r = api
                     .client
                     .run_command_batch(api.req(RunCommandBatchRequest {
@@ -1602,6 +1660,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                         interpreter: interpreter as i32,
                         script,
                         timeout_seconds: timeout,
+                        script_name,
                     }))
                     .await
                     .map_err(status)?
@@ -1637,10 +1696,8 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 .and_then(|i| i.os.as_ref())
                 .is_some_and(|o| o.family == "windows");
             let interpreter = match interpreter {
-                Some(Shell::Sh) => Interpreter::Sh,
-                Some(Shell::Bash) => Interpreter::Bash,
-                Some(Shell::Powershell) => Interpreter::Powershell,
-                Some(Shell::Cmd) => Interpreter::Cmd,
+                Some(s) => s.into(),
+                None if !script_name.is_empty() => Interpreter::Unspecified,
                 None if windows => Interpreter::Powershell,
                 None => Interpreter::Sh,
             };
@@ -1649,6 +1706,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 interpreter: interpreter as i32,
                 script,
                 timeout_seconds: timeout,
+                script_name,
             });
             let id = api
                 .client
@@ -1658,6 +1716,93 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 .into_inner()
                 .command_id;
             return wait_for(&mut api, id, json).await;
+        }
+        Cmd::Script { command } => {
+            let mut api = Api::from_saved().await?;
+            match command {
+                ScriptCmd::List => {
+                    let r = api
+                        .client
+                        .list_scripts(api.req(ListScriptsRequest {}))
+                        .await
+                        .map_err(status)?
+                        .into_inner();
+                    let mut t = Table::new(&["name", "interpreter", "timeout", "updated"]);
+                    for s in r.scripts {
+                        t.row(vec![
+                            s.name,
+                            interpreter_text(s.interpreter),
+                            s.timeout_seconds.to_string(),
+                            time(s.updated_at.as_ref()),
+                        ]);
+                    }
+                    println!("{}", t.render(json));
+                }
+                ScriptCmd::Add {
+                    name,
+                    interpreter,
+                    script,
+                    file,
+                    timeout,
+                } => {
+                    let body = match (script, file) {
+                        (Some(s), _) => s,
+                        (None, Some(f)) => std::fs::read_to_string(f)?,
+                        (None, None) => unreachable!("clap requires -c or -f"),
+                    };
+                    let req = ScriptRequest {
+                        name: name.clone(),
+                        interpreter: Interpreter::from(interpreter) as i32,
+                        body,
+                        timeout_seconds: timeout,
+                    };
+                    // An existing name is updated, so `add` can also edit a Script.
+                    let created = api.client.create_script(api.req(req.clone())).await;
+                    match created {
+                        Err(e) if e.code() == tonic::Code::AlreadyExists => {
+                            api.client
+                                .update_script(api.req(req))
+                                .await
+                                .map_err(status)?;
+                            println!("Updated Script {name}.");
+                        }
+                        r => {
+                            r.map_err(status)?;
+                            println!("Added Script {name}.");
+                        }
+                    }
+                }
+                ScriptCmd::Show { name } => {
+                    let s = api
+                        .client
+                        .get_script(api.req(GetScriptRequest { name }))
+                        .await
+                        .map_err(status)?
+                        .into_inner();
+                    println!(
+                        "{}",
+                        details(
+                            &[
+                                ("name", s.name),
+                                ("interpreter", interpreter_text(s.interpreter)),
+                                ("timeout", s.timeout_seconds.to_string()),
+                                ("created by", s.created_by),
+                                ("created", time(s.created_at.as_ref())),
+                                ("updated", time(s.updated_at.as_ref())),
+                                ("body", s.body),
+                            ],
+                            json,
+                        )
+                    );
+                }
+                ScriptCmd::Rm { name } => {
+                    api.client
+                        .delete_script(api.req(GetScriptRequest { name: name.clone() }))
+                        .await
+                        .map_err(status)?;
+                    println!("Removed Script {name}.");
+                }
+            }
         }
         Cmd::Command { command } => {
             let mut api = Api::from_saved().await?;
@@ -1713,6 +1858,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                                 ("exit", exit_text(&r)),
                                 ("created", time(c.created_at.as_ref())),
                                 ("script", c.script),
+                                ("script name", c.script_name),
                                 ("stdout", String::from_utf8_lossy(&r.stdout).into_owned()),
                                 ("stderr", String::from_utf8_lossy(&r.stderr).into_owned()),
                             ],
@@ -2726,6 +2872,17 @@ mod tests {
 
     fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
         Cli::try_parse_from(std::iter::once("rustyrmm").chain(args.iter().copied()))
+    }
+
+    #[test]
+    fn run_script_flags() {
+        assert!(parse(&["run", "h", "--script", "x"]).is_ok());
+        assert!(parse(&["run", "--environment", "e", "--script", "x"]).is_ok());
+        assert!(parse(&["run", "h", "--script", "x", "-c", "y"]).is_err());
+        assert!(parse(&["run", "h", "--script", "x", "--interpreter", "sh"]).is_err());
+        assert!(parse(&["run", "h", "--script", "x", "-f", "y"]).is_err());
+        assert!(parse(&["run", "h"]).is_err());
+        assert!(parse(&["script", "add", "n", "--interpreter", "sh", "-c", "true"]).is_ok());
     }
 
     #[test]

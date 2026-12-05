@@ -896,6 +896,7 @@ mod tests {
             script: "echo hi".into(),
             timeout_seconds: 30,
             batch_id: None,
+            script_name: None,
         }
     }
 
