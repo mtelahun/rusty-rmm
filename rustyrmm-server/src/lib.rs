@@ -1,6 +1,7 @@
 //! RustyRMM Server. A library so other crates' tests (e.g. the Agent's) can run it in-process.
 
 pub mod agent_service;
+pub mod agent_updates;
 pub mod auth;
 pub mod ca;
 pub mod commands;

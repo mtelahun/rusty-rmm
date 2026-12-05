@@ -95,9 +95,8 @@ service OperatorService {
   rpc GetCommand(GetCommandRequest) returns (CommandRecord);
   rpc ListCommands(ListCommandsRequest) returns (ListCommandsResponse);
 
-  // Linux (apt, dnf) only: FAILED_PRECONDITION for other Endpoints. An Offline or busy
-  // Endpoint is not an error: the returned record is Skipped (Offline) or Rejected (busy).
-  // INVALID_ARGUMENT for a reboot policy other than never.
+  // Linux (apt, dnf) and Windows only: FAILED_PRECONDITION for other Endpoints. An Offline or
+  // busy Endpoint is not an error: the returned record is Skipped (Offline) or Rejected (busy).
   rpc InstallUpdates(InstallUpdatesRequest) returns (UpdateInstallRecord);
   rpc GetUpdateInstall(GetUpdateInstallRequest) returns (UpdateInstallRecord);
   rpc ListUpdateInstalls(ListUpdateInstallsRequest) returns (ListUpdateInstallsResponse);
@@ -109,6 +108,16 @@ service OperatorService {
   rpc ListHolds(ListHoldsRequest) returns (ListHoldsResponse);
   // Keeps the row and sets ended_at; removing an ended Hold returns it unchanged.
   rpc RemoveHold(RemoveHoldRequest) returns (Hold);
+
+  // The Agent versions in the Server's Agent releases folder, newest first, each with the
+  // targets it has a binary for.
+  rpc ListAgentReleases(ListAgentReleasesRequest) returns (ListAgentReleasesResponse);
+  // Exactly one of endpoint_id and environment_id. Sends an Agent update to each Online
+  // Endpoint whose Agent is not already on `version`; the others are listed as skipped, each
+  // with why. For one Endpoint, a skip is an error instead: FAILED_PRECONDITION (or NOT_FOUND
+  // for an unknown version).
+  rpc UpdateAgent(UpdateAgentRequest) returns (UpdateAgentResponse);
+  rpc ListAgentUpdates(ListAgentUpdatesRequest) returns (ListAgentUpdatesResponse);
 }
 
 // --- Operators ---
@@ -360,6 +369,11 @@ message Endpoint {
   optional google.protobuf.Timestamp reboot_required_since = 15;
   // Absent for revoked and macOS Endpoints.
   optional ScheduledPatching scheduled_patching = 16;
+  // From the latest Session's Hello; empty until an Agent of protocol 3 or later says hello.
+  string agent_version = 17;
+  string agent_target = 18;
+  // The Endpoint's newest Agent update; only on GetEndpoint.
+  optional AgentUpdateRecord latest_agent_update = 19;
 }
 
 enum ScheduledRunState {
@@ -810,4 +824,71 @@ message ListHoldsResponse {
 
 message RemoveHoldRequest {
   string id = 1;
+}
+
+// --- Agent updates ---
+
+message AgentRelease {
+  string version = 1;
+  // Rust target triples, sorted.
+  repeated string targets = 2;
+}
+
+message ListAgentReleasesRequest {}
+
+message ListAgentReleasesResponse {
+  repeated AgentRelease releases = 1;
+}
+
+message UpdateAgentRequest {
+  optional string endpoint_id = 1;
+  optional string environment_id = 2;
+  string version = 3;
+}
+
+message SkippedAgentUpdate {
+  string endpoint_id = 1;
+  string endpoint_hostname = 2;
+  string reason = 3;
+}
+
+message UpdateAgentResponse {
+  repeated AgentUpdateRecord updates = 1;
+  repeated SkippedAgentUpdate skipped = 2;
+}
+
+enum AgentUpdateStatus {
+  AGENT_UPDATE_STATUS_UNSPECIFIED = 0;
+  // Sent; waiting for the Agent to come back on the new version.
+  AGENT_UPDATE_STATUS_PENDING = 1;
+  // The Agent said hello on the new version.
+  AGENT_UPDATE_STATUS_SUCCEEDED = 2;
+  // The Agent reported an error, or did not come back on the new version within 30 minutes.
+  AGENT_UPDATE_STATUS_FAILED = 3;
+}
+
+message AgentUpdateRecord {
+  string id = 1;
+  string endpoint_id = 2;
+  string endpoint_hostname = 3;
+  string operator_username = 4;
+  // The Agent's version when the update was requested.
+  string from_version = 5;
+  string version = 6;
+  string target = 7;
+  AgentUpdateStatus status = 8;
+  string error = 9;
+  google.protobuf.Timestamp created_at = 10;
+  optional google.protobuf.Timestamp finished_at = 11;
+}
+
+message ListAgentUpdatesRequest {
+  // All accessible Endpoints when unset.
+  optional string endpoint_id = 1;
+  // At most this many, newest first; 0 means 50.
+  uint32 limit = 2;
+}
+
+message ListAgentUpdatesResponse {
+  repeated AgentUpdateRecord updates = 1;
 }

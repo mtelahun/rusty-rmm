@@ -2,7 +2,7 @@ import { Fragment } from "preact";
 import { useEffect, useState } from "preact/hooks";
 import { timestampDate, timestampFromDate, type Timestamp } from "@bufbuild/protobuf/wkt";
 import { Interpreter, RebootPolicy, RebootRequired, UpdateResultStatus, UpdateSelection, type ProcessInfo, type Sample, type SoftwareItem } from "./gen/rustyrmm/common/v1/common_pb";
-import { BehindReason, CommandStatus, ComplianceState, ScheduledRunState, UpdateInstallRebootState, UpdateInstallStatus, type CommandRecord, type Endpoint, type Environment, type ScheduledWindow, type ListPendingUpdatesResponse, type UpdateInstallRecord } from "./gen/rustyrmm/operator/v1/operator_pb";
+import { AgentUpdateStatus, BehindReason, CommandStatus, ComplianceState, ScheduledRunState, UpdateInstallRebootState, UpdateInstallStatus, type AgentRelease, type CommandRecord, type Endpoint, type Environment, type ScheduledWindow, type ListPendingUpdatesResponse, type UpdateInstallRecord } from "./gen/rustyrmm/operator/v1/operator_pb";
 import { all, api, COMPLIANCE_LABELS, message, needsLogin, SCHEDULED_RUN_LABELS, THRESHOLD_ERROR, thresholdMinutes, when } from "./api";
 
 const RANGES: [number, string][] = [
@@ -102,6 +102,7 @@ export function EndpointDetail({ id, onSessionEnded }: { id: string; onSessionEn
       <Compliance endpoint={endpoint} />
       <ScheduledPatching endpoint={endpoint} />
       <Updates endpoint={endpoint} failed={failed} />
+      <Agent endpoint={endpoint} updated={load} failed={failed} />
       <AlertSettings key={endpoint.id} endpoint={endpoint} saved={load} failed={failed} />
       <Inventory endpoint={endpoint} />
       <Software id={id} failed={failed} />
@@ -514,6 +515,102 @@ function AlertSettings({ endpoint, saved, failed }: { endpoint: Endpoint; saved:
         </p>
       )}
       {effective !== undefined && <p class="muted">Alerts after about {effective} minutes offline.</p>}
+    </section>
+  );
+}
+
+const AGENT_UPDATE_STATE: Record<number, string> = {
+  [AgentUpdateStatus.PENDING]: "Updating",
+  [AgentUpdateStatus.SUCCEEDED]: "Updated",
+  [AgentUpdateStatus.FAILED]: "Update failed",
+};
+
+function Agent({ endpoint, updated, failed }: { endpoint: Endpoint; updated: () => void; failed: (e: unknown) => void }) {
+  const [releases, setReleases] = useState<AgentRelease[] | undefined>(undefined);
+  const [version, setVersion] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const current = endpoint.agentVersion || endpoint.inventory?.agentVersion || "";
+  const target = endpoint.agentTarget;
+  const latest = endpoint.latestAgentUpdate;
+  const pending = latest?.status === AgentUpdateStatus.PENDING;
+
+  useEffect(() => {
+    api
+      .listAgentReleases({})
+      .then((r) => setReleases(r.releases))
+      .catch(failed);
+  }, [endpoint.id]);
+  // Poll while an update is pending: the Agent restarts and says hello on the new version.
+  useEffect(() => {
+    if (!pending) return;
+    const timer = setInterval(updated, 5_000);
+    return () => clearInterval(timer);
+  }, [pending]);
+
+  const choices = (releases ?? []).filter((r) => r.targets.includes(target) && r.version !== current).map((r) => r.version);
+  const chosen = choices.includes(version) ? version : (choices[0] ?? "");
+
+  async function submit(e: Event) {
+    e.preventDefault();
+    setBusy(true);
+    setError("");
+    try {
+      await api.updateAgent({ endpointId: endpoint.id, version: chosen });
+      updated();
+    } catch (err) {
+      if (needsLogin(err)) failed(err);
+      else setError(message(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  let note = "";
+  if (endpoint.revoked) {
+    // A Revoked Endpoint has no Session: nothing to offer.
+  } else if (!target) note = "This Agent is too old to update itself. Update it by hand once; later versions update from here.";
+  else if (releases && choices.length === 0) note = releases.length === 0 ? "The Server has no Agent releases. An Admin adds them to the Server's Agent releases folder." : `No other release has a binary for ${target}.`;
+  else if (!endpoint.online) note = "The Endpoint must be Online to update its Agent.";
+
+  return (
+    <section>
+      <h3>Agent</h3>
+      <dl class="inventory">
+        <dt>Version</dt>
+        <dd>{current || <span class="muted">unknown</span>}</dd>
+        <dt>Platform</dt>
+        <dd>{target || <span class="muted">unknown</span>}</dd>
+        {latest && (
+          <>
+            <dt>Last update</dt>
+            <dd>
+              {AGENT_UPDATE_STATE[latest.status] ?? "Unknown"} to {latest.version}, {when(latest.createdAt)} by {latest.operatorUsername}
+              {latest.error && <span class="error"> · {latest.error}</span>}
+            </dd>
+          </>
+        )}
+      </dl>
+      {note && <p class="muted">{note}</p>}
+      {!note && !endpoint.revoked && choices.length > 0 && (
+        <form class="inline" onSubmit={submit}>
+          <label>
+            Update to{" "}
+            <select value={chosen} onChange={(e) => setVersion((e.target as HTMLSelectElement).value)} disabled={pending || busy}>
+              {choices.map((v) => (
+                <option key={v} value={v}>
+                  {v}
+                </option>
+              ))}
+            </select>
+          </label>{" "}
+          <button type="submit" disabled={pending || busy}>
+            {pending ? "Updating…" : busy ? "Sending…" : "Update Agent"}
+          </button>
+        </form>
+      )}
+      {!note && !endpoint.revoked && choices.length > 0 && <p class="muted">The Agent downloads the release from the Server, checks it and restarts on it. The Endpoint is Offline for a few seconds.</p>}
+      {error && <p class="error" role="alert">{error}</p>}
     </section>
   );
 }

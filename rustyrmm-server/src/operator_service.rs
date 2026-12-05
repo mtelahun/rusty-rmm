@@ -16,6 +16,7 @@ use tonic::metadata::MetadataValue;
 use tonic::{Request, Response, Status};
 use uuid::Uuid;
 
+use crate::agent_updates;
 use crate::auth::{self, authenticate, internal, Operator};
 use crate::commands::{self, DispatchError, NewCommand};
 use crate::compliance;
@@ -48,6 +49,8 @@ pub struct OperatorApi {
     pub ca_fingerprint: String,
     /// Whether the Server has SMTP settings, so recipients may be emailed.
     pub email_enabled: bool,
+    /// The Agent releases folder, for Agent updates.
+    pub releases: agent_updates::Releases,
 }
 
 #[tonic::async_trait]
@@ -528,7 +531,12 @@ impl OperatorService for OperatorApi {
             .ok_or_else(no_endpoint)?;
         let mut endpoint = [self.endpoint(row)];
         self.fill_compliance(&mut endpoint).await?;
-        let [endpoint] = endpoint;
+        let [mut endpoint] = endpoint;
+        endpoint.latest_agent_update = self
+            .agent_updates(Some(id), &operator, 1)
+            .await?
+            .into_iter()
+            .next();
         Ok(Response::new(endpoint))
     }
 
@@ -1234,6 +1242,107 @@ impl OperatorService for OperatorApi {
         }))
     }
 
+    async fn list_agent_releases(
+        &self,
+        req: Request<ListAgentReleasesRequest>,
+    ) -> Result<Response<ListAgentReleasesResponse>, Status> {
+        authenticate(&self.pool, &req).await?;
+        let releases = self.releases.clone();
+        let releases = tokio::task::spawn_blocking(move || releases.list())
+            .await
+            .map_err(internal)?;
+        Ok(Response::new(ListAgentReleasesResponse { releases }))
+    }
+
+    async fn update_agent(
+        &self,
+        req: Request<UpdateAgentRequest>,
+    ) -> Result<Response<UpdateAgentResponse>, Status> {
+        let operator = authenticate(&self.pool, &req).await?;
+        let req = req.into_inner();
+        let version = req.version.trim();
+        if version.is_empty() {
+            return Err(Status::invalid_argument("version is required"));
+        }
+        // For one Endpoint a skip is an error; across an Environment it is listed.
+        let single = req.endpoint_id.is_some();
+        let endpoints: Vec<(Uuid, String)> = match (req.endpoint_id, req.environment_id) {
+            (Some(id), None) => {
+                let id = parse_id(&id, "endpoint_id")?;
+                self.require_endpoint(&operator, id).await?;
+                vec![(id, String::new())]
+            }
+            (None, Some(id)) => {
+                let id = parse_id(&id, "environment_id")?;
+                self.require_environment(&operator, id).await?;
+                sqlx::query_as(
+                    "SELECT id, hostname FROM endpoints WHERE environment_id = $1
+                     ORDER BY hostname, id",
+                )
+                .bind(id)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(internal)?
+            }
+            _ => {
+                return Err(Status::invalid_argument(
+                    "give exactly one of endpoint_id and environment_id",
+                ))
+            }
+        };
+        let mut resp = UpdateAgentResponse::default();
+        for (endpoint_id, hostname) in endpoints {
+            use agent_updates::RequestError as E;
+            match agent_updates::request(
+                &self.pool,
+                &self.sessions,
+                &self.releases,
+                &operator.username,
+                endpoint_id,
+                version,
+            )
+            .await
+            {
+                Ok(id) => resp.updates.push(self.agent_update(id).await?),
+                Err(E::NotFound) => return Err(no_endpoint()),
+                Err(e @ E::NoSuchRelease(_)) => return Err(Status::not_found(e.to_string())),
+                Err(E::Skipped(reason)) if single => {
+                    return Err(Status::failed_precondition(reason))
+                }
+                Err(E::Skipped(reason)) => resp.skipped.push(SkippedAgentUpdate {
+                    endpoint_id: endpoint_id.to_string(),
+                    endpoint_hostname: hostname,
+                    reason,
+                }),
+                Err(E::Io(e)) => return Err(internal(e)),
+                Err(E::Db(e)) => return Err(internal(e)),
+            }
+        }
+        Ok(Response::new(resp))
+    }
+
+    async fn list_agent_updates(
+        &self,
+        req: Request<ListAgentUpdatesRequest>,
+    ) -> Result<Response<ListAgentUpdatesResponse>, Status> {
+        let operator = authenticate(&self.pool, &req).await?;
+        let req = req.into_inner();
+        let endpoint_id = req
+            .endpoint_id
+            .as_deref()
+            .map(|id| parse_id(id, "endpoint_id"))
+            .transpose()?;
+        if let Some(id) = endpoint_id {
+            self.require_endpoint(&operator, id).await?;
+        }
+        let limit = match req.limit {
+            0 => 50,
+            n => n.min(MAX_PAGE_SIZE),
+        };
+        let updates = self.agent_updates(endpoint_id, &operator, limit).await?;
+        Ok(Response::new(ListAgentUpdatesResponse { updates }))
+    }
+
     async fn create_hold(&self, req: Request<CreateHoldRequest>) -> Result<Response<Hold>, Status> {
         let operator = authenticate(&self.pool, &req).await?;
         let r = req.into_inner();
@@ -1684,7 +1793,7 @@ const ENDPOINT_SELECT: &str =
          ORDER BY i.received_at DESC, i.id DESC LIMIT 1),
         e.alerts_enabled, e.offline_threshold_minutes,
         EXISTS (SELECT 1 FROM alerts a WHERE a.endpoint_id = e.id AND a.resolved_at IS NULL),
-        e.boot_time, e.reboot_required, e.reboot_required_since
+        e.boot_time, e.reboot_required, e.reboot_required_since, e.agent_version, e.agent_target
      FROM endpoints e";
 type EndpointRow = (
     Uuid,
@@ -1700,6 +1809,8 @@ type EndpointRow = (
     Option<DateTime<Utc>>,
     Option<i16>,
     Option<DateTime<Utc>>,
+    String,
+    String,
 );
 
 const COMMAND_SELECT: &str = "SELECT id, endpoint_id, endpoint_hostname, operator_username,
@@ -1749,6 +1860,41 @@ fn command_from_row(r: CommandRow) -> CommandRecord {
             started_at: r.started_at.map(ts),
             finished_at: r.finished_at.map(ts),
         }),
+    }
+}
+
+const AGENT_UPDATE_SELECT: &str = "SELECT id, endpoint_id, endpoint_hostname, operator_username,
+        from_version, version, target, status, error, created_at, finished_at
+     FROM agent_updates";
+
+#[derive(sqlx::FromRow)]
+struct AgentUpdateRow {
+    id: Uuid,
+    endpoint_id: Uuid,
+    endpoint_hostname: String,
+    operator_username: String,
+    from_version: String,
+    version: String,
+    target: String,
+    status: i16,
+    error: String,
+    created_at: DateTime<Utc>,
+    finished_at: Option<DateTime<Utc>>,
+}
+
+fn agent_update_from_row(r: AgentUpdateRow) -> AgentUpdateRecord {
+    AgentUpdateRecord {
+        id: r.id.to_string(),
+        endpoint_id: r.endpoint_id.to_string(),
+        endpoint_hostname: r.endpoint_hostname,
+        operator_username: r.operator_username,
+        from_version: r.from_version,
+        version: r.version,
+        target: r.target,
+        status: i32::from(r.status),
+        error: r.error,
+        created_at: Some(ts(r.created_at)),
+        finished_at: r.finished_at.map(ts),
     }
 }
 
@@ -2190,6 +2336,8 @@ impl OperatorApi {
             boot_time,
             reboot_required,
             reboot_required_since,
+            agent_version,
+            agent_target,
         ): EndpointRow,
     ) -> Endpoint {
         Endpoint {
@@ -2209,7 +2357,45 @@ impl OperatorApi {
             reboot_required: reboot_required.map(i32::from),
             reboot_required_since: reboot_required_since.map(ts),
             scheduled_patching: None,
+            agent_version,
+            agent_target,
+            latest_agent_update: None,
         }
+    }
+
+    async fn agent_update(&self, id: Uuid) -> Result<AgentUpdateRecord, Status> {
+        let row: AgentUpdateRow = sqlx::query_as(&format!("{AGENT_UPDATE_SELECT} WHERE id = $1"))
+            .bind(id)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(internal)?;
+        Ok(agent_update_from_row(row))
+    }
+
+    /// Newest first: one Endpoint's, or every accessible Endpoint's.
+    async fn agent_updates(
+        &self,
+        endpoint_id: Option<Uuid>,
+        operator: &Operator,
+        limit: u32,
+    ) -> Result<Vec<AgentUpdateRecord>, Status> {
+        let rows: Vec<AgentUpdateRow> = sqlx::query_as(&format!(
+            "{AGENT_UPDATE_SELECT}
+             WHERE ($1::uuid IS NULL OR endpoint_id = $1)
+               AND ($2 OR endpoint_id IN
+                    (SELECT e.id FROM endpoints e
+                     JOIN environment_members m ON m.environment_id = e.environment_id
+                     WHERE m.operator_id = $3))
+             ORDER BY id DESC LIMIT $4"
+        ))
+        .bind(endpoint_id)
+        .bind(operator.is_admin)
+        .bind(operator.id)
+        .bind(i64::from(limit))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(internal)?;
+        Ok(rows.into_iter().map(agent_update_from_row).collect())
     }
 
     async fn update_install(&self, id: Uuid) -> Result<UpdateInstallRecord, Status> {
@@ -2431,6 +2617,7 @@ mod tests {
             agent_address: "rmm.example:7443".into(),
             ca_fingerprint: "ab".repeat(32),
             email_enabled: true,
+            releases: agent_updates::Releases::new("/nonexistent"),
         };
         tokio::spawn(serve(
             api,
@@ -2816,6 +3003,7 @@ mod tests {
             agent_address: String::new(),
             ca_fingerprint: String::new(),
             email_enabled,
+            releases: agent_updates::Releases::new("/nonexistent"),
         };
 
         let off = api(false);
@@ -2863,6 +3051,7 @@ mod tests {
             agent_address: String::new(),
             ca_fingerprint: String::new(),
             email_enabled: false,
+            releases: agent_updates::Releases::new("/nonexistent"),
         };
         let marked = |web: bool, cookie: Option<&str>| {
             let mut req = Request::new(ListEnvironmentsRequest::default());

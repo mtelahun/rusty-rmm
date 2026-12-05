@@ -166,6 +166,40 @@ From a non-root shell, put `sudo` on the `sh` side of the pipe, with the variabl
 
 ### Agent
 
+#### From the Server
+
+The Server pushes Agent updates from its Agent releases folder, `/var/lib/rustyrmm/agent-releases` (set another with `--agent-releases-dir`). Each release is a folder named for its version, with one folder per Rust target triple holding the Agent binary: `rustyrmm-agent`, or `rustyrmm-agent.exe` for Windows. As root, unpack a GitHub release into it:
+
+```sh
+VERSION=0.4.0
+REL=/var/lib/rustyrmm/agent-releases/$VERSION
+URL=https://github.com/mtelahun/rusty-rmm/releases/download/v$VERSION
+for t in x86_64-unknown-linux-gnu x86_64-apple-darwin aarch64-apple-darwin; do
+  mkdir -p "$REL/$t"
+  curl --proto '=https' --tlsv1.2 -LsSf "$URL/rustyrmm-agent-$t.tar.xz" \
+    | tar -xJ -C "$REL/$t" --strip-components=1 --wildcards '*/rustyrmm-agent'
+done
+mkdir -p "$REL/x86_64-pc-windows-msvc"
+curl --proto '=https' --tlsv1.2 -LsSf -o /tmp/agent.zip "$URL/rustyrmm-agent-x86_64-pc-windows-msvc.zip"
+unzip -j -o /tmp/agent.zip rustyrmm-agent.exe -d "$REL/x86_64-pc-windows-msvc" && rm /tmp/agent.zip
+chown -R rustyrmm:rustyrmm /var/lib/rustyrmm/agent-releases
+rustyrmm agent releases
+```
+
+The Server reads the folder on each request, so no restart is needed. Then update one Endpoint or every Online Endpoint of an Environment, from the Endpoint page in the web UI or the CLI:
+
+```sh
+rustyrmm agent update 0.4.0 --endpoint web-01
+rustyrmm agent update 0.4.0 --environment Home   # lists the Endpoints it skipped, and why
+rustyrmm agent updates                           # newest first: pending, succeeded or failed
+```
+
+The Agent downloads the binary from the Server over its mTLS Agent port, checks its size and SHA-256 against what the Server sent, checks that it runs and reports the expected `--version`, then swaps it in and restarts its service. It keeps the previous binary beside it as `rustyrmm-agent-old` (`rustyrmm-agent-old.exe` on Windows) for a manual rollback. The update succeeds when the Endpoint reconnects on the new version, and fails with the Agent's error, or after 30 minutes without it. Only Online Endpoints are updated; nothing is queued. Backups include the releases folder.
+
+Agents older than the first release with Agent updates can't update themselves (the CLI and web UI say so): update those once by hand, as below.
+
+#### By hand
+
 On each Endpoint, download the new Agent, then reinstall its service. Pairing state is kept, so the Agent comes back as the same Endpoint; no new Pairing Token is needed. Reinstalling alone does not restart a running service, so uninstall first.
 
 Linux/macOS:

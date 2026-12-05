@@ -102,6 +102,38 @@ enum Cmd {
         #[command(subcommand)]
         command: OperatorCmd,
     },
+    /// Update Agents to a release the Server hosts.
+    Agent {
+        #[command(subcommand)]
+        command: AgentCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum AgentCmd {
+    /// The Agent versions in the Server's Agent releases folder, newest first.
+    Releases,
+    /// Update the Agent on an Endpoint, or on every Online Endpoint of an Environment, to a
+    /// release the Server hosts. The Agent downloads it, checks it and restarts on it.
+    Update {
+        /// The version, as `agent releases` lists it.
+        version: String,
+        /// Endpoint id or hostname.
+        #[arg(
+            long,
+            conflicts_with = "environment",
+            required_unless_present = "environment"
+        )]
+        endpoint: Option<String>,
+        /// Environment name or id.
+        #[arg(long)]
+        environment: Option<String>,
+    },
+    /// Agent updates, newest first.
+    Updates {
+        /// Only this Endpoint (id or hostname).
+        endpoint: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -393,7 +425,7 @@ enum UpdatesCmd {
         /// Only security Updates.
         #[arg(long)]
         security: bool,
-        /// Reboot afterwards: never, only if the Endpoint reports it is required (Linux), or always.
+        /// Reboot afterwards: never, only if the Endpoint reports it is required, or always.
         #[arg(long, value_parser = ["never", "if-required", "always"], default_value = "never")]
         reboot: String,
         /// Wait until it ends; exits 0 only if it Succeeded.
@@ -1027,6 +1059,80 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                             json,
                         )
                     );
+                }
+            }
+        }
+        Cmd::Agent { command } => {
+            let mut api = Api::from_saved().await?;
+            match command {
+                AgentCmd::Releases => {
+                    let r = api
+                        .client
+                        .list_agent_releases(api.req(ListAgentReleasesRequest {}))
+                        .await
+                        .map_err(status)?
+                        .into_inner();
+                    let mut t = Table::new(&["version", "targets"]);
+                    for rel in r.releases {
+                        t.row(vec![rel.version, rel.targets.join(", ")]);
+                    }
+                    println!("{}", t.render(json));
+                }
+                AgentCmd::Update {
+                    version,
+                    endpoint,
+                    environment,
+                } => {
+                    let endpoint_id = match endpoint {
+                        Some(e) => Some(endpoint_by_ref(&mut api, &e).await?.id),
+                        None => None,
+                    };
+                    let environment_id = match environment {
+                        Some(e) => Some(environment_id(&mut api, &e).await?),
+                        None => None,
+                    };
+                    let r = api
+                        .client
+                        .update_agent(api.req(UpdateAgentRequest {
+                            endpoint_id,
+                            environment_id,
+                            version,
+                        }))
+                        .await
+                        .map_err(status)?
+                        .into_inner();
+                    let mut skipped = Table::new(&["skipped", "reason"]);
+                    for s in r.skipped {
+                        skipped.row(vec![s.endpoint_hostname, s.reason]);
+                    }
+                    let updates = agent_updates_table(r.updates, json);
+                    if json {
+                        println!(
+                            "{{\"updates\": {updates}, \"skipped\": {}}}",
+                            skipped.render(true)
+                        );
+                    } else {
+                        println!("{updates}");
+                        if !skipped.rows.is_empty() {
+                            println!("\n{}", skipped.render(false));
+                        }
+                    }
+                }
+                AgentCmd::Updates { endpoint } => {
+                    let endpoint_id = match endpoint {
+                        Some(e) => Some(endpoint_by_ref(&mut api, &e).await?.id),
+                        None => None,
+                    };
+                    let r = api
+                        .client
+                        .list_agent_updates(api.req(ListAgentUpdatesRequest {
+                            endpoint_id,
+                            limit: 0,
+                        }))
+                        .await
+                        .map_err(status)?
+                        .into_inner();
+                    println!("{}", agent_updates_table(r.updates, json));
                 }
             }
         }
@@ -1752,7 +1858,15 @@ fn endpoint_fields(e: Endpoint) -> Vec<(&'static str, String)> {
                 count(updates.security)
             ),
         ),
-        ("agent version", inv.agent_version),
+        (
+            "agent version",
+            if e.agent_version.is_empty() {
+                inv.agent_version
+            } else {
+                e.agent_version
+            },
+        ),
+        ("agent target", e.agent_target),
         (
             "reboot required",
             match e.reboot_required.map(RebootRequired::try_from) {
@@ -1779,7 +1893,48 @@ fn endpoint_fields(e: Endpoint) -> Vec<(&'static str, String)> {
     if let Some(sp) = &scheduled {
         fields.extend(scheduled_fields(sp));
     }
+    if let Some(u) = e.latest_agent_update {
+        let mut text = format!(
+            "{} {} ({})",
+            u.version,
+            agent_update_status_text(u.status),
+            time(u.created_at.as_ref())
+        );
+        if !u.error.is_empty() {
+            text.push_str(&format!(": {}", u.error));
+        }
+        fields.push(("agent update", text));
+    }
     fields
+}
+
+fn agent_update_status_text(status: i32) -> String {
+    match AgentUpdateStatus::try_from(status) {
+        Ok(AgentUpdateStatus::Pending) => "pending",
+        Ok(AgentUpdateStatus::Succeeded) => "succeeded",
+        Ok(AgentUpdateStatus::Failed) => "failed",
+        _ => "unknown",
+    }
+    .into()
+}
+
+fn agent_updates_table(updates: Vec<AgentUpdateRecord>, json: bool) -> String {
+    let mut t = Table::new(&[
+        "id", "created", "endpoint", "operator", "from", "to", "status", "error",
+    ]);
+    for u in updates {
+        t.row(vec![
+            u.id,
+            time(u.created_at.as_ref()),
+            u.endpoint_hostname,
+            u.operator_username,
+            u.from_version,
+            u.version,
+            agent_update_status_text(u.status),
+            u.error,
+        ]);
+    }
+    t.render(json)
 }
 
 fn exit_text(r: &rustyrmm_proto::common::v1::CommandResult) -> String {

@@ -20,6 +20,9 @@ service AgentService {
   // (Not named Connect: that collides with the client constructor tonic generates.)
   // FAILED_PRECONDITION when protocol_version is below the Server's minimum.
   rpc OpenSession(stream AgentMessage) returns (stream ServerMessage);
+  // The new Agent binary of a pending Agent update for the calling Endpoint, in chunks.
+  // NOT_FOUND unless the update is this Endpoint's and still pending.
+  rpc DownloadAgent(DownloadAgentRequest) returns (stream DownloadAgentChunk);
 }
 
 message PairRequest {
@@ -58,6 +61,8 @@ message AgentMessage {
     // Sent once, when `shutdown` failed after the Server acknowledged the outcome.
     UpdateInstallRebootFailed update_install_reboot_failed = 11;
     rustyrmm.common.v1.InstalledSoftware installed_software = 12;
+    // The Agent could not update itself; it keeps running its current version.
+    AgentUpdateFailed agent_update_failed = 13;
   }
 }
 
@@ -66,6 +71,9 @@ message Hello {
   uint32 protocol_version = 2;
   // When the Endpoint last booted; absent if the Agent could not read it.
   optional google.protobuf.Timestamp boot_time = 3;
+  // The Rust target triple the Agent was built for (e.g. x86_64-unknown-linux-gnu); picks the
+  // binary for an Agent update. Empty from Agents older than protocol 3.
+  string target = 4;
 }
 
 message Heartbeat {}
@@ -88,6 +96,7 @@ message ServerMessage {
     rustyrmm.common.v1.UpdateInstallRequest update_install = 4;
     UpdateInstallAck update_install_ack = 5;
     CheckUpdatesRequest check_updates_request = 6;
+    AgentUpdateRequest agent_update = 7;
   }
 }
 
@@ -123,4 +132,28 @@ message UpdateInstallAck {
   // The Agent must not reboot: a scheduled install's result arrived after its Update window
   // closed. Old Agents ignore it and still reboot.
   bool reboot_deferred = 2;
+}
+
+// Replace the Agent with `version`: download it with DownloadAgent, check its size and
+// SHA-256, swap it in and restart the service. Success shows as a Hello with that version.
+message AgentUpdateRequest {
+  string id = 1;
+  string version = 2;
+  uint64 size = 3;
+  // Lowercase hex.
+  string sha256 = 4;
+}
+
+message AgentUpdateFailed {
+  string id = 1;
+  string error = 2;
+}
+
+message DownloadAgentRequest {
+  // The AgentUpdateRequest's id.
+  string id = 1;
+}
+
+message DownloadAgentChunk {
+  bytes data = 1;
 }

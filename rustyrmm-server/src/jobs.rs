@@ -9,10 +9,10 @@ use rustyrmm_proto::operator::v1::{AlertSeverity, ComplianceState, UpdateInstall
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::commands;
 use crate::email;
 use crate::sessions::Sessions;
 use crate::update_policy_runs;
+use crate::{agent_updates, commands};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Retention {
@@ -61,6 +61,10 @@ pub async fn run(
                 public_url.as_deref(),
             )
             .await,
+        );
+        report(
+            "agent update timeouts",
+            agent_updates::time_out(&pool, Utc::now()).await,
         );
         report(
             "reboot states",

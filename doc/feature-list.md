@@ -23,6 +23,7 @@ Get information about the Endpoint:
 - Compliance - each Linux and Windows Endpoint is Compliant, Behind or Unknown, computed by the Server from stored Update data: Behind when a non-held security Update has been pending longer than `behind_days`, or the Update list is older than `stale_days`; Unknown when never reported or the last check failed with no reason. Shown as a column with a filter in the Endpoints list and a section on the Endpoint page
 - Scheduled patching on the Endpoint - the next update window (and the open one, if any) in the Endpoint's own timezone, and the last scheduled run with its Update Install result; a section on the Endpoint page and `next window` / `last scheduled result` in `rustyrmm endpoint show`
 - client version
+- Agent updates from the Server - an Admin puts Agent release binaries in the Server's Agent releases folder (`<version>/<target>/rustyrmm-agent`); an Operator updates one Endpoint's Agent or every Online Agent of an Environment (`rustyrmm agent update`, or the Agent section of the Endpoint page). The Agent downloads it over its mTLS port, checks size, SHA-256 and `--version`, swaps it in (keeping the old binary) and restarts its service; the update succeeds when it reconnects on the new version, fails on the Agent's error or after 30 minutes. History with `rustyrmm agent updates`
 
 ## Installed Software
 

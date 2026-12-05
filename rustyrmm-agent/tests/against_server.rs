@@ -11,6 +11,7 @@ use rustyrmm_agent::{pairing, tls};
 use rustyrmm_proto::agent::v1::agent_service_client::AgentServiceClient;
 use rustyrmm_proto::agent::v1::agent_service_server::AgentServiceServer;
 use rustyrmm_server::agent_service::{tls_config, AgentApi};
+use rustyrmm_server::agent_updates::Releases;
 use rustyrmm_server::ca::Ca;
 use rustyrmm_server::sessions::{Sessions, Settings};
 use sqlx::PgPool;
@@ -43,6 +44,7 @@ async fn start(pool: PgPool, settings: Settings) -> Server {
                 ca,
                 sessions: sessions.clone(),
                 settings,
+                releases: Releases::new(dir.path().join("agent-releases")),
             }))
             .serve_with_incoming(tonic::transport::server::TcpIncoming::from(listener)),
     );
@@ -162,8 +164,9 @@ async fn heartbeats_keep_the_session_alive(pool: PgPool) {
 
     let outbox = Arc::new(rustyrmm_agent::commands::Outbox::default());
     let installer = Installer::new(dir.path(), update_install::System);
-    let session =
-        tokio::spawn(async move { session::session_once(&paired, &outbox, &installer).await });
+    let session = tokio::spawn(async move {
+        session::session_once(&paired, &outbox, &installer, &Default::default()).await
+    });
     eventually("Endpoint Online", || server.sessions.is_online(ep)).await;
     // Three times the offline timeout: without heartbeats the Server would have closed it.
     sleep(Duration::from_secs(3)).await;
@@ -391,5 +394,135 @@ async fn recorded_update_install_outcome_is_resent_until_acknowledged(pool: PgPo
         .await
         .unwrap();
     assert_eq!(status, UpdateInstallStatus::Succeeded as i16);
+    agent.abort();
+}
+
+/// Puts a stand-in Agent binary for `version` and this target in the Server's releases folder:
+/// a script that answers `--version` like the real one.
+#[cfg(unix)]
+fn release(server: &Server, version: &str) {
+    let dir = server
+        ._dir
+        .path()
+        .join("agent-releases")
+        .join(version)
+        .join(rustyrmm_agent::self_update::TARGET);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("rustyrmm-agent"),
+        format!("#!/bin/sh\necho rustyrmm-agent {version}\n"),
+    )
+    .unwrap();
+}
+
+#[cfg(unix)]
+#[sqlx::test(migrations = "../rustyrmm-server/migrations")]
+async fn agent_update_downloads_checks_and_swaps_the_binary(pool: PgPool) {
+    use rustyrmm_agent::self_update::{install, old_path};
+    use rustyrmm_proto::agent::v1::{server_message, AgentUpdateRequest};
+
+    let server = start(pool, Settings::default()).await;
+    release(&server, "9.0.0");
+    let (dir, ep) = server.pair().await;
+    let paired = Paired::load(dir.path()).unwrap();
+    let client = AgentServiceClient::new(session::connect(&paired).await.unwrap());
+    // Online as a protocol 3 Agent on this target, with the Server's outbound kept here.
+    sqlx::query("UPDATE endpoints SET agent_version = '0.3.0', agent_target = $2 WHERE id = $1")
+        .bind(ep)
+        .bind(rustyrmm_agent::self_update::TARGET)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    let _reg = server.sessions.register(ep, tx, session::PROTOCOL_VERSION);
+    let releases = Releases::new(server._dir.path().join("agent-releases"));
+    rustyrmm_server::agent_updates::request(
+        &server.pool,
+        &server.sessions,
+        &releases,
+        "alice",
+        ep,
+        "9.0.0",
+    )
+    .await
+    .unwrap();
+    let Some(server_message::Message::AgentUpdate(req)) = rx.recv().await.unwrap().unwrap().message
+    else {
+        panic!("expected an AgentUpdateRequest");
+    };
+
+    let bin = tempfile::tempdir().unwrap();
+    let exe = bin.path().join("rustyrmm-agent");
+    std::fs::write(&exe, "old").unwrap();
+
+    // A wrong digest is refused and leaves the binary alone.
+    let bad = AgentUpdateRequest {
+        sha256: "00".repeat(32),
+        ..req.clone()
+    };
+    let e = install(client.clone(), &bad, &exe).await.unwrap_err();
+    assert!(format!("{e:#}").contains("SHA-256"), "{e:#}");
+    assert_eq!(std::fs::read_to_string(&exe).unwrap(), "old");
+    // Another Endpoint's id is not found.
+    let other = AgentUpdateRequest {
+        id: Uuid::now_v7().to_string(),
+        ..req.clone()
+    };
+    assert!(install(client.clone(), &other, &exe).await.is_err());
+
+    install(client, &req, &exe).await.unwrap();
+    assert!(std::fs::read_to_string(&exe)
+        .unwrap()
+        .contains("rustyrmm-agent 9.0.0"));
+    assert_eq!(std::fs::read_to_string(old_path(&exe)).unwrap(), "old");
+}
+
+#[cfg(unix)]
+#[sqlx::test(migrations = "../rustyrmm-server/migrations")]
+async fn agent_update_failure_is_reported_to_the_server(pool: PgPool) {
+    let server = start(pool, Settings::default()).await;
+    release(&server, "9.0.0");
+    let (dir, ep) = server.pair().await;
+    let path = dir.path().to_path_buf();
+    let agent = tokio::spawn(async move { session::run(&path).await });
+    eventually("Endpoint Online", || server.sessions.is_online(ep)).await;
+    // The Hello recorded this Agent's target.
+    let target: String = sqlx::query_scalar("SELECT agent_target FROM endpoints WHERE id = $1")
+        .bind(ep)
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+    assert_eq!(target, rustyrmm_agent::self_update::TARGET);
+
+    let releases = Releases::new(server._dir.path().join("agent-releases"));
+    let id = rustyrmm_server::agent_updates::request(
+        &server.pool,
+        &server.sessions,
+        &releases,
+        "alice",
+        ep,
+        "9.0.0",
+    )
+    .await
+    .unwrap();
+    // The test binary is not the installed service, so the Agent refuses and says why.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let error = loop {
+        let (status, error): (i16, String) =
+            sqlx::query_as("SELECT status, error FROM agent_updates WHERE id = $1")
+                .bind(id)
+                .fetch_one(&server.pool)
+                .await
+                .unwrap();
+        if status != 1 {
+            break error;
+        }
+        assert!(Instant::now() < deadline, "the update stayed pending");
+        sleep(Duration::from_millis(50)).await;
+    };
+    assert!(
+        error.contains("not running as the installed service"),
+        "{error}"
+    );
     agent.abort();
 }

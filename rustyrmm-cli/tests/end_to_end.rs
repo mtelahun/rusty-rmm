@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use rustyrmm_proto::agent::v1::agent_service_server::AgentServiceServer;
 use rustyrmm_server::sessions::{Sessions, Settings};
-use rustyrmm_server::{agent_service, ca::Ca, operator_service, operators};
+use rustyrmm_server::{agent_service, agent_updates, ca::Ca, operator_service, operators};
 use sqlx::PgPool;
 
 const PASSWORD: &str = "correct horse battery";
@@ -66,6 +66,7 @@ async fn start(pool: PgPool) -> Rig {
         ..Settings::default()
     };
 
+    let releases = agent_updates::Releases::new(state.path().join("agent-releases"));
     let agent_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let agent_addr = agent_listener.local_addr().unwrap();
     tokio::spawn(
@@ -77,6 +78,7 @@ async fn start(pool: PgPool) -> Rig {
                 ca: ca.clone(),
                 sessions: sessions.clone(),
                 settings,
+                releases: releases.clone(),
             }))
             .serve_with_incoming(tonic::transport::server::TcpIncoming::from(agent_listener)),
     );
@@ -97,6 +99,7 @@ async fn start(pool: PgPool) -> Rig {
         agent_address: agent_addr.to_string(),
         ca_fingerprint: ca.fingerprint_sha256(),
         email_enabled: false,
+        releases,
     };
     tokio::spawn(operator_service::serve(
         api,
@@ -281,6 +284,52 @@ async fn operator_pairs_an_agent_and_runs_a_command(pool: PgPool) {
         for k in ["compliance_reasons", "held_updates", "last_check_failed"] {
             assert!(show[k].is_string(), "{k} is shown with Compliance");
         }
+    }
+
+    assert_eq!(show["agent_target"], rustyrmm_agent::self_update::TARGET);
+
+    // Agent update: the Server hosts a release; this test Agent is not the installed service,
+    // so it refuses and the update ends failed with its reason.
+    #[cfg(unix)]
+    {
+        let dir = rig
+            ._state
+            .path()
+            .join("agent-releases/9.0.0")
+            .join(rustyrmm_agent::self_update::TARGET);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("rustyrmm-agent"),
+            "#!/bin/sh\necho rustyrmm-agent 9.0.0\n",
+        )
+        .unwrap();
+        let r = rig.clone();
+        let (releases, update, unknown) = blocking(move || {
+            (
+                r.json(&["agent", "releases"]),
+                r.json(&["agent", "update", "9.0.0", "--environment", "lab"]),
+                r.cli(&["agent", "update", "9.9.9", "--environment", "lab"]),
+            )
+        })
+        .await;
+        assert_eq!(releases[0]["version"], "9.0.0");
+        assert_eq!(update["updates"][0]["to"], "9.0.0");
+        assert_eq!(update["skipped"].as_array().unwrap().len(), 0);
+        assert!(String::from_utf8_lossy(&unknown.stderr).contains("no Agent release 9.9.9"));
+        let mut last = serde_json::Value::Null;
+        for _ in 0..100 {
+            let (r, h) = (rig.clone(), hostname.clone());
+            last = blocking(move || r.json(&["agent", "updates", &h])).await;
+            if last[0]["status"] != "pending" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(last[0]["status"], "failed", "{last}");
+        assert!(last[0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("not running as the installed service"));
     }
 
     let (r, h) = (rig.clone(), hostname.clone());
