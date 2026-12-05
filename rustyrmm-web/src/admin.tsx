@@ -733,6 +733,94 @@ function EmailEditor({ username, email, onSaved, onSessionEnded }: { username: s
   );
 }
 
+/** A Reset password button per Operator; opens an inline form. A successful reset calls onReset. */
+function ResetPassword({ username, isSelf, onReset, onSessionEnded }: { username: string; isSelf: boolean; onReset: () => void; onSessionEnded: () => void }) {
+  const [open, setOpen] = useState(false);
+  const [value, setValue] = useState("");
+  const [shown, setShown] = useState(false);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const failed = failHandler(onSessionEnded, setError);
+
+  const close = () => {
+    setOpen(false);
+    setValue("");
+    setShown(false);
+    setError("");
+  };
+  const submit = (e: Event) => {
+    e.preventDefault();
+    setBusy(true);
+    setError("");
+    api
+      .resetPassword({ username, newPassword: value })
+      .then(() => {
+        if (isSelf) {
+          onSessionEnded();
+        } else {
+          close();
+          onReset();
+        }
+      })
+      .catch(failed)
+      .finally(() => {
+        setBusy(false);
+      });
+  };
+
+  if (!open) {
+    return (
+      <button
+        aria-label={`Reset password of ${username}`}
+        onClick={() => {
+          setOpen(true);
+        }}
+      >
+        Reset password
+      </button>
+    );
+  }
+  return (
+    <form class="inline" onSubmit={submit}>
+      {isSelf && <p role="status">This is your own account: you will be signed out after the reset.</p>}
+      <label>
+        New password for {username} (at least 12 characters)
+        <input
+          {...(shown ? { type: "text" as const } : { type: "password" as const })}
+          autocomplete="new-password"
+          minLength={12}
+          value={value}
+          onInput={(e) => {
+            setValue(e.currentTarget.value);
+          }}
+          required
+        />
+      </label>
+      <label class="check">
+        <input
+          type="checkbox"
+          checked={shown}
+          onChange={(e) => {
+            setShown(e.currentTarget.checked);
+          }}
+        />
+        Show
+      </label>
+      <button type="submit" disabled={busy}>
+        {busy ? "Resetting…" : "Reset"}
+      </button>{" "}
+      <button type="button" onClick={close}>
+        Cancel
+      </button>
+      {error && (
+        <p class="error" role="alert">
+          {error}
+        </p>
+      )}
+    </form>
+  );
+}
+
 export function Operators({ isAdmin, onSessionEnded }: { isAdmin: boolean; onSessionEnded: () => void }) {
   const [username, setUsername] = useState("");
   const [email, setEmail] = useState("");
@@ -743,6 +831,13 @@ export function Operators({ isAdmin, onSessionEnded }: { isAdmin: boolean; onSes
   const [busy, setBusy] = useState(false);
   const [operators, setOperators] = useState<OperatorInfo[] | undefined>(undefined);
   const [me, setMe] = useState<{ username: string; email: string } | undefined>(undefined);
+  const [current, setCurrent] = useState("");
+  const [newPassword, setNewPassword] = useState("");
+  const [confirm, setConfirm] = useState("");
+  const [changeError, setChangeError] = useState("");
+  const [changed, setChanged] = useState(false);
+  const [changing, setChanging] = useState(false);
+  const [resetDone, setResetDone] = useState("");
   const failed = failHandler(onSessionEnded, setError);
 
   const load = () => {
@@ -762,6 +857,29 @@ export function Operators({ isAdmin, onSessionEnded }: { isAdmin: boolean; onSes
     }
   };
   useEffect(load, [isAdmin]);
+
+  const changePassword = (e: Event) => {
+    e.preventDefault();
+    setChanged(false);
+    setChangeError("");
+    if (confirm !== newPassword) {
+      setChangeError("New passwords do not match.");
+      return;
+    }
+    setChanging(true);
+    api
+      .changePassword({ currentPassword: current, newPassword })
+      .then(() => {
+        setCurrent("");
+        setNewPassword("");
+        setConfirm("");
+        setChanged(true);
+      })
+      .catch(failHandler(onSessionEnded, setChangeError))
+      .finally(() => {
+        setChanging(false);
+      });
+  };
 
   const submit = (e: Event) => {
     e.preventDefault();
@@ -788,9 +906,59 @@ export function Operators({ isAdmin, onSessionEnded }: { isAdmin: boolean; onSes
     <main>
       <h2>Your email address</h2>
       {me && <EmailEditor key={me.email} username={me.username} email={me.email} onSaved={load} onSessionEnded={onSessionEnded} />}
+      <h2>Change your password</h2>
+      <form class="stack" onSubmit={changePassword}>
+          <label>
+            Current password
+            <input
+              type="password"
+              autocomplete="current-password"
+              value={current}
+              onInput={(e) => {
+                setCurrent(e.currentTarget.value);
+              }}
+              required
+            />
+          </label>
+          <label>
+            New password (at least 12 characters)
+            <input
+              type="password"
+              autocomplete="new-password"
+              minLength={12}
+              value={newPassword}
+              onInput={(e) => {
+                setNewPassword(e.currentTarget.value);
+              }}
+              required
+            />
+          </label>
+          <label>
+            Confirm new password
+            <input
+              type="password"
+              autocomplete="new-password"
+              value={confirm}
+              onInput={(e) => {
+                setConfirm(e.currentTarget.value);
+              }}
+              required
+            />
+          </label>
+        <button type="submit" disabled={changing}>
+          {changing ? "Changing…" : "Change password"}
+        </button>
+        {changeError && (
+          <p class="error" role="alert">
+            {changeError}
+          </p>
+        )}
+        {changed && <p role="status">Password changed. Your other sign-in sessions were ended.</p>}
+      </form>
       {isAdmin && (
         <>
           <h2>Operators</h2>
+          {resetDone && <p role="status">Password reset for {resetDone}.</p>}
           {operators && (
             <div class="scroll">
             <table>
@@ -799,6 +967,7 @@ export function Operators({ isAdmin, onSessionEnded }: { isAdmin: boolean; onSes
                   <th>Username</th>
                   <th>Email</th>
                   <th>Admin</th>
+                  <th>Password</th>
                 </tr>
               </thead>
               <tbody>
@@ -809,6 +978,16 @@ export function Operators({ isAdmin, onSessionEnded }: { isAdmin: boolean; onSes
                       <EmailEditor key={o.email ?? ""} username={o.username} email={o.email ?? ""} onSaved={load} onSessionEnded={onSessionEnded} />
                     </td>
                     <td>{o.isAdmin ? "Yes" : ""}</td>
+                    <td>
+                      <ResetPassword
+                        username={o.username}
+                        isSelf={o.username === me?.username}
+                        onReset={() => {
+                          setResetDone(o.username);
+                        }}
+                        onSessionEnded={onSessionEnded}
+                      />
+                    </td>
                   </tr>
                 ))}
               </tbody>
