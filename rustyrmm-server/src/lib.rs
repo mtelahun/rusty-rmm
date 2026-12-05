@@ -12,6 +12,7 @@ pub mod email;
 pub mod holds;
 pub mod ingest;
 pub mod jobs;
+pub mod login_limit;
 pub mod operator_service;
 pub mod operators;
 pub mod pairing;
