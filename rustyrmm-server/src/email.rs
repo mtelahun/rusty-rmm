@@ -89,6 +89,7 @@ impl SmtpArgs {
 }
 
 /// One Endpoint's change in a digest.
+#[derive(Clone)]
 pub struct Change {
     pub endpoint_id: Uuid,
     pub hostname: String,
@@ -104,7 +105,7 @@ pub struct Change {
 }
 
 /// Every kind in digest order, with its title (capitalised in the body).
-const KINDS: [(NotificationKind, &str); 15] = [
+pub(crate) const KINDS: [(NotificationKind, &str); 15] = [
     (NotificationKind::WentOffline, "went offline"),
     (NotificationKind::BackOnline, "back online"),
     (NotificationKind::WentBehind, "went behind"),

@@ -7,6 +7,7 @@ use clap::{Parser, Subcommand};
 use rustyrmm_proto::agent::v1::agent_service_server::AgentServiceServer;
 use rustyrmm_server::{
     agent_service, agent_updates, ca, db, email, jobs, operator_service, operators, sessions,
+    webhooks,
 };
 
 #[derive(Parser)]
@@ -69,6 +70,10 @@ enum Command {
         /// Base URL of the web UI (e.g. https://rmm.example.com:8443), for links in emails.
         #[arg(long, env = "RUSTYRMM_PUBLIC_URL")]
         public_url: Option<String>,
+        /// Let webhooks post to private, loopback and link-local addresses (for labs and tests);
+        /// https is still required.
+        #[arg(long, env = "RUSTYRMM_WEBHOOK_ALLOW_PRIVATE_ADDRESSES")]
+        webhook_allow_private_addresses: bool,
         #[command(flatten)]
         smtp: Box<email::SmtpArgs>,
     },
@@ -108,6 +113,7 @@ async fn main() -> anyhow::Result<()> {
             sample_retention_days,
             rollup_retention_days,
             public_url,
+            webhook_allow_private_addresses,
             smtp,
         } => {
             let smtp = (*smtp).resolve(public_url.as_deref())?;
@@ -128,6 +134,12 @@ async fn main() -> anyhow::Result<()> {
             if let Some(smtp) = smtp {
                 tokio::spawn(email::run(pool.clone(), smtp));
             }
+            let webhook_tls = webhooks::client_config();
+            tokio::spawn(webhooks::run(
+                pool.clone(),
+                webhook_tls.clone(),
+                webhook_allow_private_addresses,
+            ));
             let ca = Arc::new(ca::Ca::load_or_create(&state_dir)?);
             let releases = agent_updates::Releases::new(
                 agent_releases_dir.unwrap_or_else(|| state_dir.join("agent-releases")),
@@ -138,7 +150,8 @@ async fn main() -> anyhow::Result<()> {
                 retention,
                 sessions.clone(),
                 chrono::Utc::now(),
-                public_url.filter(|_| email_enabled),
+                public_url.clone(),
+                email_enabled,
             ));
             println!(
                 "Agent CA fingerprint (SHA-256): {}",
@@ -150,6 +163,9 @@ async fn main() -> anyhow::Result<()> {
                 agent_address: format!("{}:{}", agent_names[0], agent_listen.port()),
                 ca_fingerprint: ca.fingerprint_sha256(),
                 email_enabled,
+                webhook_allow_private: webhook_allow_private_addresses,
+                public_url,
+                webhook_tls,
                 releases: releases.clone(),
                 login_limiter: Default::default(),
             };

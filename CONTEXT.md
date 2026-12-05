@@ -57,7 +57,7 @@ A condition on an Endpoint that needs an Operator's attention, of one kind: offl
 _Avoid_: Incident, alarm
 
 **Notification**:
-A message to one Operator through one channel (the web UI, email, or both, chosen per recipient) about an Alert of any kind opening or resolving: went offline, back online, went behind, no longer behind, not back after reboot, back after reboot, or back without rebooting (these three name the Endpoint and when its Update Install finished), high CPU, CPU back to normal, high memory, memory back to normal, disk almost full, or disk back to normal (these six carry what was measured), service down or service back up (these two name the service). Operators in the Environment's recipient list who can access it each get their own; email batches one check's changes in an Environment into a single digest.
+A message to one Operator through one channel (the web UI, email, or both, chosen per recipient) about an Alert of any kind opening or resolving: went offline, back online, went behind, no longer behind, not back after reboot, back after reboot, or back without rebooting (these three name the Endpoint and when its Update Install finished), high CPU, CPU back to normal, high memory, memory back to normal, disk almost full, or disk back to normal (these six carry what was measured), service down or service back up (these two name the service). Operators in the Environment's recipient list who can access it each get their own; email batches one check's changes in an Environment into a single digest. An Environment's webhooks (Slack, Teams or generic JSON) also get one post per check run's digest, whatever its recipients' channels.
 _Avoid_: Alert (that is the condition, not the message)
 
 **Revoked**:

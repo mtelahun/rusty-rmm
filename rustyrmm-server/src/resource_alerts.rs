@@ -9,7 +9,7 @@ use rustyrmm_proto::operator::v1::AlertSeverity;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::jobs::{notify_recipients, queue_digests, Digests};
+use crate::jobs::{notify_recipients, queue_digests, Digests, Links};
 
 /// CPU and memory are averaged over the Samples received in this window; disk uses the latest.
 pub const WINDOW: chrono::Duration = chrono::Duration::minutes(15);
@@ -150,11 +150,12 @@ fn disk_detail(usage: &[(String, f64)], threshold: i32) -> Option<(f64, String)>
 /// Offline Endpoint keeps its open Alerts. An Alert resolved by hand is not reopened until the
 /// value has dropped under. Notifies like `check_offline_alerts`. Returns the Alerts opened plus
 /// resolved.
-pub async fn check_resource_alerts(
+pub async fn check_resource_alerts<'a>(
     pool: &PgPool,
     now: DateTime<Utc>,
-    public_url: Option<&str>,
+    links: impl Into<Links<'a>>,
 ) -> sqlx::Result<u64> {
+    let links = links.into();
     let since = now - WINDOW;
     let open: HashMap<(Uuid, i16), Uuid> = sqlx::query_as::<_, (Uuid, i16, Uuid)>(
         "SELECT endpoint_id, kind, id FROM alerts WHERE kind BETWEEN 4 AND 6 AND resolved_at IS NULL",
@@ -254,30 +255,26 @@ pub async fn check_resource_alerts(
                 }
                 _ => continue,
             };
-            let mut pending = Vec::new();
+            let mut pending = None;
             if let Some(n) = notify {
-                pending = notify_recipients(
-                    &mut tx,
-                    (c.id, c.environment_id, &c.hostname),
-                    (n, now, None),
-                    detail.as_deref(),
-                    now,
-                    public_url,
-                )
-                .await?;
+                pending = Some(
+                    notify_recipients(
+                        &mut tx,
+                        (c.id, c.environment_id, &c.hostname),
+                        (n, now, None),
+                        detail.as_deref(),
+                        now,
+                        links,
+                    )
+                    .await?,
+                );
             }
             tx.commit().await?;
-            for (operator_id, change) in pending {
-                digests
-                    .entry((operator_id, c.environment_id))
-                    .or_insert_with(|| (c.environment_name.clone(), Vec::new()))
-                    .1
-                    .push(change);
-            }
+            digests.add(c.environment_id, &c.environment_name, pending);
             changed += 1;
         }
     }
-    queue_digests(pool, digests, public_url).await;
+    queue_digests(pool, digests, links).await;
     Ok(changed)
 }
 

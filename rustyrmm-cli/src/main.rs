@@ -323,6 +323,41 @@ enum EnvCmd {
         #[command(subcommand)]
         command: PolicyCmd,
     },
+    /// Webhooks that get each check run's digest (Admins only).
+    Webhook {
+        #[command(subcommand)]
+        command: WebhookCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum WebhookCmd {
+    /// Add a webhook; its secret is shown once.
+    Add {
+        /// Environment name or id.
+        environment: String,
+        /// The https URL to post to.
+        #[arg(long)]
+        url: String,
+        #[arg(long, value_parser = ["slack", "teams", "json"])]
+        format: String,
+    },
+    List {
+        /// Environment name or id.
+        environment: String,
+    },
+    #[command(name = "rm")]
+    Remove {
+        /// Environment name or id.
+        environment: String,
+        id: String,
+    },
+    /// Post a sample digest now and report the result.
+    Test {
+        /// Environment name or id.
+        environment: String,
+        id: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -946,6 +981,77 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                         });
                         let p = api.client.set_update_policy(req).await.map_err(status)?;
                         println!("{}", render_policy(&p.into_inner(), None, json));
+                    }
+                },
+                EnvCmd::Webhook { command } => match command {
+                    WebhookCmd::Add {
+                        environment,
+                        url,
+                        format,
+                    } => {
+                        let environment_id = environment_id(&mut api, &environment).await?;
+                        let req = api.req(AddEnvironmentWebhookRequest {
+                            environment_id,
+                            url,
+                            format,
+                        });
+                        let w = api
+                            .client
+                            .add_environment_webhook(req)
+                            .await
+                            .map_err(status)?
+                            .into_inner();
+                        println!(
+                            "{}",
+                            details(
+                                &[
+                                    ("id", w.id),
+                                    ("format", w.format),
+                                    ("host", w.host),
+                                    ("secret", w.secret),
+                                ],
+                                json
+                            )
+                        );
+                        if !json {
+                            eprintln!("The secret is shown only once.");
+                        }
+                    }
+                    WebhookCmd::List { environment } => {
+                        let environment_id = environment_id(&mut api, &environment).await?;
+                        let req = api.req(ListEnvironmentWebhooksRequest { environment_id });
+                        let r = api
+                            .client
+                            .list_environment_webhooks(req)
+                            .await
+                            .map_err(status)?
+                            .into_inner();
+                        let mut t = Table::new(&["id", "format", "host", "created"]);
+                        for w in r.webhooks {
+                            t.row(vec![w.id, w.format, w.host, time(w.created_at.as_ref())]);
+                        }
+                        println!("{}", t.render(json));
+                    }
+                    WebhookCmd::Remove { environment, id } => {
+                        let environment_id = environment_id(&mut api, &environment).await?;
+                        let req = api.req(EnvironmentWebhookRequest {
+                            environment_id,
+                            id: id.clone(),
+                        });
+                        api.client
+                            .remove_environment_webhook(req)
+                            .await
+                            .map_err(status)?;
+                        println!("Removed webhook {id}");
+                    }
+                    WebhookCmd::Test { environment, id } => {
+                        let environment_id = environment_id(&mut api, &environment).await?;
+                        let req = api.req(EnvironmentWebhookRequest { environment_id, id });
+                        api.client
+                            .test_environment_webhook(req)
+                            .await
+                            .map_err(status)?;
+                        println!("The webhook accepted the test post.");
                     }
                 },
                 EnvCmd::Member { command } => {

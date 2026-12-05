@@ -5,7 +5,7 @@ use rustyrmm_proto::operator::v1::AlertSeverity;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::jobs::{notify_recipients, queue_digests, Digests};
+use crate::jobs::{notify_recipients, queue_digests, Digests, Links};
 
 /// `alerts.kind` of a service down Alert.
 const SERVICE_DOWN: i16 = 7;
@@ -41,11 +41,12 @@ struct Row {
 /// silently. A stale report changes nothing, so an Offline Endpoint keeps its open Alerts. An
 /// Alert resolved by hand is not reopened until the service has run again. "Not found" opens
 /// nothing. Notifies like `check_resource_alerts`. Returns the Alerts opened plus resolved.
-pub async fn check_service_alerts(
+pub async fn check_service_alerts<'a>(
     pool: &PgPool,
     now: DateTime<Utc>,
-    public_url: Option<&str>,
+    links: impl Into<Links<'a>>,
 ) -> sqlx::Result<u64> {
+    let links = links.into();
     sqlx::query(
         "UPDATE alerts a SET resolved_by_hand = false
          WHERE a.kind = $1 AND a.resolved_by_hand
@@ -136,29 +137,25 @@ pub async fn check_service_alerts(
                 (Some(WENT_DOWN), format!("{} is not running", r.service))
             }
         };
-        let mut pending = Vec::new();
+        let mut pending = None;
         if let Some(kind) = kind {
-            pending = notify_recipients(
-                &mut tx,
-                (r.endpoint_id, r.environment_id, &r.hostname),
-                (kind, now, None),
-                Some(&text),
-                now,
-                public_url,
-            )
-            .await?;
+            pending = Some(
+                notify_recipients(
+                    &mut tx,
+                    (r.endpoint_id, r.environment_id, &r.hostname),
+                    (kind, now, None),
+                    Some(&text),
+                    now,
+                    links,
+                )
+                .await?,
+            );
         }
         tx.commit().await?;
-        for (operator_id, change) in pending {
-            digests
-                .entry((operator_id, r.environment_id))
-                .or_insert_with(|| (r.environment_name.clone(), Vec::new()))
-                .1
-                .push(change);
-        }
+        digests.add(r.environment_id, &r.environment_name, pending);
         changed += 1;
     }
-    queue_digests(pool, digests, public_url).await;
+    queue_digests(pool, digests, links).await;
     Ok(changed)
 }
 

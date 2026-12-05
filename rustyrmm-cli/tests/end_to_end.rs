@@ -99,6 +99,9 @@ async fn start(pool: PgPool) -> Rig {
         agent_address: agent_addr.to_string(),
         ca_fingerprint: ca.fingerprint_sha256(),
         email_enabled: false,
+        webhook_allow_private: true,
+        public_url: Some("https://rmm.example.com".to_string()),
+        webhook_tls: rustyrmm_server::webhooks::client_config(),
         releases,
         login_limiter: Default::default(),
     };
@@ -171,6 +174,30 @@ async fn operator_pairs_an_agent_and_runs_a_command(pool: PgPool) {
         ]);
         assert_eq!(set["enabled"], true);
         assert_eq!(set["length_hours"], 3);
+        let hook = r.json(&[
+            "env",
+            "webhook",
+            "add",
+            "lab",
+            "--url",
+            "https://127.0.0.1:9/hook",
+            "--format",
+            "json",
+        ]);
+        assert_eq!(hook["host"], "127.0.0.1");
+        assert!(hook["secret"].as_str().is_some_and(|s| !s.is_empty()));
+        let listed = r.cli(&["env", "webhook", "list", "lab"]);
+        let listed = String::from_utf8_lossy(&listed.stdout).into_owned();
+        assert!(listed.contains("127.0.0.1") && !listed.contains("/hook"));
+        let id = hook["id"].as_str().unwrap().to_string();
+        assert!(r
+            .cli(&["env", "webhook", "rm", "lab", &id])
+            .status
+            .success());
+        assert_eq!(
+            r.json(&["env", "webhook", "list", "lab"]),
+            serde_json::json!([])
+        );
         let by_name = r.json(&[
             "updates",
             "hold",
