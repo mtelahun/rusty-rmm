@@ -76,9 +76,11 @@ An Admin can add webhooks to an Environment (`rustyrmm env webhook add`, see the
 | `slack`, `teams` | `{"text": "<subject>\n\n<digest>"}` |
 | `json` | `{"environment", "subject", "text", "changes": [{"endpoint_id", "hostname", "kind", "last_seen_at", "offline_seconds", "detail"}]}` |
 
+Slack text escapes `&`, `<` and `>` (as `&amp;`, `&lt;` and `&gt;`), so a hostname or detail can't become a Slack link or mention. Teams and `json` bodies are not escaped.
+
 A `json` post carries `X-RustyRMM-Signature: sha256=<hex>`, the HMAC-SHA256 of the exact body bytes keyed with the webhook's secret (UTF-8). `add` prints the secret once; it is not shown again. Slack and Teams posts are not signed. Webhook URLs are credentials: `list` and the audit log show only the host, and the Server never logs the URL.
 
-Only `https://` URLs are allowed, and the host must resolve to public addresses: loopback, private (`10/8`, `172.16/12`, `192.168/16`), link-local (`169.254/16`, including cloud metadata), unique-local and unspecified addresses are refused on add, on test and before every post. The Server connects to the address it checked, and does not follow redirects. For a lab or a receiver on your own network, set `--webhook-allow-private-addresses` (`RUSTYRMM_WEBHOOK_ALLOW_PRIVATE_ADDRESSES=true`); it turns off only the address check, never `https`.
+Only `https://` URLs are allowed, and the host must resolve to public addresses: loopback, private (`10/8`, `172.16/12`, `192.168/16`), CGNAT (`100.64/10`), link-local (`169.254/16`, including cloud metadata), multicast, unique-local and unspecified addresses are refused on add, on test and before every post. So are IPv4-mapped (`::ffff:a.b.c.d`) and IPv4-compatible (`::a.b.c.d`), NAT64 (`64:ff9b::/96`) and 6to4 (`2002::/16`) addresses that embed a refused IPv4 address, and NAT64 local-use `64:ff9b:1::/48`. The name lookup has a 5 s limit; a slower lookup fails the post, which is then retried. The Server connects to the address it checked, and does not follow redirects. For a lab or a receiver on your own network, set `--webhook-allow-private-addresses` (`RUSTYRMM_WEBHOOK_ALLOW_PRIVATE_ADDRESSES=true`); it turns off only the address check, never `https`.
 
 Only a 2xx answer counts as delivered. A failed post is retried after 1, 5 and 25 minutes, then every 25 minutes, and dropped with a line in the journal once it is 24 hours old. A post is recorded as delivered right after the receiver answers; if the Server crashes mid-post, it may be sent again once about 15 minutes have passed.
 
