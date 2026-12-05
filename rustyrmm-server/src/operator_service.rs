@@ -9266,7 +9266,6 @@ mod tests {
             behind_days: 30,
             behind_windows: 3,
             stale_days: 10,
-            ..Default::default()
         };
         let set = |policy: UpdatePolicy| {
             authed(
@@ -9591,7 +9590,7 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        let rows: Vec<(
+        type Row = (
             Uuid,
             DateTime<Utc>,
             String,
@@ -9599,7 +9598,8 @@ mod tests {
             Option<Uuid>,
             String,
             serde_json::Value,
-        )> = sqlx::query_as(
+        );
+        let rows: Vec<Row> = sqlx::query_as(
             "SELECT id, at, actor, environment_id, target_id, target_name, detail
                  FROM audit_log WHERE action = 'set_update_policy' ORDER BY id",
         )
