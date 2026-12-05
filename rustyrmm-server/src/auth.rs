@@ -10,7 +10,7 @@ use std::time::Instant;
 use tonic::{Request, Status};
 use uuid::Uuid;
 
-use crate::login_limit::LoginLimiter;
+use crate::login_limit::{LoginLimiter, MAX_USERNAME_LEN};
 use crate::pairing::hash_secret;
 
 pub const SESSION_TTL: chrono::Duration = chrono::Duration::hours(12);
@@ -54,9 +54,13 @@ pub async fn login(
     password: &str,
 ) -> Result<(String, DateTime<Utc>), Status> {
     let ip_text = ip.map_or("unknown".to_string(), |ip| ip.to_string());
-    let Some(attempt) = limiter.begin(Instant::now(), ip, username) else {
+    let logged: String = username.chars().take(64).collect();
+    let attempt = (username.len() <= MAX_USERNAME_LEN)
+        .then(|| limiter.begin(Instant::now(), ip, username))
+        .flatten();
+    let Some(attempt) = attempt else {
         verify(&DUMMY_HASH, password);
-        eprintln!("warn: login refused (locked): username {username:?}, ip {ip_text}");
+        eprintln!("warn: login refused: username {logged:?}, ip {ip_text}");
         return Err(Status::unauthenticated("wrong username or password"));
     };
     // The share lock makes a concurrent password update wait for this login, then end its session.
@@ -71,7 +75,7 @@ pub async fn login(
     let (id, hash) = row.unwrap_or_else(|| (Uuid::nil(), DUMMY_HASH.clone()));
     if !verify(&hash, password) || id.is_nil() {
         attempt.failed(Instant::now());
-        eprintln!("warn: login failed: username {username:?}, ip {ip_text}");
+        eprintln!("warn: login failed: username {logged:?}, ip {ip_text}");
         return Err(Status::unauthenticated("wrong username or password"));
     }
     attempt.succeeded();
@@ -267,5 +271,15 @@ mod tests {
         try_login(&pool, &l, "admin", "right password")
             .await
             .unwrap();
+    }
+
+    #[sqlx::test]
+    async fn overlong_usernames_are_refused_and_not_stored(pool: PgPool) {
+        let l = LoginLimiter::default();
+        let long = "x".repeat(MAX_USERNAME_LEN + 1);
+        let err = try_login(&pool, &l, &long, "pw").await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+        assert_eq!(err.message(), "wrong username or password");
+        assert_eq!(l.tracked_usernames(), 0);
     }
 }

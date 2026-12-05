@@ -7,6 +7,8 @@ use std::time::{Duration, Instant};
 
 pub const MAX_FAILURES_PER_USERNAME: u32 = 5;
 pub const MAX_FAILURES_PER_IP: u32 = 20;
+/// Longer usernames are never stored or logged in full: they can't exist, and the input is unauthenticated.
+pub const MAX_USERNAME_LEN: usize = 256;
 /// Failures count for this long after the latest one; at that point the lock lifts.
 pub const WINDOW: Duration = Duration::from_secs(15 * 60);
 
@@ -104,6 +106,13 @@ impl LoginLimiter {
             ip,
             outcome: Outcome::Dropped,
         })
+    }
+}
+
+#[cfg(test)]
+impl LoginLimiter {
+    pub(crate) fn tracked_usernames(&self) -> usize {
+        self.state.lock().unwrap().usernames.len()
     }
 }
 
