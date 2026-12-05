@@ -73,8 +73,12 @@ export function Software({ onSessionEnded }: { onSessionEnded: () => void }) {
       <form class="inline" onSubmit={submit}>
         <label>
           Name
-          <input value={name} onInput={(e) => setName(e.currentTarget.value)} />
-          {hint && <small class="error">{hint}</small>}
+          <input
+            value={name}
+            onInput={(e) => setName(e.currentTarget.value)}
+            aria-invalid={hint ? "true" : undefined}
+            aria-describedby={hint ? "name-hint" : undefined}
+          />
         </label>
         <label>
           Version
@@ -95,6 +99,11 @@ export function Software({ onSessionEnded }: { onSessionEnded: () => void }) {
           Search
         </button>
       </form>
+      {hint && (
+        <p class="error" id="name-hint">
+          {hint}
+        </p>
+      )}
       {error && (
         <p class="error" role="alert">
           {error}
