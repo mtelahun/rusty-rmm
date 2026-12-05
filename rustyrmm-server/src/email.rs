@@ -249,7 +249,7 @@ where
     let due: Vec<(Uuid, Uuid, Option<String>, String, String, i32)> = sqlx::query_as(
         "SELECT b.id, b.operator_id, o.email, b.subject, b.body, b.attempts
          FROM email_outbox b JOIN operators o ON o.id = b.operator_id
-         WHERE b.next_attempt_at <= now()
+         WHERE b.next_attempt_at <= now() AND o.disabled_at IS NULL
          ORDER BY b.next_attempt_at LIMIT $1
          FOR UPDATE OF b SKIP LOCKED",
     )

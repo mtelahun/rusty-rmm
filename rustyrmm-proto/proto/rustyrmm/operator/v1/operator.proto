@@ -32,6 +32,11 @@ service OperatorService {
   rpc ListOperators(ListOperatorsRequest) returns (ListOperatorsResponse);
   // Idempotent. FAILED_PRECONDITION when removing the last Admin.
   rpc SetAdmin(SetAdminRequest) returns (SetAdminResponse);
+  // Disabled Operators can't sign in; disabling ends their sessions and drops their queued email.
+  // Both idempotent. NOT_FOUND for an unknown username, FAILED_PRECONDITION when disabling the
+  // last enabled Admin.
+  rpc DisableOperator(DisableOperatorRequest) returns (DisableOperatorResponse);
+  rpc EnableOperator(EnableOperatorRequest) returns (EnableOperatorResponse);
   // NOT_FOUND for an unknown username, INVALID_ARGUMENT for a short new password. Ends all of the
   // Operator's sign-in sessions, the caller's too when it resets its own password.
   rpc ResetPassword(ResetPasswordRequest) returns (ResetPasswordResponse);
@@ -200,6 +205,7 @@ message OperatorInfo {
   repeated string environment_ids = 3;
   // Unset when the Operator has none yet.
   optional string email = 4;
+  bool disabled = 5;
 }
 message ListOperatorsResponse {
   repeated OperatorInfo operators = 1;
@@ -210,6 +216,15 @@ message SetAdminRequest {
   bool is_admin = 2;
 }
 message SetAdminResponse {}
+
+message DisableOperatorRequest {
+  string username = 1;
+}
+message DisableOperatorResponse {}
+message EnableOperatorRequest {
+  string username = 1;
+}
+message EnableOperatorResponse {}
 
 message ChangePasswordRequest {
   string current_password = 1;

@@ -2156,8 +2156,8 @@ impl OperatorService for OperatorApi {
     ) -> Result<Response<ListOperatorsResponse>, Status> {
         require_admin(&authenticate(&self.pool, &req).await?)?;
         // Not paged: there are few Operators.
-        let rows: Vec<(String, bool, Option<String>, Vec<Uuid>)> = sqlx::query_as(
-            "SELECT o.username, o.is_admin, o.email,
+        let rows: Vec<(String, bool, Option<String>, bool, Vec<Uuid>)> = sqlx::query_as(
+            "SELECT o.username, o.is_admin, o.email, o.disabled_at IS NOT NULL,
                     coalesce(array_agg(m.environment_id ORDER BY m.environment_id)
                              FILTER (WHERE m.environment_id IS NOT NULL), '{}')
              FROM operators o LEFT JOIN environment_members m ON m.operator_id = o.id
@@ -2169,10 +2169,11 @@ impl OperatorService for OperatorApi {
         Ok(Response::new(ListOperatorsResponse {
             operators: rows
                 .into_iter()
-                .map(|(username, is_admin, email, ids)| OperatorInfo {
+                .map(|(username, is_admin, email, disabled, ids)| OperatorInfo {
                     username,
                     is_admin,
                     email,
+                    disabled,
                     environment_ids: ids.iter().map(Uuid::to_string).collect(),
                 })
                 .collect(),
@@ -2193,6 +2194,26 @@ impl OperatorService for OperatorApi {
                 e => internal(e),
             })?;
         Ok(Response::new(SetAdminResponse {}))
+    }
+
+    async fn disable_operator(
+        &self,
+        req: Request<DisableOperatorRequest>,
+    ) -> Result<Response<DisableOperatorResponse>, Status> {
+        require_admin(&authenticate(&self.pool, &req).await?)?;
+        let DisableOperatorRequest { username } = req.into_inner();
+        set_disabled(&self.pool, &username, true).await?;
+        Ok(Response::new(DisableOperatorResponse {}))
+    }
+
+    async fn enable_operator(
+        &self,
+        req: Request<EnableOperatorRequest>,
+    ) -> Result<Response<EnableOperatorResponse>, Status> {
+        require_admin(&authenticate(&self.pool, &req).await?)?;
+        let EnableOperatorRequest { username } = req.into_inner();
+        set_disabled(&self.pool, &username, false).await?;
+        Ok(Response::new(EnableOperatorResponse {}))
     }
 
     async fn change_password(
@@ -2281,6 +2302,16 @@ impl OperatorService for OperatorApi {
         .map_err(internal)?;
         Ok(Response::new(EnvironmentMemberResponse {}))
     }
+}
+
+async fn set_disabled(pool: &PgPool, username: &str, disabled: bool) -> Result<(), Status> {
+    operators::set_disabled(pool, username, disabled)
+        .await
+        .map_err(|e| match e {
+            SetAdminError::NoSuchOperator(_) => Status::not_found(e.to_string()),
+            SetAdminError::LastAdmin => Status::failed_precondition(e.to_string()),
+            e => internal(e),
+        })
 }
 
 fn require_admin(operator: &Operator) -> Result<(), Status> {
@@ -5974,6 +6005,149 @@ mod tests {
                 .map(|o| (o.username.as_str(), o.is_admin))
                 .collect::<Vec<_>>(),
             [("admin", false), ("bob", true)]
+        );
+    }
+
+    #[sqlx::test]
+    async fn disable_and_enable_are_admin_only_and_guard_the_last_enabled_admin(pool: PgPool) {
+        let (mut client, _pool) = start(pool).await;
+        let admin = login(&mut client, "admin", PASSWORD).await.unwrap();
+        for name in ["bob", "carol"] {
+            add_user(&mut client, &admin, name).await;
+        }
+        let bob = login(&mut client, "bob", PASSWORD).await.unwrap();
+        let disable = |name: &str| DisableOperatorRequest {
+            username: name.into(),
+        };
+        let enable = |name: &str| EnableOperatorRequest {
+            username: name.into(),
+        };
+        let listed = |ops: Vec<OperatorInfo>| {
+            ops.iter()
+                .map(|o| (o.username.clone(), o.disabled))
+                .collect::<Vec<_>>()
+        };
+
+        // Non-Admins are refused and nothing changes.
+        assert_eq!(
+            code(
+                client
+                    .disable_operator(authed(disable("carol"), &bob))
+                    .await
+            ),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            code(client.enable_operator(authed(enable("carol"), &bob)).await),
+            tonic::Code::PermissionDenied
+        );
+        let list = |client: &mut OperatorServiceClient<Channel>, t: String| {
+            let mut client = client.clone();
+            async move {
+                client
+                    .list_operators(authed(ListOperatorsRequest {}, &t))
+                    .await
+                    .unwrap()
+                    .into_inner()
+                    .operators
+            }
+        };
+        assert!(list(&mut client, admin.clone())
+            .await
+            .iter()
+            .all(|o| !o.disabled));
+
+        // Unknown username; repeats are fine.
+        assert_eq!(
+            code(
+                client
+                    .disable_operator(authed(disable("nobody"), &admin))
+                    .await
+            ),
+            tonic::Code::NotFound
+        );
+        assert_eq!(
+            code(
+                client
+                    .enable_operator(authed(enable("nobody"), &admin))
+                    .await
+            ),
+            tonic::Code::NotFound
+        );
+        for _ in 0..2 {
+            client
+                .disable_operator(authed(disable("carol"), &admin))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            listed(list(&mut client, admin.clone()).await),
+            [
+                ("admin".into(), false),
+                ("bob".into(), false),
+                ("carol".into(), true)
+            ]
+        );
+        for _ in 0..2 {
+            client
+                .enable_operator(authed(enable("carol"), &admin))
+                .await
+                .unwrap();
+        }
+        client
+            .enable_operator(authed(enable("bob"), &admin))
+            .await
+            .unwrap();
+
+        // The only enabled Admin can't be disabled, even when another Admin is itself disabled.
+        let set = |name: &str| SetAdminRequest {
+            username: name.into(),
+            is_admin: true,
+        };
+        client.set_admin(authed(set("bob"), &admin)).await.unwrap();
+        client
+            .disable_operator(authed(disable("bob"), &admin))
+            .await
+            .unwrap();
+        assert_eq!(
+            code(
+                client
+                    .disable_operator(authed(disable("admin"), &admin))
+                    .await
+            ),
+            tonic::Code::FailedPrecondition
+        );
+        // A disabled Admin doesn't count for set_admin either.
+        assert_eq!(
+            code(
+                client
+                    .set_admin(authed(
+                        SetAdminRequest {
+                            username: "admin".into(),
+                            is_admin: false
+                        },
+                        &admin
+                    ))
+                    .await
+            ),
+            tonic::Code::FailedPrecondition
+        );
+        client
+            .enable_operator(authed(enable("bob"), &admin))
+            .await
+            .unwrap();
+        client
+            .disable_operator(authed(disable("admin"), &admin))
+            .await
+            .unwrap();
+        // The disabled Admin's own session has ended.
+        assert_eq!(
+            code(
+                client
+                    .list_operators(authed(ListOperatorsRequest {}, &admin))
+                    .await
+            ),
+            tonic::Code::Unauthenticated
         );
     }
 

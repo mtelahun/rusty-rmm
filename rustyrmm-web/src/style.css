@@ -251,6 +251,21 @@ form.inline {
   gap: 0.5rem;
 }
 
+form.inline label {
+  min-width: 0;
+}
+
+form.inline label.check {
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+}
+
+form.inline input:not([type="checkbox"]) {
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
 .stack {
   max-width: 24rem;
   display: grid;
