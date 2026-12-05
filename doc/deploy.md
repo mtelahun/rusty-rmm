@@ -67,6 +67,21 @@ Alert emails are off unless the Server knows an SMTP server. Set these in `/etc/
 
 The Server refuses to start if email is on and `--public-url` is missing or `--smtp-from` is not a valid mailbox. An Operator needs an email address to receive email. A failed send is retried after 1, 5 and 25 minutes, then dropped with a line in the journal. A message is recorded as sent right after SMTP accepts it; if the Server crashes mid-send, the message may be sent again once about 15 minutes have passed.
 
+### Webhook Notifications (optional)
+
+An Admin can add webhooks to an Environment (`rustyrmm env webhook add`, see the CLI README). Each check run that opens or resolves Alerts in the Environment posts its digest once to every webhook. Webhooks need `--public-url` (`RUSTYRMM_PUBLIC_URL`) for the links in the digest, but not SMTP; `add` is refused without it.
+
+| Format | Body |
+| --- | --- |
+| `slack`, `teams` | `{"text": "<subject>\n\n<digest>"}` |
+| `json` | `{"environment", "subject", "text", "changes": [{"endpoint_id", "hostname", "kind", "last_seen_at", "offline_seconds", "detail"}]}` |
+
+A `json` post carries `X-RustyRMM-Signature: sha256=<hex>`, the HMAC-SHA256 of the exact body bytes keyed with the webhook's secret (UTF-8). `add` prints the secret once; it is not shown again. Slack and Teams posts are not signed. Webhook URLs are credentials: `list` and the audit log show only the host, and the Server never logs the URL.
+
+Only `https://` URLs are allowed, and the host must resolve to public addresses: loopback, private (`10/8`, `172.16/12`, `192.168/16`), link-local (`169.254/16`, including cloud metadata), unique-local and unspecified addresses are refused on add, on test and before every post. The Server connects to the address it checked, and does not follow redirects. For a lab or a receiver on your own network, set `--webhook-allow-private-addresses` (`RUSTYRMM_WEBHOOK_ALLOW_PRIVATE_ADDRESSES=true`); it turns off only the address check, never `https`.
+
+Only a 2xx answer counts as delivered. A failed post is retried after 1, 5 and 25 minutes, then every 25 minutes, and dropped with a line in the journal once it is 24 hours old. A post is recorded as delivered right after the receiver answers; if the Server crashes mid-post, it may be sent again once about 15 minutes have passed.
+
 ## 5. Certificate (certbot)
 
 certbot runs standalone on port 80. The deploy hook copies the certificate and key to `/etc/rustyrmm/` (owner `rustyrmm`, 0600) and restarts the Server. It runs on issue and on every renewal. The Server reads the certificate only at startup, so the restart is required; Agents reconnect with backoff.

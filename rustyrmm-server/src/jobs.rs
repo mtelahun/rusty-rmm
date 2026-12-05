@@ -15,6 +15,7 @@ use crate::email;
 use crate::resource_alerts;
 use crate::sessions::Sessions;
 use crate::update_policy_runs;
+use crate::webhooks;
 use crate::{agent_updates, commands};
 
 #[derive(Clone, Copy, Debug)]
@@ -46,7 +47,12 @@ pub async fn run(
     sessions: Arc<Sessions>,
     started_at: DateTime<Utc>,
     public_url: Option<String>,
+    email: bool,
 ) {
+    let links = Links {
+        public_url: public_url.as_deref(),
+        email,
+    };
     let mut tick = tokio::time::interval(Duration::from_secs(60));
     for n in 0u64..=u64::MAX {
         tick.tick().await;
@@ -56,14 +62,7 @@ pub async fn run(
         );
         report(
             "offline alerts",
-            check_offline_alerts(
-                &pool,
-                &sessions,
-                started_at,
-                Utc::now(),
-                public_url.as_deref(),
-            )
-            .await,
+            check_offline_alerts(&pool, &sessions, started_at, Utc::now(), links).await,
         );
         report(
             "agent update timeouts",
@@ -79,22 +78,15 @@ pub async fn run(
         );
         report(
             "not back alerts",
-            check_not_back_alerts(
-                &pool,
-                &sessions,
-                started_at,
-                Utc::now(),
-                public_url.as_deref(),
-            )
-            .await,
+            check_not_back_alerts(&pool, &sessions, started_at, Utc::now(), links).await,
         );
         report(
             "behind alerts",
-            check_behind_alerts(&pool, Utc::now(), public_url.as_deref()).await,
+            check_behind_alerts(&pool, Utc::now(), links).await,
         );
         report(
             "resource alerts",
-            resource_alerts::check_resource_alerts(&pool, Utc::now(), public_url.as_deref()).await,
+            resource_alerts::check_resource_alerts(&pool, Utc::now(), links).await,
         );
         if n % 5 == 0 {
             report("sample rollup", rollup_samples(&pool).await);
@@ -214,13 +206,14 @@ pub async fn check_reboot_states(
 /// Environment. An Endpoint whose last Alert was resolved by hand gets no new one until it has
 /// been seen Online, and none opens while a not back after reboot Alert is open. Returns the
 /// Alerts opened plus resolved.
-pub async fn check_offline_alerts(
+pub async fn check_offline_alerts<'a>(
     pool: &PgPool,
     sessions: &Sessions,
     started_at: DateTime<Utc>,
     now: DateTime<Utc>,
-    public_url: Option<&str>,
+    links: impl Into<Links<'a>>,
 ) -> sqlx::Result<u64> {
+    let links = links.into();
     let candidates: Vec<AlertCandidate> = sqlx::query_as(
         "SELECT e.id, e.environment_id, env.name AS environment_name, e.hostname, e.last_seen_at, e.alerts_enabled,
                 e.revoked_at IS NOT NULL AS revoked,
@@ -247,7 +240,7 @@ pub async fn check_offline_alerts(
         let threshold = chrono::Duration::minutes(c.threshold_minutes.into());
         let mut tx = pool.begin().await?;
         // (kind, last_seen_at, offline_seconds) of the Notification to send, if any.
-        let mut pending = Vec::new();
+        let mut pending = None;
         let notify = match (c.alert_id, c.last_seen_at) {
             (Some(alert), _) if !c.alerts_enabled || c.revoked || online => {
                 sqlx::query("UPDATE alerts SET resolved_at = $2 WHERE id = $1")
@@ -295,42 +288,90 @@ pub async fn check_offline_alerts(
             _ => continue,
         };
         if let Some((kind, seen, offline_seconds)) = notify {
-            pending = notify_recipients(
-                &mut tx,
-                (c.id, c.environment_id, &c.hostname),
-                (kind, seen, offline_seconds),
-                None,
-                now,
-                public_url,
-            )
-            .await?;
+            pending = Some(
+                notify_recipients(
+                    &mut tx,
+                    (c.id, c.environment_id, &c.hostname),
+                    (kind, seen, offline_seconds),
+                    None,
+                    now,
+                    links,
+                )
+                .await?,
+            );
         }
         tx.commit().await?;
-        for (operator_id, change) in pending {
-            digests
-                .entry((operator_id, c.environment_id))
-                .or_insert_with(|| (c.environment_name.clone(), Vec::new()))
-                .1
-                .push(change);
-        }
+        digests.add(c.environment_id, &c.environment_name, pending);
         changed += 1;
     }
-    queue_digests(pool, digests, public_url).await;
+    queue_digests(pool, digests, links).await;
     Ok(changed)
 }
 
-pub(crate) type Digests = BTreeMap<(Uuid, Uuid), (String, Vec<email::Change>)>;
+/// Where the Server's digests go: `public_url` is the base for their links, and webhooks need it;
+/// `email` is whether the Server has SMTP, so recipients may be emailed.
+#[derive(Clone, Copy)]
+pub struct Links<'a> {
+    pub public_url: Option<&'a str>,
+    pub email: bool,
+}
+
+/// A bare `public_url` means email is on when it is set.
+impl<'a> From<Option<&'a str>> for Links<'a> {
+    fn from(public_url: Option<&'a str>) -> Self {
+        Links {
+            public_url,
+            email: public_url.is_some(),
+        }
+    }
+}
+
+/// An Endpoint's change, and the recipients to email it to.
+pub(crate) type Pending = (email::Change, Vec<Uuid>);
+
+/// The changes of one run: for the emails, per (Operator, Environment); for the webhooks, per
+/// Environment. Each with the Environment's name.
+#[derive(Default)]
+pub(crate) struct Digests {
+    emails: BTreeMap<(Uuid, Uuid), (String, Vec<email::Change>)>,
+    webhooks: BTreeMap<Uuid, (String, Vec<email::Change>)>,
+}
+
+impl Digests {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn add(&mut self, environment_id: Uuid, name: &str, pending: Option<Pending>) {
+        let Some((change, emailed)) = pending else {
+            return;
+        };
+        for operator_id in emailed {
+            self.emails
+                .entry((operator_id, environment_id))
+                .or_insert_with(|| (name.to_string(), Vec::new()))
+                .1
+                .push(change.clone());
+        }
+        self.webhooks
+            .entry(environment_id)
+            .or_insert_with(|| (name.to_string(), Vec::new()))
+            .1
+            .push(change);
+    }
+}
 
 /// Inserts a dashboard Notification for each recipient of the Environment who has access and wants
-/// one. Returns the email `Change` for each emailed recipient (empty without `public_url`).
+/// one. Returns the change and the recipients to email it to (none unless email is on and there
+/// is a public URL).
 pub(crate) async fn notify_recipients(
     tx: &mut sqlx::PgConnection,
     (endpoint_id, environment_id, hostname): (Uuid, Uuid, &str),
     (kind, seen, offline_seconds): (i16, DateTime<Utc>, Option<i64>),
     detail: Option<&str>,
     now: DateTime<Utc>,
-    public_url: Option<&str>,
-) -> sqlx::Result<Vec<(Uuid, email::Change)>> {
+    links: Links<'_>,
+) -> sqlx::Result<Pending> {
     let recipients: Vec<(Uuid, bool, bool)> = sqlx::query_as(
         "SELECT r.operator_id, r.dashboard, r.email AND o.email IS NOT NULL
          FROM environment_alert_recipients r
@@ -343,20 +384,18 @@ pub(crate) async fn notify_recipients(
     .bind(environment_id)
     .fetch_all(&mut *tx)
     .await?;
-    let mut pending = Vec::new();
+    let change = email::Change {
+        endpoint_id,
+        hostname: hostname.to_string(),
+        kind: NotificationKind::try_from(i32::from(kind)).unwrap_or_default(),
+        last_seen_at: seen,
+        offline_seconds,
+        detail: detail.map(str::to_string),
+    };
+    let mut emailed = Vec::new();
     for (operator_id, dashboard, email) in recipients {
-        if email && public_url.is_some() {
-            pending.push((
-                operator_id,
-                email::Change {
-                    endpoint_id,
-                    hostname: hostname.to_string(),
-                    kind: NotificationKind::try_from(i32::from(kind)).unwrap_or_default(),
-                    last_seen_at: seen,
-                    offline_seconds,
-                    detail: detail.map(str::to_string),
-                },
-            ));
+        if email && links.email && links.public_url.is_some() {
+            emailed.push(operator_id);
         }
         if !dashboard {
             continue;
@@ -380,15 +419,17 @@ pub(crate) async fn notify_recipients(
         .execute(&mut *tx)
         .await?;
     }
-    Ok(pending)
+    Ok((change, emailed))
 }
 
-/// Queues one digest email per (Operator, Environment); a no-op without `public_url`.
-pub(crate) async fn queue_digests(pool: &PgPool, digests: Digests, public_url: Option<&str>) {
-    let Some(public_url) = public_url else {
+/// Queues one digest email per (Operator, Environment) and one post per webhook of each
+/// Environment; a no-op without a public URL.
+pub(crate) async fn queue_digests(pool: &PgPool, digests: Digests, links: Links<'_>) {
+    let Some(public_url) = links.public_url else {
         return;
     };
-    for ((operator_id, _), (environment, changes)) in digests {
+    webhooks::queue(pool, digests.webhooks, public_url).await;
+    for ((operator_id, _), (environment, changes)) in digests.emails {
         let (subject, body) = email::digest(&environment, public_url, &changes);
         let queued = sqlx::query(
             "INSERT INTO email_outbox (id, operator_id, subject, body) VALUES ($1, $2, $3, $4)",
@@ -424,11 +465,12 @@ struct BehindCandidate {
 /// Endpoints that no longer are (or are Revoked, or have alerts off: silently). Notifies like
 /// `check_offline_alerts`. An Alert resolved by hand is not reopened until the Endpoint has
 /// stopped being Behind. Returns the Alerts opened plus resolved.
-pub async fn check_behind_alerts(
+pub async fn check_behind_alerts<'a>(
     pool: &PgPool,
     now: DateTime<Utc>,
-    public_url: Option<&str>,
+    links: impl Into<Links<'a>>,
 ) -> sqlx::Result<u64> {
+    let links = links.into();
     let candidates: Vec<BehindCandidate> = sqlx::query_as(
         "SELECT e.id, e.environment_id, env.name AS environment_name, e.hostname, e.last_seen_at, e.alerts_enabled,
                 e.revoked_at IS NOT NULL AS revoked,
@@ -495,29 +537,25 @@ pub async fn check_behind_alerts(
             }
             _ => continue,
         };
-        let mut pending = Vec::new();
+        let mut pending = None;
         if let Some(n) = notify {
-            pending = notify_recipients(
-                &mut tx,
-                (c.id, c.environment_id, &c.hostname),
-                n,
-                None,
-                now,
-                public_url,
-            )
-            .await?;
+            pending = Some(
+                notify_recipients(
+                    &mut tx,
+                    (c.id, c.environment_id, &c.hostname),
+                    n,
+                    None,
+                    now,
+                    links,
+                )
+                .await?,
+            );
         }
         tx.commit().await?;
-        for (operator_id, change) in pending {
-            digests
-                .entry((operator_id, c.environment_id))
-                .or_insert_with(|| (c.environment_name.clone(), Vec::new()))
-                .1
-                .push(change);
-        }
+        digests.add(c.environment_id, &c.environment_name, pending);
         changed += 1;
     }
-    queue_digests(pool, digests, public_url).await;
+    queue_digests(pool, digests, links).await;
     Ok(changed)
 }
 
@@ -549,13 +587,14 @@ struct NotBackCandidate {
 /// has alerts off: silently). Skips the startup grace like `check_offline_alerts` and notifies
 /// like it. An Update Install gets at most one Alert, so one resolved by hand is not reopened.
 /// Returns the Alerts opened plus resolved.
-pub async fn check_not_back_alerts(
+pub async fn check_not_back_alerts<'a>(
     pool: &PgPool,
     sessions: &Sessions,
     started_at: DateTime<Utc>,
     now: DateTime<Utc>,
-    public_url: Option<&str>,
+    links: impl Into<Links<'a>>,
 ) -> sqlx::Result<u64> {
+    let links = links.into();
     let candidates: Vec<NotBackCandidate> = sqlx::query_as(
         "SELECT e.id, e.environment_id, env.name AS environment_name, e.hostname, e.alerts_enabled,
                 e.revoked_at IS NOT NULL AS revoked,
@@ -635,29 +674,25 @@ pub async fn check_not_back_alerts(
             }
             _ => continue,
         };
-        let mut pending = Vec::new();
+        let mut pending = None;
         if let Some(n) = notify {
-            pending = notify_recipients(
-                &mut tx,
-                (c.id, c.environment_id, &c.hostname),
-                n,
-                None,
-                now,
-                public_url,
-            )
-            .await?;
+            pending = Some(
+                notify_recipients(
+                    &mut tx,
+                    (c.id, c.environment_id, &c.hostname),
+                    n,
+                    None,
+                    now,
+                    links,
+                )
+                .await?,
+            );
         }
         tx.commit().await?;
-        for (operator_id, change) in pending {
-            digests
-                .entry((operator_id, c.environment_id))
-                .or_insert_with(|| (c.environment_name.clone(), Vec::new()))
-                .1
-                .push(change);
-        }
+        digests.add(c.environment_id, &c.environment_name, pending);
         changed += 1;
     }
-    queue_digests(pool, digests, public_url).await;
+    queue_digests(pool, digests, links).await;
     Ok(changed)
 }
 
@@ -2175,5 +2210,69 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(left, ["recent"]);
+    }
+
+    async fn add_webhook(pool: &PgPool, env: Uuid) {
+        sqlx::query(
+            "INSERT INTO environment_webhooks (id, environment_id, url, format, secret)
+             VALUES ($1, $2, 'https://hooks.example.com/x', 'slack', 's')",
+        )
+        .bind(Uuid::now_v7())
+        .bind(env)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    #[sqlx::test]
+    async fn webhook_outbox_gets_one_row_per_webhook_per_check_run_without_email(pool: PgPool) {
+        let (env, _, _) = alert_env(&pool).await;
+        add_webhook(&pool, env).await;
+        add_webhook(&pool, env).await;
+        let now = Utc::now();
+        let started = now - chrono::Duration::hours(2);
+        for _ in 0..2 {
+            seen_endpoint(&pool, env, now, 60).await;
+        }
+        // Email is off (no SMTP) but the Server has a public URL.
+        let links = Links {
+            public_url: Some(URL),
+            email: false,
+        };
+        check_offline_alerts(&pool, &Sessions::default(), started, now, links)
+            .await
+            .unwrap();
+        assert_eq!(count(&pool, "SELECT count(*) FROM webhook_outbox").await, 2);
+        assert_eq!(count(&pool, "SELECT count(*) FROM email_outbox").await, 0);
+        let body: String = sqlx::query_scalar("SELECT body FROM webhook_outbox LIMIT 1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(body.contains("2 Endpoints in lab went offline"));
+    }
+
+    #[sqlx::test]
+    async fn webhook_outbox_stays_empty_without_webhooks_or_public_url(pool: PgPool) {
+        let (env, _, _) = alert_env(&pool).await;
+        let now = Utc::now();
+        let started = now - chrono::Duration::hours(2);
+        seen_endpoint(&pool, env, now, 60).await;
+        check_offline_alerts(&pool, &Sessions::default(), started, now, Some(URL))
+            .await
+            .unwrap();
+        assert_eq!(count(&pool, "SELECT count(*) FROM webhook_outbox").await, 0);
+
+        let env2 = Uuid::now_v7();
+        sqlx::query("INSERT INTO environments (id, name) VALUES ($1, 'lab2')")
+            .bind(env2)
+            .execute(&pool)
+            .await
+            .unwrap();
+        add_webhook(&pool, env2).await;
+        seen_endpoint(&pool, env2, now, 60).await;
+        check_offline_alerts(&pool, &Sessions::default(), started, now, None)
+            .await
+            .unwrap();
+        assert_eq!(count(&pool, "SELECT count(*) FROM webhook_outbox").await, 0);
     }
 }

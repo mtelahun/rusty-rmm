@@ -99,6 +99,9 @@ async fn start(pool: PgPool) -> Rig {
         agent_address: agent_addr.to_string(),
         ca_fingerprint: ca.fingerprint_sha256(),
         email_enabled: false,
+        webhook_allow_private: true,
+        public_url: Some("https://rmm.example.com".to_string()),
+        webhook_tls: rustyrmm_server::webhooks::client_config(),
         releases,
         login_limiter: Default::default(),
     };

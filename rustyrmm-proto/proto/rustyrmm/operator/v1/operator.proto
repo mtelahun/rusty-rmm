@@ -135,6 +135,15 @@ service OperatorService {
   // Operator actions, newest first. Admins see every entry; other Operators only those of
   // their Environments (PERMISSION_DENIED for an Environment they are not a member of).
   rpc ListAuditLog(ListAuditLogRequest) returns (ListAuditLogResponse);
+
+  // Webhooks post each check run's digest for an Environment to a Slack, Teams or generic JSON
+  // endpoint. Admins only. Add needs the Server's --public-url (FAILED_PRECONDITION without it)
+  // and refuses URLs that are not https or that point at a private address (INVALID_ARGUMENT).
+  rpc AddEnvironmentWebhook(AddEnvironmentWebhookRequest) returns (EnvironmentWebhook);
+  rpc ListEnvironmentWebhooks(ListEnvironmentWebhooksRequest) returns (ListEnvironmentWebhooksResponse);
+  rpc RemoveEnvironmentWebhook(EnvironmentWebhookRequest) returns (RemoveEnvironmentWebhookResponse);
+  // Posts a sample digest now, without the outbox. Errors carry only the failure kind.
+  rpc TestEnvironmentWebhook(EnvironmentWebhookRequest) returns (TestEnvironmentWebhookResponse);
 }
 
 // --- Operators ---
@@ -1006,3 +1015,39 @@ message ListAuditLogResponse {
   repeated AuditEntry entries = 1;
   string next_page_token = 2;
 }
+
+// --- Webhooks ---
+
+message AddEnvironmentWebhookRequest {
+  string environment_id = 1;
+  string url = 2;
+  // "slack", "teams" or "json".
+  string format = 3;
+}
+
+// The URL is never returned: Slack and Teams URLs are credentials.
+message EnvironmentWebhook {
+  string id = 1;
+  string format = 2;
+  string host = 3;
+  google.protobuf.Timestamp created_at = 4;
+  // Only in the AddEnvironmentWebhook response: signs "json" posts, shown once.
+  string secret = 5;
+}
+
+message ListEnvironmentWebhooksRequest {
+  string environment_id = 1;
+}
+
+message ListEnvironmentWebhooksResponse {
+  repeated EnvironmentWebhook webhooks = 1;
+}
+
+message EnvironmentWebhookRequest {
+  string environment_id = 1;
+  string id = 2;
+}
+
+message RemoveEnvironmentWebhookResponse {}
+
+message TestEnvironmentWebhookResponse {}

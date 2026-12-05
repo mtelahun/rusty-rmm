@@ -32,6 +32,7 @@ use crate::sessions::{LiveError, Sessions};
 use crate::update_installs::{self, NewUpdateInstall, RequestError};
 use crate::update_policy_runs;
 use crate::update_window;
+use crate::webhooks::{self, Format};
 
 pub const DEFAULT_PAIRING_TOKEN_TTL: chrono::Duration = chrono::Duration::days(7);
 const DEFAULT_PAGE_SIZE: u32 = 100;
@@ -54,6 +55,12 @@ pub struct OperatorApi {
     pub ca_fingerprint: String,
     /// Whether the Server has SMTP settings, so recipients may be emailed.
     pub email_enabled: bool,
+    /// Whether webhooks may post to private addresses (the SSRF guard's address check is off).
+    pub webhook_allow_private: bool,
+    /// The Server's --public-url, for links in webhook posts; webhooks need it.
+    pub public_url: Option<String>,
+    /// The TLS settings for the webhook `test` post.
+    pub webhook_tls: Arc<rustls::ClientConfig>,
     /// The Agent releases folder, for Agent updates.
     pub releases: agent_updates::Releases,
     pub login_limiter: crate::login_limit::LoginLimiter,
@@ -1717,6 +1724,185 @@ impl OperatorService for OperatorApi {
         Ok(Response::new(self.hold(&operator, id).await?))
     }
 
+    async fn add_environment_webhook(
+        &self,
+        req: Request<AddEnvironmentWebhookRequest>,
+    ) -> Result<Response<EnvironmentWebhook>, Status> {
+        let operator = authenticate(&self.pool, &req).await?;
+        require_admin(&operator)?;
+        let req = req.into_inner();
+        let environment_id = parse_id(&req.environment_id, "environment_id")?;
+        if self.public_url.is_none() {
+            return Err(Status::failed_precondition(
+                "webhooks need the Server's --public-url",
+            ));
+        }
+        if Format::parse(&req.format).is_none() {
+            return Err(Status::invalid_argument(
+                "format must be slack, teams or json",
+            ));
+        }
+        let exists: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM environments WHERE id = $1)")
+                .bind(environment_id)
+                .fetch_one(&self.pool)
+                .await
+                .map_err(internal)?;
+        if !exists {
+            return Err(Status::not_found("no such Environment"));
+        }
+        // The messages below never carry the URL: it is a credential.
+        let target = webhooks::guard(&req.url, self.webhook_allow_private)
+            .await
+            .map_err(|f| Status::invalid_argument(format!("webhook URL refused: {f}")))?;
+        let id = Uuid::now_v7();
+        let secret = hex::encode(rand::random::<[u8; 32]>());
+        let mut tx = self.pool.begin().await.map_err(internal)?;
+        let created_at: DateTime<Utc> = sqlx::query_scalar(
+            "INSERT INTO environment_webhooks (id, environment_id, url, format, secret)
+             VALUES ($1, $2, $3, $4, $5) RETURNING created_at",
+        )
+        .bind(id)
+        .bind(environment_id)
+        .bind(&req.url)
+        .bind(&req.format)
+        .bind(&secret)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(internal)?;
+        audit::record(
+            &mut *tx,
+            audit::Entry {
+                actor: &operator.username,
+                action: audit::ADD_WEBHOOK,
+                environment_id: Some(environment_id),
+                target_id: Some(id),
+                target_name: &target.host,
+                detail: json!({ "format": req.format }),
+            },
+        )
+        .await
+        .map_err(internal)?;
+        tx.commit().await.map_err(internal)?;
+        Ok(Response::new(EnvironmentWebhook {
+            id: id.to_string(),
+            format: req.format,
+            host: target.host,
+            created_at: Some(ts(created_at)),
+            secret,
+        }))
+    }
+
+    async fn list_environment_webhooks(
+        &self,
+        req: Request<ListEnvironmentWebhooksRequest>,
+    ) -> Result<Response<ListEnvironmentWebhooksResponse>, Status> {
+        require_admin(&authenticate(&self.pool, &req).await?)?;
+        let environment_id = parse_id(&req.into_inner().environment_id, "environment_id")?;
+        let rows: Vec<(Uuid, String, String, DateTime<Utc>)> = sqlx::query_as(
+            "SELECT id, format, url, created_at FROM environment_webhooks
+             WHERE environment_id = $1 ORDER BY created_at, id",
+        )
+        .bind(environment_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(internal)?;
+        Ok(Response::new(ListEnvironmentWebhooksResponse {
+            webhooks: rows
+                .into_iter()
+                .map(|(id, format, url, created_at)| EnvironmentWebhook {
+                    id: id.to_string(),
+                    format,
+                    host: webhooks::host_of(&url),
+                    created_at: Some(ts(created_at)),
+                    secret: String::new(),
+                })
+                .collect(),
+        }))
+    }
+
+    async fn remove_environment_webhook(
+        &self,
+        req: Request<EnvironmentWebhookRequest>,
+    ) -> Result<Response<RemoveEnvironmentWebhookResponse>, Status> {
+        let operator = authenticate(&self.pool, &req).await?;
+        require_admin(&operator)?;
+        let req = req.into_inner();
+        let environment_id = parse_id(&req.environment_id, "environment_id")?;
+        let id = parse_id(&req.id, "id")?;
+        let mut tx = self.pool.begin().await.map_err(internal)?;
+        let (url, format): (String, String) = sqlx::query_as(
+            "DELETE FROM environment_webhooks WHERE id = $1 AND environment_id = $2 RETURNING url, format",
+        )
+        .bind(id)
+        .bind(environment_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| Status::not_found("no such webhook"))?;
+        audit::record(
+            &mut *tx,
+            audit::Entry {
+                actor: &operator.username,
+                action: audit::REMOVE_WEBHOOK,
+                environment_id: Some(environment_id),
+                target_id: Some(id),
+                target_name: &webhooks::host_of(&url),
+                detail: json!({ "format": format }),
+            },
+        )
+        .await
+        .map_err(internal)?;
+        tx.commit().await.map_err(internal)?;
+        Ok(Response::new(RemoveEnvironmentWebhookResponse {}))
+    }
+
+    async fn test_environment_webhook(
+        &self,
+        req: Request<EnvironmentWebhookRequest>,
+    ) -> Result<Response<TestEnvironmentWebhookResponse>, Status> {
+        require_admin(&authenticate(&self.pool, &req).await?)?;
+        let req = req.into_inner();
+        let environment_id = parse_id(&req.environment_id, "environment_id")?;
+        let id = parse_id(&req.id, "id")?;
+        let public_url = self.public_url.as_deref().ok_or_else(|| {
+            Status::failed_precondition("webhooks need the Server's --public-url")
+        })?;
+        let (name, url, format, secret): (String, String, String, String) = sqlx::query_as(
+            "SELECT e.name, w.url, w.format, w.secret
+             FROM environment_webhooks w JOIN environments e ON e.id = w.environment_id
+             WHERE w.id = $1 AND w.environment_id = $2",
+        )
+        .bind(id)
+        .bind(environment_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| Status::not_found("no such webhook"))?;
+        let format =
+            Format::parse(&format).ok_or_else(|| Status::internal("bad webhook format"))?;
+        let sample = crate::email::Change {
+            endpoint_id: Uuid::now_v7(),
+            hostname: "sample-endpoint".to_string(),
+            kind: NotificationKind::WentOffline,
+            last_seen_at: Utc::now(),
+            offline_seconds: None,
+            detail: None,
+        };
+        let body = webhooks::payload(format, &name, public_url, &[sample]);
+        webhooks::deliver(
+            &self.webhook_tls,
+            self.webhook_allow_private,
+            &url,
+            format,
+            &secret,
+            &body,
+        )
+        .await
+        .map_err(|f| Status::unavailable(format!("webhook test failed: {f}")))?;
+        Ok(Response::new(TestEnvironmentWebhookResponse {}))
+    }
+
     async fn who_am_i(
         &self,
         req: Request<WhoAmIRequest>,
@@ -3017,6 +3203,15 @@ mod tests {
     async fn start_with_sessions(
         pool: PgPool,
     ) -> (OperatorServiceClient<Channel>, PgPool, Arc<Sessions>) {
+        start_webhooks(pool, None, webhooks::client_config(), false).await
+    }
+
+    async fn start_webhooks(
+        pool: PgPool,
+        public_url: Option<&str>,
+        webhook_tls: Arc<rustls::ClientConfig>,
+        webhook_allow_private: bool,
+    ) -> (OperatorServiceClient<Channel>, PgPool, Arc<Sessions>) {
         let sessions = Arc::new(Sessions::default());
         let key = rcgen::KeyPair::generate().unwrap();
         let cert = rcgen::CertificateParams::new(vec!["localhost".into()])
@@ -3031,6 +3226,9 @@ mod tests {
             agent_address: "rmm.example:7443".into(),
             ca_fingerprint: "ab".repeat(32),
             email_enabled: true,
+            webhook_allow_private,
+            public_url: public_url.map(str::to_string),
+            webhook_tls,
             releases: agent_updates::Releases::new("/nonexistent"),
             login_limiter: Default::default(),
         };
@@ -3444,6 +3642,9 @@ mod tests {
             agent_address: String::new(),
             ca_fingerprint: String::new(),
             email_enabled,
+            webhook_allow_private: false,
+            public_url: None,
+            webhook_tls: webhooks::client_config(),
             releases: agent_updates::Releases::new("/nonexistent"),
             login_limiter: Default::default(),
         };
@@ -3493,6 +3694,9 @@ mod tests {
             agent_address: String::new(),
             ca_fingerprint: String::new(),
             email_enabled: false,
+            webhook_allow_private: false,
+            public_url: None,
+            webhook_tls: webhooks::client_config(),
             releases: agent_updates::Releases::new("/nonexistent"),
             login_limiter: Default::default(),
         };
@@ -7626,5 +7830,195 @@ mod tests {
             .into_inner();
         assert_eq!(listed.notifications.len(), 1);
         assert_eq!(listed.notifications[0].environment_name, "empty");
+    }
+
+    fn add_webhook_req(env: Uuid, url: &str, format: &str) -> AddEnvironmentWebhookRequest {
+        AddEnvironmentWebhookRequest {
+            environment_id: env.to_string(),
+            url: url.into(),
+            format: format.into(),
+        }
+    }
+
+    #[sqlx::test]
+    async fn webhook_add_needs_an_admin_and_a_public_url(pool: PgPool) {
+        let mock = webhooks::tests::Mock::start(200).await;
+        let (mut client, pool, _) = start_webhooks(pool, None, mock.config.clone(), true).await;
+        let env = webhooks::tests::environment(&pool).await;
+        let admin = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let e = client
+            .add_environment_webhook(authed(add_webhook_req(env, &mock.url(), "json"), &admin))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), tonic::Code::FailedPrecondition);
+        assert!(e.message().contains("--public-url"));
+
+        operators::add_operator(&pool, "bob", PASSWORD, "bob@example.com")
+            .await
+            .unwrap();
+        let bob = login(&mut client, "bob", PASSWORD).await.unwrap();
+        let e = client
+            .add_environment_webhook(authed(add_webhook_req(env, &mock.url(), "json"), &bob))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), tonic::Code::PermissionDenied);
+        let e = client
+            .list_environment_webhooks(authed(
+                ListEnvironmentWebhooksRequest {
+                    environment_id: env.to_string(),
+                },
+                &bob,
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), tonic::Code::PermissionDenied);
+    }
+
+    #[sqlx::test]
+    async fn webhook_add_list_remove_never_reveal_the_url_or_secret(pool: PgPool) {
+        let mock = webhooks::tests::Mock::start(200).await;
+        let (mut client, pool, _) = start_webhooks(
+            pool,
+            Some("https://rmm.example.com"),
+            mock.config.clone(),
+            true,
+        )
+        .await;
+        let env = webhooks::tests::environment(&pool).await;
+        let admin = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let added = client
+            .add_environment_webhook(authed(add_webhook_req(env, &mock.url(), "json"), &admin))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(added.host, "127.0.0.1");
+        assert_eq!(added.secret.len(), 64);
+
+        let listed = client
+            .list_environment_webhooks(authed(
+                ListEnvironmentWebhooksRequest {
+                    environment_id: env.to_string(),
+                },
+                &admin,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(listed.webhooks.len(), 1);
+        assert_eq!(listed.webhooks[0].id, added.id);
+        assert_eq!(listed.webhooks[0].secret, "");
+        let shown = format!("{listed:?}");
+        assert!(!shown.contains("s3cret-path") && !shown.contains(&added.secret));
+
+        // A signed json post verifies with the secret that add returned.
+        let id: Uuid = added.id.parse().unwrap();
+        sqlx::query(
+            "INSERT INTO webhook_outbox (id, webhook_id, body) VALUES ($1, $2, '{\"a\":1}')",
+        )
+        .bind(Uuid::now_v7())
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        webhooks::send_due(&pool, &mock.config, true).await.unwrap();
+        {
+            let seen = mock.seen.lock().unwrap();
+            let sent = seen.last().unwrap();
+            let mut mac = <hmac::Hmac<sha2::Sha256> as hmac::KeyInit>::new_from_slice(
+                added.secret.as_bytes(),
+            )
+            .unwrap();
+            hmac::Mac::update(&mut mac, sent.body.as_bytes());
+            assert_eq!(
+                sent.headers["x-rustyrmm-signature"],
+                format!(
+                    "sha256={}",
+                    hex::encode(hmac::Mac::finalize(mac).into_bytes())
+                )
+            );
+        }
+
+        // test: success, then a failing receiver gives only the kind.
+        let test_req = || {
+            authed(
+                EnvironmentWebhookRequest {
+                    environment_id: env.to_string(),
+                    id: added.id.clone(),
+                },
+                &admin,
+            )
+        };
+        client.test_environment_webhook(test_req()).await.unwrap();
+        mock.set_status(500);
+        let e = client
+            .test_environment_webhook(test_req())
+            .await
+            .unwrap_err();
+        assert!(e.message().contains("HTTP 500") && !e.message().contains("s3cret-path"));
+
+        client
+            .remove_environment_webhook(authed(
+                EnvironmentWebhookRequest {
+                    environment_id: env.to_string(),
+                    id: added.id.clone(),
+                },
+                &admin,
+            ))
+            .await
+            .unwrap();
+        let e = client
+            .remove_environment_webhook(authed(
+                EnvironmentWebhookRequest {
+                    environment_id: env.to_string(),
+                    id: added.id.clone(),
+                },
+                &admin,
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), tonic::Code::NotFound);
+
+        let audit: Vec<(String, String, String, String)> = sqlx::query_as(
+            "SELECT action, target_name, detail, actor FROM audit_log WHERE action LIKE '%_webhook' ORDER BY action",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            audit.iter().map(|a| a.0.as_str()).collect::<Vec<_>>(),
+            ["add_webhook", "remove_webhook"]
+        );
+        for (_, target, detail, _) in &audit {
+            assert_eq!(target, "127.0.0.1");
+            assert!(detail.contains("json"));
+        }
+        let all: String =
+            sqlx::query_scalar("SELECT string_agg(audit_log::text, ' ') FROM audit_log")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(!all.contains("s3cret-path") && !all.contains(&added.secret));
+    }
+
+    #[sqlx::test]
+    async fn webhook_add_refuses_a_private_address_without_naming_it(pool: PgPool) {
+        let (mut client, pool, _) = start_webhooks(
+            pool,
+            Some("https://rmm.example.com"),
+            webhooks::client_config(),
+            false,
+        )
+        .await;
+        let env = webhooks::tests::environment(&pool).await;
+        let token = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let e = client
+            .add_environment_webhook(authed(
+                add_webhook_req(env, "https://10.0.0.1/s3cret-path", "slack"),
+                &token,
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), tonic::Code::InvalidArgument);
+        assert!(!e.message().contains("s3cret-path") && !e.message().contains("10.0.0.1"));
     }
 }

@@ -10,6 +10,17 @@ rustyrmm operator email <username> <email>   # your own address, or anyone's as 
 rustyrmm operator list                       # Admins only; includes each email
 ```
 
+## Webhooks
+
+Admins only. Each check run's digest for the Environment is posted to its webhooks; they need the Server's `--public-url`. `--format` is `slack`, `teams` or `json` (signed with `X-RustyRMM-Signature`).
+
+```sh
+rustyrmm env webhook add <env> --url <https-url> --format slack|teams|json   # prints the secret once
+rustyrmm env webhook list <env>                                             # id, format, host, created (never the URL)
+rustyrmm env webhook rm <env> <id>
+rustyrmm env webhook test <env> <id>                                        # posts a sample now; exit 0 only if accepted
+```
+
 ## Update Installs
 
 Linux Endpoints (apt, dnf) only; macOS Endpoints are refused. `--reboot never|if-required|always` sets the reboot policy (default never).
