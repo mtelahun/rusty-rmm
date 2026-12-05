@@ -1,6 +1,6 @@
 import { useEffect, useState } from "preact/hooks";
 import { timestampDate } from "@bufbuild/protobuf/wkt";
-import type { CreatePairingTokenResponse, Environment, OperatorInfo, PairingToken } from "./gen/rustyrmm/operator/v1/operator_pb";
+import type { CreatePairingTokenResponse, Environment, EnvironmentWebhook, OperatorInfo, PairingToken } from "./gen/rustyrmm/operator/v1/operator_pb";
 import { AuditLog } from "./audit";
 import { RunOnEnvironment } from "./batch";
 import { all, api, message, needsLogin, PERCENT_ERROR, POLICY_DAYS_ERROR, policyDays, policyStatusLines, THRESHOLD_ERROR, thresholdMinutes, thresholdPercent, when } from "./api";
@@ -126,6 +126,7 @@ export function Environments({ isAdmin, onSessionEnded }: { isAdmin: boolean; on
       {current && <OwnerForm key={current.id} environment={current} saved={load} failed={failed} />}
       {current && <UpdatePolicySettings key={current.id} environment={current} failed={failed} />}
       {current && isAdmin && <AlertSettings key={current.id} environment={current} saved={load} failed={failed} />}
+      {current && isAdmin && <Webhooks key={current.id} environment={current} failed={failed} />}
       {current && <PairingTokens key={current.id} environment={current} failed={failed} />}
       {current && <RunOnEnvironment key={current.id} environment={current} failed={failed} />}
       {current && isAdmin && (
@@ -517,6 +518,165 @@ function tokenState(t: PairingToken): string {
   if (t.revoked) return "Revoked";
   if (t.expiresAt && timestampDate(t.expiresAt).getTime() < Date.now()) return "Expired";
   return "Active";
+}
+
+function Webhooks({ environment, failed }: { environment: Environment; failed: (e: unknown) => void }) {
+  const [webhooks, setWebhooks] = useState<EnvironmentWebhook[] | undefined>(undefined);
+  const [url, setUrl] = useState("");
+  const [format, setFormat] = useState("slack");
+  const [secret, setSecret] = useState(""); // Shown once; component state only.
+  const [status, setStatus] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  const load = () => {
+    api
+      .listEnvironmentWebhooks({ environmentId: environment.id })
+      .then((r) => {
+        setWebhooks(r.webhooks);
+      })
+      .catch(fail);
+  };
+  const fail = (e: unknown) => {
+    if (needsLogin(e)) failed(e);
+    else setError(message(e));
+  };
+  useEffect(load, [environment.id]);
+
+  // Runs one call with the stale status and error cleared and the buttons disabled.
+  const run = (call: Promise<unknown>) => {
+    setBusy(true);
+    setStatus("");
+    setError("");
+    return call.catch(fail).finally(() => {
+      setBusy(false);
+    });
+  };
+
+  const add = (e: Event) => {
+    e.preventDefault();
+    setSecret("");
+    void run(
+      api.addEnvironmentWebhook({ environmentId: environment.id, url, format }).then((w) => {
+        setUrl("");
+        if (w.secret) setSecret(w.secret);
+        else setStatus(`Webhook added for ${w.host}.`);
+        load();
+      }),
+    );
+  };
+
+  const remove = (w: EnvironmentWebhook) => {
+    if (!confirm(`Remove the ${w.format} webhook for ${w.host}?`)) return;
+    void run(api.removeEnvironmentWebhook({ environmentId: environment.id, id: w.id }).then(load));
+  };
+
+  const test = (w: EnvironmentWebhook) => {
+    void run(
+      api.testEnvironmentWebhook({ environmentId: environment.id, id: w.id }).then(() => {
+        setStatus(`Test post sent to ${w.host}.`);
+      }),
+    );
+  };
+
+  return (
+    <section>
+      <h3>Webhooks for {environment.name}</h3>
+      <form class="inline" onSubmit={add}>
+        <input
+          type="url"
+          placeholder="https://"
+          aria-label="Webhook URL"
+          value={url}
+          onInput={(e) => {
+            setUrl(e.currentTarget.value);
+          }}
+        />
+        <select
+          aria-label="Format"
+          value={format}
+          onChange={(e) => {
+            setFormat(e.currentTarget.value);
+          }}
+        >
+          <option value="slack">slack</option>
+          <option value="teams">teams</option>
+          <option value="json">json</option>
+        </select>
+        <button type="submit" disabled={busy}>
+          Add webhook
+        </button>
+      </form>
+      {error && (
+        <p class="error" role="alert">
+          {error}
+        </p>
+      )}
+      {status && <p role="status">{status}</p>}
+      {secret && (
+        <div class="notice" role="status">
+          <p>
+            <strong>Copy the signing secret now: it is shown only once and will not be shown again.</strong>
+          </p>
+          <pre>{secret}</pre>
+          <p>
+            <button
+              onClick={() => {
+                setSecret("");
+              }}
+            >
+              Done
+            </button>
+          </p>
+        </div>
+      )}
+      {webhooks === undefined ? (
+        <p class="muted">Loading…</p>
+      ) : webhooks.length === 0 ? (
+        <p class="muted">No webhooks yet for this Environment.</p>
+      ) : (
+        <div class="scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Format</th>
+                <th>Host</th>
+                <th>Created</th>
+                <th />
+              </tr>
+            </thead>
+            <tbody>
+              {webhooks.map((w) => (
+                <tr key={w.id}>
+                  <td>{w.format}</td>
+                  <td class="cmdline">{w.host}</td>
+                  <td>{when(w.createdAt)}</td>
+                  <td>
+                    <button
+                      disabled={busy}
+                      onClick={() => {
+                        test(w);
+                      }}
+                    >
+                      Test
+                    </button>{" "}
+                    <button
+                      disabled={busy}
+                      onClick={() => {
+                        remove(w);
+                      }}
+                    >
+                      Remove
+                    </button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </section>
+  );
 }
 
 function PairingTokens({ environment, failed }: { environment: Environment; failed: (e: unknown) => void }) {
