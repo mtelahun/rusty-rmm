@@ -92,6 +92,19 @@ pub async fn login(
     .execute(&mut *tx)
     .await
     .map_err(internal)?;
+    crate::audit::record(
+        &mut *tx,
+        crate::audit::Entry {
+            actor: username,
+            action: crate::audit::LOGIN,
+            environment_id: None,
+            target_id: Some(id),
+            target_name: username,
+            detail: serde_json::json!({}),
+        },
+    )
+    .await
+    .map_err(internal)?;
     tx.commit().await.map_err(internal)?;
     Ok((token, expires_at))
 }
