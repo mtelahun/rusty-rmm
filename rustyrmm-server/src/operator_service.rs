@@ -24,6 +24,7 @@ use crate::operators::{self, AddOperatorError, SetAdminError, SetEmailError};
 use crate::pairing;
 use crate::sessions::{LiveError, Sessions};
 use crate::update_installs::{self, NewUpdateInstall, RequestError};
+use crate::update_policy_runs;
 use crate::update_window;
 
 pub const DEFAULT_PAIRING_TOKEN_TTL: chrono::Duration = chrono::Duration::days(7);
@@ -188,6 +189,27 @@ impl OperatorService for OperatorApi {
             .ok_or_else(|| Status::not_found("no such Environment"))?;
         Ok(Response::new(
             load_update_policy(&self.pool, id).await.map_err(internal)?,
+        ))
+    }
+
+    async fn get_update_policy_status(
+        &self,
+        req: Request<GetUpdatePolicyRequest>,
+    ) -> Result<Response<UpdatePolicyStatus>, Status> {
+        let operator = authenticate(&self.pool, &req).await?;
+        let id = parse_id(&req.into_inner().environment_id, "environment_id")?;
+        self.require_environment(&operator, id).await?;
+        sqlx::query_scalar::<_, Uuid>("SELECT id FROM environments WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(internal)?
+            .ok_or_else(|| Status::not_found("no such Environment"))?;
+        let policy = load_update_policy(&self.pool, id).await.map_err(internal)?;
+        Ok(Response::new(
+            update_policy_runs::status(&self.pool, id, &policy, Utc::now())
+                .await
+                .map_err(internal)?,
         ))
     }
 
@@ -5835,5 +5857,193 @@ mod tests {
         let sp = scheduled(&mut client, &token, eps[2]).await.unwrap();
         assert!(!sp.policy_enabled);
         assert!(sp.current_window.is_none() && sp.next_window.is_none() && sp.last_run.is_none());
+    }
+
+    async fn policy_status(
+        client: &mut OperatorServiceClient<tonic::transport::Channel>,
+        pool: &PgPool,
+        token: &str,
+        ep: Uuid,
+    ) -> UpdatePolicyStatus {
+        let env: Uuid = sqlx::query_scalar("SELECT environment_id FROM endpoints WHERE id = $1")
+            .bind(ep)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        let req = GetUpdatePolicyRequest {
+            environment_id: env.to_string(),
+        };
+        client
+            .get_update_policy_status(authed(req, token))
+            .await
+            .unwrap()
+            .into_inner()
+    }
+
+    fn counts(r: &WindowRollup) -> [u32; 6] {
+        [
+            r.succeeded,
+            r.failed,
+            r.interrupted,
+            r.missed,
+            r.missed_busy,
+            r.in_progress,
+        ]
+    }
+
+    async fn add_rollup(pool: &PgPool, ep: Uuid, date: &str, start: &str, succeeded: i32) {
+        sqlx::query(
+            "INSERT INTO update_window_rollups
+                 (environment_id, local_date, start_time, succeeded, failed, interrupted, missed,
+                  missed_busy, in_progress, closed_at)
+             SELECT environment_id, $2::text::date, $3::text::time, $4, 0, 0, 0, 0, 0, now()
+             FROM endpoints WHERE id = $1",
+        )
+        .bind(ep)
+        .bind(date)
+        .bind(start)
+        .bind(succeeded)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    #[sqlx::test]
+    async fn policy_status_reports_the_latest_closed_rollup_and_the_next_window(pool: PgPool) {
+        let (mut client, pool, _sessions) = start_with_sessions(pool).await;
+        let token = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let eps = env_and_endpoints(&pool, &["a"]).await;
+        set_policy(&pool, eps[0], true, "{1,2,3,4,5,6,7}", "02:00", "UTC").await;
+        let st = policy_status(&mut client, &pool, &token, eps[0]).await;
+        assert!(st.enabled && st.last_closed.is_none() && st.in_progress.is_none());
+        assert_eq!(st.next_window.unwrap().start_time, "02:00");
+        add_rollup(&pool, eps[0], "2026-03-02", "02:00", 5).await;
+        add_rollup(&pool, eps[0], "2026-03-09", "02:00", 7).await;
+        add_rollup(&pool, eps[0], "2026-03-05", "02:00", 9).await;
+        let last = policy_status(&mut client, &pool, &token, eps[0])
+            .await
+            .last_closed
+            .unwrap();
+        assert_eq!(last.key.clone().unwrap().local_date, "2026-03-09");
+        assert_eq!(counts(&last), [7, 0, 0, 0, 0, 0]);
+    }
+
+    #[sqlx::test]
+    async fn policy_status_counts_the_newest_unclosed_window_as_in_progress(pool: PgPool) {
+        let (mut client, pool, _sessions) = start_with_sessions(pool).await;
+        let token = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let eps = env_and_endpoints(&pool, &["a", "b", "c", "old"]).await;
+        set_policy(&pool, eps[0], true, "{2}", "02:00", "UTC").await;
+        let install = |status: UpdateInstallStatus, ep: Uuid| {
+            let pool = pool.clone();
+            async move {
+                let id = Uuid::now_v7();
+                sqlx::query("INSERT INTO update_installs (id, endpoint_id, endpoint_hostname, operator_username, selection, reboot, status) VALUES ($1, $2, 'a', 'policy', 1, 1, $3)")
+                    .bind(id)
+                    .bind(ep)
+                    .bind(status as i16)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                id
+            }
+        };
+        // (endpoint, key date, state, install)
+        let ok = install(UpdateInstallStatus::Succeeded, eps[0]).await;
+        let running = install(UpdateInstallStatus::Running, eps[1]).await;
+        let rows = [
+            (eps[0], "2026-03-10", 2, Some(ok)),
+            (eps[1], "2026-03-10", 2, Some(running)),
+            (eps[2], "2026-03-10", 3, None),
+            // An older key without a rollup row loses to the newer one.
+            (eps[3], "2026-03-03", 3, None),
+        ];
+        for (ep, date, state, install) in rows {
+            sqlx::query("INSERT INTO update_policy_runs (endpoint_id, window_start, window_end, state, selection, reboot, update_install_id, rollup_local_date, rollup_start_time) VALUES ($1, now(), now(), $2, 1, 1, $3, $4::text::date, '02:00')")
+                .bind(ep)
+                .bind(state)
+                .bind(install)
+                .bind(date)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let st = policy_status(&mut client, &pool, &token, eps[0]).await;
+        let w = st.in_progress.unwrap();
+        assert_eq!(w.key.clone().unwrap().local_date, "2026-03-10");
+        assert_eq!(counts(&w), [1, 0, 0, 1, 0, 1]);
+        // Once that key is closed, the older one shows.
+        add_rollup(&pool, eps[0], "2026-03-10", "02:00", 1).await;
+        let st = policy_status(&mut client, &pool, &token, eps[0]).await;
+        assert_eq!(
+            st.in_progress.unwrap().key.unwrap().local_date,
+            "2026-03-03"
+        );
+    }
+
+    #[sqlx::test]
+    async fn policy_status_next_window_is_the_earliest_across_timezones(pool: PgPool) {
+        let (mut client, pool, _sessions) = start_with_sessions(pool).await;
+        let token = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let eps = env_and_endpoints(&pool, &["nz", "hi", "mac"]).await;
+        set_policy(&pool, eps[0], true, "{1,2,3,4,5,6,7}", "02:00", "UTC").await;
+        set_timezone(&pool, eps[0], "linux", "Pacific/Auckland").await;
+        set_timezone(&pool, eps[1], "linux", "Pacific/Honolulu").await;
+        // Would be the earliest, but macOS Endpoints are not tracked.
+        set_timezone(&pool, eps[2], "macos", "Pacific/Kiritimati").await;
+        let policy = UpdatePolicy {
+            enabled: true,
+            days: (1..=7).collect(),
+            start_time: "02:00".into(),
+            timezone: "UTC".into(),
+            length_hours: 2,
+            ..Default::default()
+        };
+        let now = Utc::now();
+        let expected = ["Pacific/Auckland", "Pacific/Honolulu"]
+            .map(|z| {
+                let w = update_window::next_window(&policy, Some(z), now).unwrap();
+                (
+                    w.start,
+                    w.start.with_timezone(&z.parse::<chrono_tz::Tz>().unwrap()),
+                )
+            })
+            .into_iter()
+            .min()
+            .unwrap()
+            .1
+            .format("%Y-%m-%d")
+            .to_string();
+        let key = policy_status(&mut client, &pool, &token, eps[0])
+            .await
+            .next_window
+            .unwrap();
+        assert_eq!((key.local_date, key.start_time), (expected, "02:00".into()));
+    }
+
+    #[sqlx::test]
+    async fn policy_status_off_has_no_next_window_but_keeps_rollups(pool: PgPool) {
+        let (mut client, pool, _sessions) = start_with_sessions(pool).await;
+        let token = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let eps = env_and_endpoints(&pool, &["a"]).await;
+        set_policy(&pool, eps[0], false, "{2}", "02:00", "UTC").await;
+        add_rollup(&pool, eps[0], "2026-03-10", "02:00", 3).await;
+        let st = policy_status(&mut client, &pool, &token, eps[0]).await;
+        assert!(!st.enabled && st.next_window.is_none());
+        assert_eq!(counts(&st.last_closed.unwrap()), [3, 0, 0, 0, 0, 0]);
+    }
+
+    #[sqlx::test]
+    async fn policy_status_checks_the_environment(pool: PgPool) {
+        let (mut client, _pool, _sessions) = start_with_sessions(pool).await;
+        let token = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let req = GetUpdatePolicyRequest {
+            environment_id: Uuid::now_v7().to_string(),
+        };
+        let err = client
+            .get_update_policy_status(authed(req, &token))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
     }
 }

@@ -52,6 +52,9 @@ service OperatorService {
   // PERMISSION_DENIED, INVALID_ARGUMENT (length not 1..=8, bad start time, bad or duplicate
   // day, no days when enabled, unspecified selection or reboot, unknown timezone).
   rpc SetUpdatePolicy(SetUpdatePolicyRequest) returns (UpdatePolicy);
+  // The next window, the last closed window rollup and the window in progress. NOT_FOUND,
+  // PERMISSION_DENIED.
+  rpc GetUpdatePolicyStatus(GetUpdatePolicyRequest) returns (UpdatePolicyStatus);
 
   rpc ListEndpoints(ListEndpointsRequest) returns (ListEndpointsResponse);
   rpc GetEndpoint(GetEndpointRequest) returns (Endpoint);
@@ -231,6 +234,35 @@ message UpdatePolicy {
 
 message GetUpdatePolicyRequest {
   string environment_id = 1;
+}
+
+// A window's identity: the local date of its start and the policy's start time.
+message WindowKey {
+  // YYYY-MM-DD
+  string local_date = 1;
+  // HH:MM
+  string start_time = 2;
+}
+
+// What the runs of one window did. For a window in progress the counts so far.
+message WindowRollup {
+  WindowKey key = 1;
+  uint32 succeeded = 2;
+  uint32 failed = 3;
+  uint32 interrupted = 4;
+  uint32 missed = 5;
+  uint32 missed_busy = 6;
+  // Started, but the install has not finished.
+  uint32 in_progress = 7;
+}
+
+message UpdatePolicyStatus {
+  bool enabled = 1;
+  // The earliest next window across the Environment's tracked Endpoints.
+  optional WindowKey next_window = 2;
+  optional WindowRollup last_closed = 3;
+  // The newest window with runs and no closed rollup.
+  optional WindowRollup in_progress = 4;
 }
 
 message SetUpdatePolicyRequest {
