@@ -12,10 +12,12 @@ use std::path::{Path, PathBuf};
 use chrono::{DateTime, Utc};
 use rustyrmm_proto::agent::v1::{server_message, AgentUpdateRequest, ServerMessage};
 use rustyrmm_proto::operator::v1::{AgentRelease, AgentUpdateStatus};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::audit;
 use crate::sessions::Sessions;
 
 /// The first Agent protocol version that can update itself (and says its target in Hello).
@@ -163,8 +165,14 @@ pub async fn request(
     if !releases.list().iter().any(|r| r.version == version) {
         return Err(RequestError::NoSuchRelease(version.into()));
     }
-    let (hostname, revoked, from_version, target): (String, bool, String, String) = sqlx::query_as(
-        "SELECT hostname, revoked_at IS NOT NULL, agent_version, agent_target
+    let (environment_id, hostname, revoked, from_version, target): (
+        Uuid,
+        String,
+        bool,
+        String,
+        String,
+    ) = sqlx::query_as(
+        "SELECT environment_id, hostname, revoked_at IS NOT NULL, agent_version, agent_target
              FROM endpoints WHERE id = $1",
     )
     .bind(endpoint_id)
@@ -192,6 +200,7 @@ pub async fn request(
         .map_err(|e| std::io::Error::other(e.to_string()))??;
 
     let id = Uuid::now_v7();
+    let mut tx = pool.begin().await?;
     let inserted = sqlx::query(
         "INSERT INTO agent_updates
              (id, endpoint_id, endpoint_hostname, operator_username, from_version, version,
@@ -207,11 +216,24 @@ pub async fn request(
     .bind(version)
     .bind(&target)
     .bind(AgentUpdateStatus::Pending as i16)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
     if inserted.rows_affected() == 0 {
         return skip("an Agent update is already pending");
     }
+    audit::record(
+        &mut *tx,
+        audit::Entry {
+            actor: operator_username,
+            action: audit::UPDATE_AGENT,
+            environment_id: Some(environment_id),
+            target_id: Some(endpoint_id),
+            target_name: &hostname,
+            detail: json!({ "agent_update_id": id.to_string(), "version": version }),
+        },
+    )
+    .await?;
+    tx.commit().await?;
     let msg = ServerMessage {
         message: Some(server_message::Message::AgentUpdate(AgentUpdateRequest {
             id: id.to_string(),
@@ -579,5 +601,41 @@ mod tests {
         let (s, error) = status(&pool, id).await;
         assert_eq!(s, AgentUpdateStatus::Failed as i16);
         assert!(error.contains("30 minutes"), "{error}");
+    }
+
+    #[sqlx::test]
+    async fn audit_entry_only_for_an_update_that_was_created(pool: PgPool) {
+        let dir = tempfile::tempdir().unwrap();
+        put(dir.path(), "0.4.0", LINUX);
+        let releases = Releases::new(dir.path());
+        let sessions = Sessions::default();
+        let ep = endpoint(&pool, "0.3.0", LINUX).await;
+        let count = || async {
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM audit_log")
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        };
+
+        // Offline: skipped.
+        skipped(request(&pool, &sessions, &releases, "alice", ep, "0.4.0").await);
+        assert_eq!(count().await, 0);
+
+        let _rx = online(&sessions, ep, SELF_UPDATE_PROTOCOL_VERSION);
+        let id = request(&pool, &sessions, &releases, "alice", ep, "0.4.0")
+            .await
+            .unwrap();
+        let (actor, action, detail): (String, String, serde_json::Value) =
+            sqlx::query_as("SELECT actor, action, detail FROM audit_log")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!((actor.as_str(), action.as_str()), ("alice", "update_agent"));
+        assert_eq!(detail["agent_update_id"], id.to_string());
+        assert_eq!(detail["version"], "0.4.0");
+
+        // Already pending: skipped, no second entry.
+        skipped(request(&pool, &sessions, &releases, "alice", ep, "0.4.0").await);
+        assert_eq!(count().await, 1);
     }
 }
