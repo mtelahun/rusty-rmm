@@ -1,8 +1,11 @@
 use argon2::password_hash::phc::PasswordHash;
 use argon2::password_hash::{PasswordHasher, PasswordVerifier};
 use argon2::Argon2;
+use serde_json::json;
 use sqlx::PgPool;
 use uuid::Uuid;
+
+use crate::audit;
 
 pub const MIN_PASSWORD_LEN: usize = 12;
 
@@ -81,9 +84,20 @@ impl From<EmailError> for AddOperatorError {
 }
 
 /// Creates an Operator with an argon2id password hash and returns its id. The first Operator
-/// becomes an Admin; later ones are not.
+/// becomes an Admin; later ones are not. Writes no audit entry.
 pub async fn add_operator(
     pool: &PgPool,
+    username: &str,
+    password: &str,
+    email: &str,
+) -> Result<Uuid, AddOperatorError> {
+    add_operator_as(pool, None, username, password, email).await
+}
+
+/// `add_operator`, writing an audit entry for `actor` in the same transaction when given.
+pub async fn add_operator_as(
+    pool: &PgPool,
+    actor: Option<&str>,
     username: &str,
     password: &str,
     email: &str,
@@ -127,6 +141,20 @@ pub async fn add_operator(
         }
         e => AddOperatorError::Db(e),
     })?;
+    if let Some(actor) = actor {
+        audit::record(
+            &mut *tx,
+            audit::Entry {
+                actor,
+                action: audit::ADD_OPERATOR,
+                environment_id: None,
+                target_id: Some(id),
+                target_name: username,
+                detail: json!({ "email": email }),
+            },
+        )
+        .await?;
+    }
     tx.commit().await?;
     Ok(id)
 }
@@ -175,7 +203,12 @@ pub enum SetAdminError {
 }
 
 /// Adds or removes an Operator from the Admin group. The last Admin can't be removed.
-pub async fn set_admin(pool: &PgPool, username: &str, is_admin: bool) -> Result<(), SetAdminError> {
+pub async fn set_admin(
+    pool: &PgPool,
+    actor: &str,
+    username: &str,
+    is_admin: bool,
+) -> Result<(), SetAdminError> {
     let mut tx = pool.begin().await?;
     // Locking every Admin row makes concurrent removals take turns, so each sees the other's result.
     let admins: Vec<String> =
@@ -185,15 +218,28 @@ pub async fn set_admin(pool: &PgPool, username: &str, is_admin: bool) -> Result<
     if !is_admin && admins.len() == 1 && admins[0] == username {
         return Err(SetAdminError::LastAdmin);
     }
-    let found = sqlx::query("UPDATE operators SET is_admin = $2 WHERE username = $1")
-        .bind(username)
-        .bind(is_admin)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
-    if found == 0 {
+    let Some(id) = sqlx::query_scalar::<_, Uuid>(
+        "UPDATE operators SET is_admin = $2 WHERE username = $1 RETURNING id",
+    )
+    .bind(username)
+    .bind(is_admin)
+    .fetch_optional(&mut *tx)
+    .await?
+    else {
         return Err(SetAdminError::NoSuchOperator(username.to_owned()));
-    }
+    };
+    audit::record(
+        &mut *tx,
+        audit::Entry {
+            actor,
+            action: audit::SET_ADMIN,
+            environment_id: None,
+            target_id: Some(id),
+            target_name: username,
+            detail: json!({ "is_admin": is_admin }),
+        },
+    )
+    .await?;
     tx.commit().await?;
     Ok(())
 }
@@ -212,6 +258,7 @@ pub enum ChangePasswordError {
 /// (`token_hash`) stays.
 pub async fn change_password(
     pool: &PgPool,
+    actor: &str,
     id: Uuid,
     current: &str,
     new: &str,
@@ -247,6 +294,18 @@ pub async fn change_password(
     .bind(token_hash)
     .execute(&mut *tx)
     .await?;
+    audit::record(
+        &mut *tx,
+        audit::Entry {
+            actor,
+            action: audit::CHANGE_PASSWORD,
+            environment_id: None,
+            target_id: Some(id),
+            target_name: actor,
+            detail: json!({}),
+        },
+    )
+    .await?;
     tx.commit().await?;
     Ok(())
 }
@@ -264,6 +323,7 @@ pub enum ResetPasswordError {
 /// Sets an Operator's password and ends all of their sign-in sessions.
 pub async fn reset_password(
     pool: &PgPool,
+    actor: &str,
     username: &str,
     new: &str,
 ) -> Result<(), ResetPasswordError> {
@@ -284,6 +344,18 @@ pub async fn reset_password(
     )
     .bind(id)
     .execute(&mut *tx)
+    .await?;
+    audit::record(
+        &mut *tx,
+        audit::Entry {
+            actor,
+            action: audit::RESET_PASSWORD,
+            environment_id: None,
+            target_id: Some(id),
+            target_name: username,
+            detail: json!({}),
+        },
+    )
     .await?;
     tx.commit().await?;
     Ok(())
@@ -440,16 +512,16 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(
-            set_admin(&pool, "alice", false).await,
+            set_admin(&pool, "admin", "alice", false).await,
             Err(SetAdminError::LastAdmin)
         ));
         assert!(is_admin(&pool, "alice").await);
 
-        set_admin(&pool, "bob", true).await.unwrap();
-        set_admin(&pool, "alice", false).await.unwrap();
+        set_admin(&pool, "admin", "bob", true).await.unwrap();
+        set_admin(&pool, "admin", "alice", false).await.unwrap();
         assert!(!is_admin(&pool, "alice").await);
         assert!(matches!(
-            set_admin(&pool, "nobody", true).await,
+            set_admin(&pool, "admin", "nobody", true).await,
             Err(SetAdminError::NoSuchOperator(_))
         ));
     }
