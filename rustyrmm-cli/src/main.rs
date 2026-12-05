@@ -129,6 +129,21 @@ enum Cmd {
         #[command(subcommand)]
         command: NotificationCmd,
     },
+    /// The audit log of Operator actions.
+    Audit {
+        #[command(subcommand)]
+        command: AuditCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum AuditCmd {
+    /// The latest 50 audit entries, newest first.
+    List {
+        /// Only this Environment (name or id).
+        #[arg(long)]
+        env: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1073,6 +1088,48 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     println!("{}", alert_details(&a, now, json));
                 }
             }
+        }
+        Cmd::Audit {
+            command: AuditCmd::List { env },
+        } => {
+            let mut api = Api::from_saved().await?;
+            let environment_id = match env {
+                Some(e) => Some(environment_id(&mut api, &e).await?),
+                None => None,
+            };
+            let names = environments(&mut api).await?;
+            let req = api.req(ListAuditLogRequest {
+                environment_id,
+                page_size: 50,
+                page_token: String::new(),
+            });
+            let r = api
+                .client
+                .list_audit_log(req)
+                .await
+                .map_err(access)?
+                .into_inner();
+            let mut t = Table::new(&["time", "actor", "action", "environment", "target", "detail"]);
+            for e in r.entries {
+                let environment = e.environment_id.unwrap_or_default();
+                let environment = names
+                    .iter()
+                    .find(|n| n.id == environment)
+                    .map_or(environment, |n| n.name.clone());
+                t.row(vec![
+                    time(e.at.as_ref()),
+                    safe(&e.actor),
+                    e.action,
+                    safe(&environment),
+                    if e.target_name.is_empty() {
+                        e.target_id.unwrap_or_default()
+                    } else {
+                        safe(&e.target_name)
+                    },
+                    e.detail,
+                ]);
+            }
+            println!("{}", t.render(json));
         }
         Cmd::Notification { command } => {
             let mut api = Api::from_saved().await?;

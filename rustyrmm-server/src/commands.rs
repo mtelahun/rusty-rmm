@@ -5,9 +5,11 @@ use std::time::Duration;
 use rustyrmm_proto::agent::v1::{server_message, ServerMessage};
 use rustyrmm_proto::common::v1::{Command, CommandResult, Interpreter};
 use rustyrmm_proto::operator::v1::CommandStatus;
+use serde_json::json;
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::audit;
 use crate::sessions::{LiveError, Sessions};
 
 #[derive(Debug, thiserror::Error)]
@@ -27,7 +29,8 @@ pub struct NewCommand {
     pub batch_id: Option<Uuid>,
 }
 
-/// Records the Command and sends it to the Endpoint's live Session. Commands are never queued:
+/// Records the Command and its audit entry, then sends it to the Endpoint's live Session.
+/// Commands are never queued:
 /// an Offline Endpoint gets `LiveError::Offline` and nothing is stored.
 pub async fn dispatch(
     pool: &PgPool,
@@ -37,6 +40,7 @@ pub async fn dispatch(
     let outbound = sessions.sender(cmd.endpoint_id).ok_or(LiveError::Offline)?;
     let id = Uuid::now_v7();
     // Stored before sending so a fast result always finds its row.
+    let mut tx = pool.begin().await?;
     sqlx::query(
         "INSERT INTO commands (id, endpoint_id, endpoint_hostname, operator_username,
                                interpreter, script, timeout_seconds, status, batch_id)
@@ -50,8 +54,30 @@ pub async fn dispatch(
     .bind(CommandStatus::Dispatched as i16)
     .bind(cmd.endpoint_id)
     .bind(cmd.batch_id)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    let (environment_id, hostname): (Uuid, String) =
+        sqlx::query_as("SELECT environment_id, hostname FROM endpoints WHERE id = $1")
+            .bind(cmd.endpoint_id)
+            .fetch_one(&mut *tx)
+            .await?;
+    audit::record(
+        &mut *tx,
+        audit::Entry {
+            actor: &cmd.operator_username,
+            action: audit::RUN_COMMAND,
+            environment_id: Some(environment_id),
+            target_id: Some(cmd.endpoint_id),
+            target_name: &hostname,
+            detail: json!({
+                "command_id": id.to_string(),
+                "interpreter": cmd.interpreter.as_str_name(),
+                "script": audit::truncate_script(&cmd.script),
+            }),
+        },
+    )
+    .await?;
+    tx.commit().await?;
 
     let message = ServerMessage {
         message: Some(server_message::Message::Command(Command {
@@ -63,10 +89,16 @@ pub async fn dispatch(
     };
     if outbound.send(Ok(message)).await.is_err() {
         // The Session closed between lookup and send: it never reached the Agent.
+        let mut tx = pool.begin().await?;
         sqlx::query("DELETE FROM commands WHERE id = $1")
             .bind(id)
-            .execute(pool)
+            .execute(&mut *tx)
             .await?;
+        sqlx::query("DELETE FROM audit_log WHERE detail->>'command_id' = $1")
+            .bind(id.to_string())
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
         return Err(LiveError::Offline.into());
     }
     Ok(id)
