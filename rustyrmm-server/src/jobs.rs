@@ -758,6 +758,15 @@ pub async fn apply_retention(pool: &PgPool, retention: Retention) -> sqlx::Resul
             ONE_YEAR,
         ),
         (
+            "DELETE FROM update_window_rollups
+             WHERE local_date < (now() - make_interval(secs => $1))::date",
+            ONE_YEAR,
+        ),
+        (
+            "DELETE FROM update_policy_runs WHERE window_start < now() - make_interval(secs => $1)",
+            ONE_YEAR,
+        ),
+        (
             "DELETE FROM notifications WHERE created_at < now() - make_interval(secs => $1)",
             Duration::from_secs(30 * 86_400),
         ),
@@ -1330,6 +1339,63 @@ mod tests {
             0
         );
         assert_eq!(count(&pool, "SELECT count(*) FROM notifications").await, 1);
+    }
+
+    #[sqlx::test]
+    async fn retention_deletes_year_old_rollups_and_scheduled_runs(pool: PgPool) {
+        let ep = endpoint(&pool).await;
+        let env: Uuid = sqlx::query_scalar("SELECT environment_id FROM endpoints WHERE id = $1")
+            .bind(ep)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        for days in [400, 10] {
+            sqlx::query(
+                "INSERT INTO update_window_rollups
+                     (environment_id, local_date, start_time, succeeded, failed, interrupted,
+                      missed, missed_busy, in_progress, closed_at)
+                 VALUES ($1, current_date - $2::int, '02:00', 0, 0, 0, 0, 0, 0, now())",
+            )
+            .bind(env)
+            .bind(days)
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO update_policy_runs
+                     (endpoint_id, window_start, window_end, state, selection, reboot)
+                 VALUES ($1, now() - make_interval(days => $2), now() - make_interval(days => $2)
+                         + interval '3 hours', 3, 2, 1)",
+            )
+            .bind(ep)
+            .bind(days)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        apply_retention(&pool, Retention::default()).await.unwrap();
+        for table in ["update_window_rollups", "update_policy_runs"] {
+            assert_eq!(
+                count(&pool, &format!("SELECT count(*) FROM {table}")).await,
+                1
+            );
+        }
+        assert_eq!(
+            count(
+                &pool,
+                "SELECT count(*) FROM update_window_rollups WHERE local_date > current_date - 30"
+            )
+            .await,
+            1
+        );
+        assert_eq!(
+            count(
+                &pool,
+                "SELECT count(*) FROM update_policy_runs WHERE window_start > now() - interval '30 days'"
+            )
+            .await,
+            1
+        );
     }
 
     #[sqlx::test]

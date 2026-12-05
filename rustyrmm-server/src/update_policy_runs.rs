@@ -2,6 +2,7 @@
 //! window. State is in `update_policy_runs`, so a restart resumes where it left off.
 
 use chrono::{DateTime, Duration, NaiveTime, Utc};
+use chrono_tz::Tz;
 use prost::Message;
 use rustyrmm_proto::common::v1::{Inventory, RebootPolicy, UpdateSelection};
 use rustyrmm_proto::operator::v1::{UpdateInstallStatus, UpdatePolicy};
@@ -84,10 +85,18 @@ pub async fn run_policies(
         let Some(w) = window_containing(&policy, tz.filter(|t| !t.is_empty()), now) else {
             continue;
         };
+        // The zone `window_containing` used, so the key's date matches the window.
+        let Some(zone) = tz
+            .and_then(|t| t.parse::<Tz>().ok())
+            .or_else(|| policy.timezone.parse().ok())
+        else {
+            continue;
+        };
         changed += sqlx::query(
             "INSERT INTO update_policy_runs
-                 (endpoint_id, window_start, window_end, state, selection, reboot)
-             VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING",
+                 (endpoint_id, window_start, window_end, state, selection, reboot,
+                  rollup_local_date, rollup_start_time)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT DO NOTHING",
         )
         .bind(id)
         .bind(w.start)
@@ -95,6 +104,8 @@ pub async fn run_policies(
         .bind(PENDING)
         .bind(selection)
         .bind(reboot)
+        .bind(w.start.with_timezone(&zone).date_naive())
+        .bind(start)
         .execute(pool)
         .await?
         .rows_affected();
@@ -174,7 +185,45 @@ pub async fn run_policies(
             Err(RequestError::Db(e)) => return Err(e),
         };
     }
+    close_rollups(pool, now).await?;
     Ok(changed)
+}
+
+/// Writes a rollup for each window key whose runs have all ended and none is pending. Idempotent:
+/// a closed rollup is never recomputed.
+async fn close_rollups(pool: &PgPool, now: DateTime<Utc>) -> sqlx::Result<()> {
+    sqlx::query(
+        "INSERT INTO update_window_rollups
+             (environment_id, local_date, start_time, succeeded, failed, interrupted, missed,
+              missed_busy, in_progress, closed_at)
+         SELECT e.environment_id, r.rollup_local_date, r.rollup_start_time,
+                (count(*) FILTER (WHERE r.state = $2 AND i.status = $6))::int,
+                (count(*) FILTER (WHERE r.state = $2 AND i.status = $7))::int,
+                (count(*) FILTER (WHERE r.state = $2 AND i.status = $8))::int,
+                (count(*) FILTER (WHERE r.state = $3))::int,
+                (count(*) FILTER (WHERE r.state = $4))::int,
+                (count(*) FILTER (WHERE r.state = $2
+                                    AND coalesce(i.status, 0) NOT IN ($6, $7, $8)))::int,
+                $1
+         FROM update_policy_runs r
+         JOIN endpoints e ON e.id = r.endpoint_id
+         LEFT JOIN update_installs i ON i.id = r.update_install_id
+         WHERE r.rollup_local_date IS NOT NULL
+         GROUP BY e.environment_id, r.rollup_local_date, r.rollup_start_time
+         HAVING bool_and(r.window_end <= $1) AND bool_and(r.state <> $5)
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(now)
+    .bind(STARTED)
+    .bind(MISSED)
+    .bind(MISSED_BUSY)
+    .bind(PENDING)
+    .bind(UpdateInstallStatus::Succeeded as i16)
+    .bind(UpdateInstallStatus::Failed as i16)
+    .bind(UpdateInstallStatus::Interrupted as i16)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 /// The Agent rejected a started run's install as busy: back to pending, to retry later.
@@ -220,6 +269,7 @@ async fn set_state(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::NaiveDate;
     use rustyrmm_proto::common::v1::{UpdateInstallOutcome, UpdateInstallOutcomeKind};
 
     fn utc(s: &str) -> DateTime<Utc> {
@@ -577,5 +627,172 @@ mod tests {
         assert_eq!(tick(&pool, &sessions, OPEN).await, 0);
         assert!(runs(&pool, revoked).await.is_empty());
         assert!(runs(&pool, mac).await.is_empty());
+    }
+
+    type Rollup = (NaiveDate, NaiveTime, i32, i32, i32, i32, i32, i32);
+
+    async fn rollups(pool: &PgPool) -> Vec<Rollup> {
+        sqlx::query_as(
+            "SELECT local_date, start_time, succeeded, failed, interrupted, missed, missed_busy,
+                    in_progress FROM update_window_rollups ORDER BY local_date, start_time",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    async fn closed_at(pool: &PgPool) -> DateTime<Utc> {
+        sqlx::query_scalar("SELECT closed_at FROM update_window_rollups")
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    fn date(s: &str) -> NaiveDate {
+        s.parse().unwrap()
+    }
+
+    fn time(s: &str) -> NaiveTime {
+        s.parse().unwrap()
+    }
+
+    #[sqlx::test]
+    async fn one_rollup_across_timezones_closes_once_and_stays(pool: PgPool) {
+        let env = env_with_policy(&pool).await;
+        let a = endpoint_in(&pool, env, "linux", "UTC").await;
+        let b = endpoint_in(&pool, env, "linux", "America/New_York").await;
+        let sessions = Sessions::default();
+        // A's window is 02:00-05:00 UTC, B's 06:00-09:00 UTC; both are 02:00 on 2026-06-03 locally.
+        tick(&pool, &sessions, OPEN).await;
+        tick(&pool, &sessions, "2026-06-03T06:30:00Z").await;
+        let key = "SELECT rollup_local_date, rollup_start_time FROM update_policy_runs
+                   WHERE endpoint_id = $1";
+        for ep in [a, b] {
+            let k: (NaiveDate, NaiveTime) =
+                sqlx::query_as(key).bind(ep).fetch_one(&pool).await.unwrap();
+            assert_eq!(k, (date("2026-06-03"), time("02:00")));
+        }
+        // A's window has ended, B's has not.
+        assert!(rollups(&pool).await.is_empty());
+        tick(&pool, &sessions, "2026-06-03T09:00:00Z").await;
+        assert_eq!(
+            rollups(&pool).await,
+            vec![(date("2026-06-03"), time("02:00"), 0, 0, 0, 2, 0, 0)]
+        );
+        let first = closed_at(&pool).await;
+        tick(&pool, &sessions, "2026-06-03T10:00:00Z").await;
+        assert_eq!(closed_at(&pool).await, first);
+        assert_eq!(rollups(&pool).await.len(), 1);
+    }
+
+    #[sqlx::test]
+    async fn rollup_counts_each_outcome(pool: PgPool) {
+        let env = env_with_policy(&pool).await;
+        let sessions = Sessions::default();
+        // (run state, install status): succeeded, failed, interrupted, missed, missed (busy), running.
+        let cases = [
+            (STARTED, Some(3)),
+            (STARTED, Some(4)),
+            (STARTED, Some(5)),
+            (MISSED, None),
+            (MISSED_BUSY, None),
+            (STARTED, Some(2)),
+        ];
+        let mut eps = Vec::new();
+        for _ in cases {
+            eps.push(endpoint_in(&pool, env, "linux", "UTC").await);
+        }
+        tick(&pool, &sessions, OPEN).await;
+        for (ep, (state, status)) in eps.into_iter().zip(cases) {
+            let install = status.map(|s| (Uuid::now_v7(), s));
+            if let Some((id, status)) = install {
+                sqlx::query(
+                    "INSERT INTO update_installs
+                         (id, endpoint_id, endpoint_hostname, operator_username, selection, reboot,
+                          status)
+                     VALUES ($1, $2, 'h', 'policy', 2, 1, $3)",
+                )
+                .bind(id)
+                .bind(ep)
+                .bind(status as i16)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+            sqlx::query(
+                "UPDATE update_policy_runs SET state = $2, update_install_id = $3
+                 WHERE endpoint_id = $1",
+            )
+            .bind(ep)
+            .bind(state)
+            .bind(install.map(|(id, _)| id))
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        tick(&pool, &sessions, "2026-06-03T05:00:00Z").await;
+        assert_eq!(
+            rollups(&pool).await,
+            vec![(date("2026-06-03"), time("02:00"), 1, 1, 1, 1, 1, 1)]
+        );
+    }
+
+    #[sqlx::test]
+    async fn a_start_time_edit_gives_the_next_window_a_new_key(pool: PgPool) {
+        let (env, ep) = endpoint(&pool).await;
+        let sessions = Sessions::default();
+        tick(&pool, &sessions, OPEN).await;
+        sqlx::query("UPDATE update_policies SET start_time = '04:00' WHERE environment_id = $1")
+            .bind(env)
+            .execute(&pool)
+            .await
+            .unwrap();
+        tick(&pool, &sessions, "2026-06-10T04:30:00Z").await;
+        tick(&pool, &sessions, "2026-06-10T07:00:00Z").await;
+        let keys: Vec<(NaiveDate, NaiveTime)> = sqlx::query_as(
+            "SELECT rollup_local_date, rollup_start_time FROM update_policy_runs
+             WHERE endpoint_id = $1 ORDER BY window_start",
+        )
+        .bind(ep)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            keys,
+            vec![
+                (date("2026-06-03"), time("02:00")),
+                (date("2026-06-10"), time("04:00"))
+            ]
+        );
+        let r = rollups(&pool).await;
+        assert_eq!(r.len(), 2);
+        assert_eq!((r[0].0, r[0].1), keys[0]);
+        assert_eq!((r[1].0, r[1].1), keys[1]);
+    }
+
+    #[sqlx::test]
+    async fn rows_without_a_key_never_roll_up(pool: PgPool) {
+        let (_, ep) = endpoint(&pool).await;
+        sqlx::query(
+            "INSERT INTO update_policy_runs
+                 (endpoint_id, window_start, window_end, state, selection, reboot)
+             VALUES ($1, '2026-05-27T02:00:00Z', '2026-05-27T05:00:00Z', 3, 2, 1)",
+        )
+        .bind(ep)
+        .execute(&pool)
+        .await
+        .unwrap();
+        tick(&pool, &Sessions::default(), "2026-06-03T05:00:00Z").await;
+        assert!(rollups(&pool)
+            .await
+            .iter()
+            .all(|r| r.0 != date("2026-05-27")));
+        let (null_rows,): (i64,) = sqlx::query_as(
+            "SELECT count(*) FROM update_policy_runs WHERE rollup_local_date IS NULL",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(null_rows, 1);
     }
 }

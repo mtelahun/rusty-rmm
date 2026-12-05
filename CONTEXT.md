@@ -95,6 +95,9 @@ When the Endpoint's latest known Update list last had no pending security Update
 **Update window**:
 One span of time allowed by an Update policy. It opens at the policy's start time on each chosen day in each Endpoint's own local time (its Inventory timezone, else the policy's fallback), lasts the policy's length in elapsed time, and belongs to the day it opened even across midnight. A start time skipped by a clock change opens at the first valid time after it; one that occurs twice opens at the first.
 
+**Window rollup**:
+The final counts, per Environment, of what happened in the scheduled runs of one Update window key: the local date the windows opened on and the policy's start time, so Endpoints in different timezones share one. It is stored once every run with that key has ended and none is pending, then never changes: succeeded, failed, interrupted, missed, missed (busy) and still in progress. Rollups and scheduled runs older than a year are deleted.
+
 **Hold**:
 A rule that stops RustyRMM installing matching Updates on an Environment's Endpoints or on one Endpoint, until it is removed or expires. An Update Install the Server requests skips the held Updates (each ends _held_) and the Updates that would pull in a held package (each ends _blocked by hold_); neither is a failure. An Endpoint whose Agent is too old to honour Holds is refused an Update Install while a Hold matches. An Operator can still install a held Update by name.
 _Avoid_: Exclusion, deferral, pin
