@@ -77,7 +77,7 @@ An Operator's request to install Updates on one Endpoint, ending in a result per
 _Avoid_: Patch job, deployment
 
 **Reboot state**:
-What happened about rebooting after an Update Install's result: not needed, unknown (the Endpoint could not tell whether a reboot was required, or cannot reboot yet: Windows), rebooting (the Agent runs `shutdown -r +1` after the Server stored the result), back (seen again with a later boot time), not back (not seen again within 30 minutes) reboot failed (the reboot did not happen) or reboot deferred (a scheduled Update Install's result arrived after its Update window closed, so the Server told the Agent not to reboot; the Endpoint keeps its reboot required flag). The Update Install's result is final before the reboot.
+What happened about rebooting after an Update Install's result: not needed, unknown (the Endpoint could not tell whether a reboot was required), rebooting (the Agent runs `shutdown -r +1`, or `shutdown /r /t 60` on Windows, after the Server stored the result), back (seen again with a later boot time), not back (not seen again within 30 minutes) reboot failed (the reboot did not happen) or reboot deferred (a scheduled Update Install's result arrived after its Update window closed, so the Server told the Agent not to reboot; the Endpoint keeps its reboot required flag). The Update Install's result is final before the reboot.
 _Avoid_: Reboot status
 
 **Reboot required**:

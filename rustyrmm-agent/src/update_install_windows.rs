@@ -144,6 +144,18 @@ pub fn read_results(record: &Record, dir: &Path) -> Option<Vec<UpdateResult>> {
     Some(done)
 }
 
+/// `shutdown` arguments for the reboot after an Update Install: in 60 seconds (which also
+/// closes apps without asking), recorded as a planned restart for an operating system hotfix.
+pub const SHUTDOWN_ARGS: [&str; 7] = [
+    "/r",
+    "/t",
+    "60",
+    "/d",
+    "p:2:17",
+    "/c",
+    "RustyRMM: restarting to finish installing updates",
+];
+
 pub fn task_name(id: &str) -> Option<String> {
     valid_id(id).then(|| format!("rustyrmm-update-{id}"))
 }
@@ -253,6 +265,28 @@ mod host {
 
         async fn check(&self) -> UpdateStatus {
             updates::check().await.0
+        }
+
+        async fn reboot_required(&self, record: &Record, dir: &Path) -> RebootRequired {
+            read_reboot(record, dir)
+        }
+
+        fn boot_time(&self) -> u64 {
+            sysinfo::System::boot_time().unwrap_or(0)
+        }
+
+        async fn reboot(&self) -> anyhow::Result<()> {
+            let out = tokio::process::Command::new("shutdown")
+                .args(SHUTDOWN_ARGS)
+                .output()
+                .await?;
+            anyhow::ensure!(
+                out.status.success(),
+                "shutdown exited with {}: {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+            Ok(())
         }
     }
 }
