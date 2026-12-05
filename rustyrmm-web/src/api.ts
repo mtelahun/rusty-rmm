@@ -3,7 +3,7 @@
 import { Code, ConnectError, createClient } from "@connectrpc/connect";
 import { createGrpcWebTransport } from "@connectrpc/connect-web";
 import { timestampDate, type Timestamp } from "@bufbuild/protobuf/wkt";
-import { ComplianceState, OperatorService, ScheduledRunState } from "./gen/rustyrmm/operator/v1/operator_pb";
+import { ComplianceState, OperatorService, ScheduledRunState, type UpdatePolicyStatus, type WindowKey, type WindowRollup } from "./gen/rustyrmm/operator/v1/operator_pb";
 
 export const api = createClient(
   OperatorService,
@@ -22,6 +22,27 @@ export function message(err: unknown): string {
 export function when(ts: Timestamp | undefined): string {
   if (!ts) return "never";
   return timestampDate(ts).toLocaleString();
+}
+
+/** "Tue 02:00" for a window key. */
+const windowLabel = (k: WindowKey | undefined) => {
+  if (!k) return "";
+  const [y, m, d] = k.localDate.split("-").map(Number);
+  return `${new Date(y, m - 1, d).toLocaleDateString("en-US", { weekday: "short" })} ${k.startTime}`;
+};
+
+/** The Update policy status as lines: the next window, the last closed rollup, the one in progress. */
+export function policyStatusLines(st: UpdatePolicyStatus): string[] {
+  const done = (r: WindowRollup) =>
+    `${windowLabel(r.key)} window: ${r.succeeded} succeeded, ${r.missed} missed, ${r.failed} failed` +
+    (r.interrupted ? `, ${r.interrupted} interrupted` : "") +
+    (r.missedBusy ? `, ${r.missedBusy} missed (busy)` : "");
+  const r = st.inProgress;
+  return [
+    !st.enabled ? "Update policy is off" : st.nextWindow ? `Next window: ${windowLabel(st.nextWindow)}` : "No upcoming window",
+    st.lastClosed ? done(st.lastClosed) : "No window closed yet",
+    ...(r ? [`${windowLabel(r.key)} window (in progress): ${r.succeeded} succeeded, ${r.failed} failed, ${r.inProgress} in progress`] : []),
+  ];
 }
 
 export const COMPLIANCE_LABELS: [ComplianceState, string][] = [

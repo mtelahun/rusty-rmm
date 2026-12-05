@@ -1,17 +1,19 @@
 //! The Update policy scheduler: starts one Update Install per Online Endpoint in each open Update
 //! window. State is in `update_policy_runs`, so a restart resumes where it left off.
 
-use chrono::{DateTime, Duration, NaiveTime, Utc};
+use chrono::{DateTime, Duration, NaiveDate, NaiveTime, Utc};
 use chrono_tz::Tz;
 use prost::Message;
 use rustyrmm_proto::common::v1::{Inventory, RebootPolicy, UpdateSelection};
-use rustyrmm_proto::operator::v1::{UpdateInstallStatus, UpdatePolicy};
+use rustyrmm_proto::operator::v1::{
+    UpdateInstallStatus, UpdatePolicy, UpdatePolicyStatus, WindowKey, WindowRollup,
+};
 use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::sessions::Sessions;
 use crate::update_installs::{self, NewUpdateInstall, RequestError};
-use crate::update_window::window_containing;
+use crate::update_window::{next_window, window_containing};
 
 const PENDING: i16 = 1;
 const STARTED: i16 = 2;
@@ -189,38 +191,152 @@ pub async fn run_policies(
     Ok(changed)
 }
 
+/// The six rollup counts of a window's runs, in column order; binds $2 to $4 are the run states
+/// and $5 to $7 the install statuses. Shared by the rollup writer and the in-progress read.
+const COUNTS: &str = "(count(*) FILTER (WHERE r.state = $2 AND i.status = $5))::int,
+                (count(*) FILTER (WHERE r.state = $2 AND i.status = $6))::int,
+                (count(*) FILTER (WHERE r.state = $2 AND i.status = $7))::int,
+                (count(*) FILTER (WHERE r.state = $3))::int,
+                (count(*) FILTER (WHERE r.state = $4))::int,
+                (count(*) FILTER (WHERE r.state = $2
+                                    AND coalesce(i.status, 0) NOT IN ($5, $6, $7)))::int";
+
+type RollupRow = (NaiveDate, NaiveTime, i32, i32, i32, i32, i32, i32);
+
+fn rollup((date, time, a, b, c, d, e, f): RollupRow) -> WindowRollup {
+    WindowRollup {
+        key: Some(key(date, time)),
+        succeeded: a as u32,
+        failed: b as u32,
+        interrupted: c as u32,
+        missed: d as u32,
+        missed_busy: e as u32,
+        in_progress: f as u32,
+    }
+}
+
+fn key(date: NaiveDate, time: NaiveTime) -> WindowKey {
+    WindowKey {
+        local_date: date.format("%Y-%m-%d").to_string(),
+        start_time: time.format("%H:%M").to_string(),
+    }
+}
+
+/// The Environment's next window (the earliest across its tracked Endpoints, each in its own
+/// timezone), its last closed rollup and the newest window not yet closed.
+pub async fn status(
+    pool: &PgPool,
+    environment: Uuid,
+    policy: &UpdatePolicy,
+    now: DateTime<Utc>,
+) -> sqlx::Result<UpdatePolicyStatus> {
+    let inventories: Vec<(Option<Vec<u8>>,)> = sqlx::query_as(
+        "SELECT (SELECT inventory FROM inventories WHERE endpoint_id = e.id
+                 ORDER BY received_at DESC, id DESC LIMIT 1)
+         FROM endpoints e WHERE e.environment_id = $1 AND e.revoked_at IS NULL",
+    )
+    .bind(environment)
+    .fetch_all(pool)
+    .await?;
+    let mut zones: Vec<Option<String>> = Vec::new();
+    for (inventory,) in inventories {
+        let inventory = inventory.and_then(|b| Inventory::decode(b.as_slice()).ok());
+        if inventory
+            .as_ref()
+            .and_then(|i| i.os.as_ref())
+            .is_some_and(|os| os.family == "macos")
+        {
+            continue;
+        }
+        // An unparseable Inventory timezone falls back to the policy's, as the scheduler does.
+        zones.push(
+            inventory
+                .map(|i| i.timezone)
+                .filter(|t| t.parse::<Tz>().is_ok()),
+        );
+    }
+    if zones.is_empty() {
+        zones.push(None);
+    }
+    let next = zones
+        .iter()
+        .filter_map(|tz| {
+            let w = next_window(policy, tz.as_deref(), now)?;
+            let zone: Tz = tz.as_deref().unwrap_or(&policy.timezone).parse().ok()?;
+            Some((w.start, w.start.with_timezone(&zone).date_naive()))
+        })
+        .min()
+        .and_then(|(_, date)| {
+            Some(key(
+                date,
+                NaiveTime::parse_from_str(&policy.start_time, "%H:%M").ok()?,
+            ))
+        });
+    let last_closed: Option<RollupRow> = sqlx::query_as(
+        "SELECT local_date, start_time, succeeded, failed, interrupted, missed, missed_busy,
+                in_progress
+         FROM update_window_rollups WHERE environment_id = $1
+         ORDER BY local_date DESC, start_time DESC LIMIT 1",
+    )
+    .bind(environment)
+    .fetch_optional(pool)
+    .await?;
+    let in_progress: Option<RollupRow> = sqlx::query_as(&format!(
+        "SELECT r.rollup_local_date, r.rollup_start_time, {COUNTS}
+         FROM update_policy_runs r
+         JOIN endpoints e ON e.id = r.endpoint_id
+         LEFT JOIN update_installs i ON i.id = r.update_install_id
+         WHERE e.environment_id = $1 AND r.rollup_local_date IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM update_window_rollups w
+                           WHERE w.environment_id = e.environment_id
+                             AND w.local_date = r.rollup_local_date
+                             AND w.start_time = r.rollup_start_time)
+         GROUP BY r.rollup_local_date, r.rollup_start_time
+         ORDER BY r.rollup_local_date DESC, r.rollup_start_time DESC LIMIT 1"
+    ))
+    .bind(environment)
+    .bind(STARTED)
+    .bind(MISSED)
+    .bind(MISSED_BUSY)
+    .bind(UpdateInstallStatus::Succeeded as i16)
+    .bind(UpdateInstallStatus::Failed as i16)
+    .bind(UpdateInstallStatus::Interrupted as i16)
+    .fetch_optional(pool)
+    .await?;
+    Ok(UpdatePolicyStatus {
+        enabled: policy.enabled,
+        next_window: next,
+        last_closed: last_closed.map(rollup),
+        in_progress: in_progress.map(rollup),
+    })
+}
+
 /// Writes a rollup for each window key whose runs have all ended and none is pending. Idempotent:
 /// a closed rollup is never recomputed.
 async fn close_rollups(pool: &PgPool, now: DateTime<Utc>) -> sqlx::Result<()> {
-    sqlx::query(
+    sqlx::query(&format!(
         "INSERT INTO update_window_rollups
              (environment_id, local_date, start_time, succeeded, failed, interrupted, missed,
               missed_busy, in_progress, closed_at)
          SELECT e.environment_id, r.rollup_local_date, r.rollup_start_time,
-                (count(*) FILTER (WHERE r.state = $2 AND i.status = $6))::int,
-                (count(*) FILTER (WHERE r.state = $2 AND i.status = $7))::int,
-                (count(*) FILTER (WHERE r.state = $2 AND i.status = $8))::int,
-                (count(*) FILTER (WHERE r.state = $3))::int,
-                (count(*) FILTER (WHERE r.state = $4))::int,
-                (count(*) FILTER (WHERE r.state = $2
-                                    AND coalesce(i.status, 0) NOT IN ($6, $7, $8)))::int,
+                {COUNTS},
                 $1
          FROM update_policy_runs r
          JOIN endpoints e ON e.id = r.endpoint_id
          LEFT JOIN update_installs i ON i.id = r.update_install_id
          WHERE r.rollup_local_date IS NOT NULL
          GROUP BY e.environment_id, r.rollup_local_date, r.rollup_start_time
-         HAVING bool_and(r.window_end <= $1) AND bool_and(r.state <> $5)
+         HAVING bool_and(r.window_end <= $1) AND bool_and(r.state <> $8)
          ON CONFLICT DO NOTHING",
-    )
+    ))
     .bind(now)
     .bind(STARTED)
     .bind(MISSED)
     .bind(MISSED_BUSY)
-    .bind(PENDING)
     .bind(UpdateInstallStatus::Succeeded as i16)
     .bind(UpdateInstallStatus::Failed as i16)
     .bind(UpdateInstallStatus::Interrupted as i16)
+    .bind(PENDING)
     .execute(pool)
     .await?;
     Ok(())

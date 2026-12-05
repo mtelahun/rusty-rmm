@@ -200,7 +200,50 @@ fn parse_start(s: &str) -> Result<String, String> {
         .ok_or_else(|| format!("invalid start {s:?}; use HH:MM"))
 }
 
-fn render_policy(p: &UpdatePolicy, json: bool) -> String {
+/// "Tue 02:00" for a window key.
+fn window_label(k: &WindowKey) -> String {
+    let day = chrono::NaiveDate::parse_from_str(&k.local_date, "%Y-%m-%d")
+        .map(|d| d.format("%a ").to_string())
+        .unwrap_or_default();
+    format!("{day}{}", k.start_time)
+}
+
+fn next_window_line(st: &UpdatePolicyStatus) -> Option<String> {
+    let k = st.next_window.as_ref()?;
+    Some(format!("Next window: {}", window_label(k)))
+}
+
+fn last_rollup_line(st: &UpdatePolicyStatus) -> Option<String> {
+    let r = st.last_closed.as_ref()?;
+    let mut line = format!(
+        "{} window: {} succeeded, {} missed, {} failed",
+        window_label(r.key.as_ref()?),
+        r.succeeded,
+        r.missed,
+        r.failed
+    );
+    if r.interrupted > 0 {
+        line += &format!(", {} interrupted", r.interrupted);
+    }
+    if r.missed_busy > 0 {
+        line += &format!(", {} missed (busy)", r.missed_busy);
+    }
+    Some(line)
+}
+
+fn in_progress_line(st: &UpdatePolicyStatus) -> Option<String> {
+    let r = st.in_progress.as_ref()?;
+    Some(format!(
+        "{} window (in progress): {} succeeded, {} failed, {} in progress",
+        window_label(r.key.as_ref()?),
+        r.succeeded,
+        r.failed,
+        r.in_progress
+    ))
+}
+
+/// The policy; with `st`, also its next window and last and current rollups.
+fn render_policy(p: &UpdatePolicy, st: Option<&UpdatePolicyStatus>, json: bool) -> String {
     let days: Vec<&str> = p.days.iter().map(|d| WEEKDAYS[*d as usize - 1]).collect();
     let selection = match UpdateSelection::try_from(p.selection) {
         Ok(UpdateSelection::Security) => "security",
@@ -212,7 +255,7 @@ fn render_policy(p: &UpdatePolicy, json: bool) -> String {
     };
     if json {
         // `details` makes every value a string; the policy's flags and numbers stay typed.
-        return serde_json::to_string_pretty(&serde_json::json!({
+        let mut v = serde_json::json!({
             "enabled": p.enabled,
             "days": days.join(","),
             "start": p.start_time,
@@ -223,24 +266,42 @@ fn render_policy(p: &UpdatePolicy, json: bool) -> String {
             "behind_days": p.behind_days,
             "behind_windows": p.behind_windows,
             "stale_days": p.stale_days,
-        }))
-        .expect("policy serializes");
+        });
+        if let Some(st) = st {
+            v["next_window"] = next_window_line(st).into();
+            v["last_rollup"] = last_rollup_line(st).into();
+            v["in_progress"] = in_progress_line(st).into();
+        }
+        return serde_json::to_string_pretty(&v).expect("policy serializes");
     }
-    details(
-        &[
-            ("enabled", p.enabled.to_string()),
-            ("days", days.join(",")),
-            ("start", p.start_time.clone()),
-            ("length_hours", p.length_hours.to_string()),
-            ("selection", selection.into()),
-            ("reboot", reboot.into()),
-            ("timezone", p.timezone.clone()),
-            ("behind_days", p.behind_days.to_string()),
-            ("behind_windows", p.behind_windows.to_string()),
-            ("stale_days", p.stale_days.to_string()),
-        ],
-        false,
-    )
+    let mut rows = vec![
+        ("enabled", p.enabled.to_string()),
+        ("days", days.join(",")),
+        ("start", p.start_time.clone()),
+        ("length_hours", p.length_hours.to_string()),
+        ("selection", selection.into()),
+        ("reboot", reboot.into()),
+        ("timezone", p.timezone.clone()),
+        ("behind_days", p.behind_days.to_string()),
+        ("behind_windows", p.behind_windows.to_string()),
+        ("stale_days", p.stale_days.to_string()),
+    ];
+    if let Some(st) = st {
+        let next = match (p.enabled, next_window_line(st)) {
+            (false, _) => "Update policy is off".into(),
+            (true, None) => "No upcoming window".into(),
+            (true, Some(line)) => line,
+        };
+        rows.push(("next_window", next));
+        rows.push((
+            "last_rollup",
+            last_rollup_line(st).unwrap_or_else(|| "No window closed yet".into()),
+        ));
+        if let Some(line) = in_progress_line(st) {
+            rows.push(("in_progress", line));
+        }
+    }
+    details(&rows, false)
 }
 
 #[derive(Subcommand)]
@@ -526,9 +587,20 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 EnvCmd::Policy { command } => match command {
                     PolicyCmd::Show { environment } => {
                         let environment_id = environment_id(&mut api, &environment).await?;
-                        let req = api.req(GetUpdatePolicyRequest { environment_id });
+                        let req = api.req(GetUpdatePolicyRequest {
+                            environment_id: environment_id.clone(),
+                        });
                         let p = api.client.get_update_policy(req).await.map_err(status)?;
-                        println!("{}", render_policy(&p.into_inner(), json));
+                        let req = api.req(GetUpdatePolicyRequest { environment_id });
+                        let st = api
+                            .client
+                            .get_update_policy_status(req)
+                            .await
+                            .map_err(status)?;
+                        println!(
+                            "{}",
+                            render_policy(&p.into_inner(), Some(&st.into_inner()), json)
+                        );
                     }
                     PolicyCmd::Set {
                         environment,
@@ -581,7 +653,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                             }),
                         });
                         let p = api.client.set_update_policy(req).await.map_err(status)?;
-                        println!("{}", render_policy(&p.into_inner(), json));
+                        println!("{}", render_policy(&p.into_inner(), None, json));
                     }
                 },
                 EnvCmd::Member { command } => {
@@ -1773,7 +1845,7 @@ mod tests {
             stale_days: 7,
             ..Default::default()
         };
-        let v: serde_json::Value = serde_json::from_str(&render_policy(&p, true)).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&render_policy(&p, None, true)).unwrap();
         assert_eq!(v["enabled"], true);
         assert_eq!(v["length_hours"], 3);
         assert_eq!(v["behind_days"], 14);
@@ -1781,7 +1853,61 @@ mod tests {
         assert_eq!(v["stale_days"], 7);
         assert_eq!(v["days"], "mon,wed");
         assert_eq!(v["start"], "02:00");
-        assert!(render_policy(&p, false).contains("enabled         true"));
+        assert!(render_policy(&p, None, false).contains("enabled         true"));
+    }
+
+    #[test]
+    fn policy_status_lines() {
+        let key = Some(WindowKey {
+            local_date: "2026-03-10".into(),
+            start_time: "02:00".into(),
+        });
+        let on = UpdatePolicy {
+            enabled: true,
+            ..Default::default()
+        };
+        let off = UpdatePolicy::default();
+        let none = UpdatePolicyStatus::default();
+        let human = render_policy(&off, Some(&none), false);
+        assert!(human.contains("Update policy is off") && human.contains("No window closed yet"));
+        assert!(!human.contains("in_progress"));
+        let human = render_policy(&on, Some(&none), false);
+        assert!(human.contains("No upcoming window"));
+        let v: serde_json::Value =
+            serde_json::from_str(&render_policy(&on, Some(&none), true)).unwrap();
+        assert!(v["next_window"].is_null() && v["last_rollup"].is_null());
+        assert!(v["in_progress"].is_null() && v["enabled"] == true);
+        let st = UpdatePolicyStatus {
+            enabled: true,
+            next_window: key.clone(),
+            last_closed: Some(WindowRollup {
+                key: key.clone(),
+                succeeded: 40,
+                failed: 1,
+                interrupted: 2,
+                missed: 3,
+                missed_busy: 4,
+                in_progress: 0,
+            }),
+            in_progress: Some(WindowRollup {
+                key,
+                succeeded: 12,
+                in_progress: 1,
+                ..Default::default()
+            }),
+        };
+        let v: serde_json::Value =
+            serde_json::from_str(&render_policy(&on, Some(&st), true)).unwrap();
+        assert_eq!(v["next_window"], "Next window: Tue 02:00");
+        assert_eq!(
+            v["last_rollup"],
+            "Tue 02:00 window: 40 succeeded, 3 missed, 1 failed, 2 interrupted, 4 missed (busy)"
+        );
+        assert_eq!(
+            v["in_progress"],
+            "Tue 02:00 window (in progress): 12 succeeded, 0 failed, 1 in progress"
+        );
+        assert!(render_policy(&on, Some(&st), false).contains("Next window: Tue 02:00"));
     }
 
     fn install(

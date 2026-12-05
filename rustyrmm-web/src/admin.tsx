@@ -1,7 +1,7 @@
 import { useEffect, useState } from "preact/hooks";
 import { timestampDate } from "@bufbuild/protobuf/wkt";
 import type { CreatePairingTokenResponse, Environment, OperatorInfo, PairingToken } from "./gen/rustyrmm/operator/v1/operator_pb";
-import { all, api, message, needsLogin, POLICY_DAYS_ERROR, policyDays, THRESHOLD_ERROR, thresholdMinutes, when } from "./api";
+import { all, api, message, needsLogin, POLICY_DAYS_ERROR, policyDays, policyStatusLines, THRESHOLD_ERROR, thresholdMinutes, when } from "./api";
 
 // Same one-liners as `rustyrmm pairing-token create` (rustyrmm-cli/src/main.rs).
 const RELEASES = "https://github.com/mtelahun/rusty-rmm/releases/latest/download";
@@ -163,11 +163,17 @@ function UpdatePolicySettings({ environment, failed }: { environment: Environmen
   const [invalid, setInvalid] = useState(false);
   const [error, setError] = useState("");
   const [done, setDone] = useState(false);
+  const [lines, setLines] = useState<string[]>([]);
 
   const fail = (e: unknown) => {
     if (needsLogin(e)) failed(e);
     else setError(message(e));
   };
+  const loadStatus = () =>
+    api
+      .getUpdatePolicyStatus({ environmentId: environment.id })
+      .then((st) => { setLines(policyStatusLines(st)); })
+      .catch(fail);
   const show = (p: { behindDays: number; behindWindows: number; staleDays: number }) => {
     setDays({ behindDays: p.behindDays.toString(), behindWindows: p.behindWindows.toString(), staleDays: p.staleDays.toString() });
   };
@@ -179,6 +185,7 @@ function UpdatePolicySettings({ environment, failed }: { environment: Environmen
         setLoaded(true);
       })
       .catch(fail);
+    void loadStatus();
   }, []);
 
   const edit = (field: keyof typeof days, value: string) => {
@@ -203,6 +210,7 @@ function UpdatePolicySettings({ environment, failed }: { environment: Environmen
         const policy = { ...r, behindDays, behindWindows, staleDays };
         show(await api.setUpdatePolicy({ environmentId: environment.id, policy }));
         setDone(true);
+        await loadStatus();
       })
       .catch(fail);
   };
@@ -211,6 +219,9 @@ function UpdatePolicySettings({ environment, failed }: { environment: Environmen
       <div class="toolbar">
         <h3>Update policy for {environment.name}</h3>
       </div>
+      {lines.map((l) => (
+        <p key={l}>{l}</p>
+      ))}
       <form class="stack" onSubmit={save}>
         <label>
           Days a security Update may stay pending before the Endpoint is Behind

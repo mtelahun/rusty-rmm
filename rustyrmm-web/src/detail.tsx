@@ -168,6 +168,7 @@ function ScheduledPatching({ endpoint }: { endpoint: Endpoint }) {
       ) : (
         <>
           {!sp.policyEnabled && <p>Update policy is off</p>}
+          {sp.policyEnabled && !sp.nextWindow && <p>No upcoming window</p>}
           {sp.currentWindow && <p>Window open now until {at(sp.currentWindow.end)} ({sp.timezone})</p>}
           {sp.nextWindow && <p>{sp.currentWindow ? "Then" : "Next window"}: {range(sp.nextWindow)}</p>}
           <p class="muted">Last scheduled result: {run ? `${result}, window ${at(run.windowStart)}` : "None yet"}</p>
