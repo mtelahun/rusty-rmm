@@ -213,32 +213,39 @@ fn next_window_line(st: &UpdatePolicyStatus) -> Option<String> {
     Some(format!("Next window: {}", window_label(k)))
 }
 
+/// The non-zero ", N interrupted" and ", N missed (busy)" counts.
+fn rollup_extras(r: &WindowRollup) -> String {
+    let mut out = String::new();
+    if r.interrupted > 0 {
+        out += &format!(", {} interrupted", r.interrupted);
+    }
+    if r.missed_busy > 0 {
+        out += &format!(", {} missed (busy)", r.missed_busy);
+    }
+    out
+}
+
 fn last_rollup_line(st: &UpdatePolicyStatus) -> Option<String> {
     let r = st.last_closed.as_ref()?;
-    let mut line = format!(
-        "{} window: {} succeeded, {} missed, {} failed",
+    Some(format!(
+        "{} window: {} succeeded, {} missed, {} failed{}",
         window_label(r.key.as_ref()?),
         r.succeeded,
         r.missed,
-        r.failed
-    );
-    if r.interrupted > 0 {
-        line += &format!(", {} interrupted", r.interrupted);
-    }
-    if r.missed_busy > 0 {
-        line += &format!(", {} missed (busy)", r.missed_busy);
-    }
-    Some(line)
+        r.failed,
+        rollup_extras(r)
+    ))
 }
 
 fn in_progress_line(st: &UpdatePolicyStatus) -> Option<String> {
     let r = st.in_progress.as_ref()?;
     Some(format!(
-        "{} window (in progress): {} succeeded, {} failed, {} in progress",
+        "{} window (in progress): {} succeeded, {} failed, {} in progress{}",
         window_label(r.key.as_ref()?),
         r.succeeded,
         r.failed,
-        r.in_progress
+        r.in_progress,
+        rollup_extras(r)
     ))
 }
 
@@ -1893,6 +1900,7 @@ mod tests {
                 key,
                 succeeded: 12,
                 in_progress: 1,
+                missed_busy: 2,
                 ..Default::default()
             }),
         };
@@ -1905,7 +1913,7 @@ mod tests {
         );
         assert_eq!(
             v["in_progress"],
-            "Tue 02:00 window (in progress): 12 succeeded, 0 failed, 1 in progress"
+            "Tue 02:00 window (in progress): 12 succeeded, 0 failed, 1 in progress, 2 missed (busy)"
         );
         assert!(render_policy(&on, Some(&st), false).contains("Next window: Tue 02:00"));
     }

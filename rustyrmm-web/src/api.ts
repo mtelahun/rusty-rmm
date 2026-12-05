@@ -33,15 +33,13 @@ const windowLabel = (k: WindowKey | undefined) => {
 
 /** The Update policy status as lines: the next window, the last closed rollup, the one in progress. */
 export function policyStatusLines(st: UpdatePolicyStatus): string[] {
-  const done = (r: WindowRollup) =>
-    `${windowLabel(r.key)} window: ${r.succeeded} succeeded, ${r.missed} missed, ${r.failed} failed` +
-    (r.interrupted ? `, ${r.interrupted} interrupted` : "") +
-    (r.missedBusy ? `, ${r.missedBusy} missed (busy)` : "");
+  const extras = (r: WindowRollup) => (r.interrupted ? `, ${r.interrupted} interrupted` : "") + (r.missedBusy ? `, ${r.missedBusy} missed (busy)` : "");
+  const done = (r: WindowRollup) => `${windowLabel(r.key)} window: ${r.succeeded} succeeded, ${r.missed} missed, ${r.failed} failed${extras(r)}`;
   const r = st.inProgress;
   return [
     !st.enabled ? "Update policy is off" : st.nextWindow ? `Next window: ${windowLabel(st.nextWindow)}` : "No upcoming window",
     st.lastClosed ? done(st.lastClosed) : "No window closed yet",
-    ...(r ? [`${windowLabel(r.key)} window (in progress): ${r.succeeded} succeeded, ${r.failed} failed, ${r.inProgress} in progress`] : []),
+    ...(r ? [`${windowLabel(r.key)} window (in progress): ${r.succeeded} succeeded, ${r.failed} failed, ${r.inProgress} in progress${extras(r)}`] : []),
   ];
 }
 
