@@ -326,6 +326,40 @@ message Endpoint {
   // arrives and after the Endpoint boots later.
   optional rustyrmm.common.v1.RebootRequired reboot_required = 14;
   optional google.protobuf.Timestamp reboot_required_since = 15;
+  // Absent for revoked and macOS Endpoints.
+  optional ScheduledPatching scheduled_patching = 16;
+}
+
+enum ScheduledRunState {
+  SCHEDULED_RUN_STATE_UNSPECIFIED = 0;
+  SCHEDULED_RUN_STATE_PENDING = 1;
+  SCHEDULED_RUN_STATE_STARTED = 2;
+  SCHEDULED_RUN_STATE_MISSED = 3;
+  SCHEDULED_RUN_STATE_MISSED_BUSY = 4;
+}
+
+message ScheduledWindow {
+  google.protobuf.Timestamp start = 1;
+  google.protobuf.Timestamp end = 2;
+}
+
+message LastScheduledRun {
+  google.protobuf.Timestamp window_start = 1;
+  ScheduledRunState state = 2;
+  // For a started run: the Update Install's status; absent if its record is gone.
+  optional UpdateInstallStatus install_status = 3;
+}
+
+// When the Update policy next lets Updates install on an Endpoint, and what the last window did.
+message ScheduledPatching {
+  // The Endpoint's timezone (from its Inventory), else the policy's.
+  string timezone = 1;
+  bool policy_enabled = 2;
+  // The window open now, if any.
+  optional ScheduledWindow current_window = 3;
+  // The first window starting after now.
+  optional ScheduledWindow next_window = 4;
+  optional LastScheduledRun last_run = 5;
 }
 
 enum ComplianceState {

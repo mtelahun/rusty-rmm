@@ -1966,6 +1966,72 @@ impl OperatorApi {
                 e.compliance = computed.remove(&id);
             }
         }
+        self.fill_scheduled_patching(endpoints, &ids).await
+    }
+
+    /// Sets `scheduled_patching` on the Endpoints in `ids` (the tracked ones).
+    async fn fill_scheduled_patching(
+        &self,
+        endpoints: &mut [Endpoint],
+        ids: &[Uuid],
+    ) -> Result<(), Status> {
+        let runs: Vec<(Uuid, DateTime<Utc>, i16, Option<i16>)> = sqlx::query_as(
+            "SELECT DISTINCT ON (r.endpoint_id) r.endpoint_id, r.window_start, r.state, i.status
+             FROM update_policy_runs r LEFT JOIN update_installs i ON i.id = r.update_install_id
+             WHERE r.endpoint_id = ANY($1) ORDER BY r.endpoint_id, r.window_start DESC",
+        )
+        .bind(ids)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(internal)?;
+        let mut runs: std::collections::HashMap<_, _> =
+            runs.into_iter().map(|r| (r.0, (r.1, r.2, r.3))).collect();
+        let mut policies = std::collections::HashMap::new();
+        let now = Utc::now();
+        for e in endpoints.iter_mut() {
+            let Ok(id) = e.id.parse::<Uuid>() else {
+                continue;
+            };
+            if !ids.contains(&id) {
+                continue;
+            }
+            let Ok(env) = e.environment_id.parse::<Uuid>() else {
+                continue;
+            };
+            if let std::collections::hash_map::Entry::Vacant(v) = policies.entry(env) {
+                v.insert(
+                    load_update_policy(&self.pool, env)
+                        .await
+                        .map_err(internal)?,
+                );
+            }
+            let policy = &policies[&env];
+            // An unparseable Inventory timezone falls back to the policy's, as the scheduler does.
+            let tz = e
+                .inventory
+                .as_ref()
+                .map(|i| i.timezone.as_str())
+                .filter(|t| t.parse::<chrono_tz::Tz>().is_ok());
+            let window = |w: update_window::Window| ScheduledWindow {
+                start: Some(ts(w.start)),
+                end: Some(ts(w.end)),
+            };
+            let current = update_window::window_containing(policy, tz, now);
+            let next = update_window::next_window(policy, tz, now);
+            e.scheduled_patching = Some(ScheduledPatching {
+                timezone: tz.unwrap_or(&policy.timezone).to_string(),
+                policy_enabled: policy.enabled,
+                current_window: current.map(window),
+                next_window: next.map(window),
+                last_run: runs
+                    .remove(&id)
+                    .map(|(start, state, status)| LastScheduledRun {
+                        window_start: Some(ts(start)),
+                        state: state as i32,
+                        install_status: status.map(i32::from),
+                    }),
+            });
+        }
         Ok(())
     }
 }
@@ -2120,6 +2186,7 @@ impl OperatorApi {
             compliance: None,
             reboot_required: reboot_required.map(i32::from),
             reboot_required_since: reboot_required_since.map(ts),
+            scheduled_patching: None,
         }
     }
 
@@ -5592,5 +5659,181 @@ mod tests {
         let e = client.get_endpoint(req()).await.unwrap().into_inner();
         assert_eq!(e.reboot_required, Some(RebootRequired::Yes as i32));
         assert!(e.reboot_required_since.is_some());
+    }
+
+    async fn set_policy(pool: &PgPool, ep: Uuid, enabled: bool, days: &str, start: &str, tz: &str) {
+        sqlx::query(
+            "INSERT INTO update_policies (environment_id, enabled, days, start_time, length_hours,
+                                          selection, reboot, timezone)
+             SELECT environment_id, $2, $3::text::smallint[], $4::text::time, 2, 2, 1, $5
+             FROM endpoints WHERE id = $1
+             ON CONFLICT (environment_id) DO NOTHING",
+        )
+        .bind(ep)
+        .bind(enabled)
+        .bind(days)
+        .bind(start)
+        .bind(tz)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn set_timezone(pool: &PgPool, ep: Uuid, family: &str, tz: &str) {
+        let inv = Inventory {
+            timezone: tz.into(),
+            os: Some(rustyrmm_proto::common::v1::OsInfo {
+                family: family.into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        sqlx::query("INSERT INTO inventories (endpoint_id, collected_at, received_at, inventory) VALUES ($1, now(), now(), $2)")
+            .bind(ep)
+            .bind(inv.encode_to_vec())
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    async fn scheduled(
+        client: &mut OperatorServiceClient<tonic::transport::Channel>,
+        token: &str,
+        ep: Uuid,
+    ) -> Option<ScheduledPatching> {
+        let req = GetEndpointRequest { id: ep.to_string() };
+        client
+            .get_endpoint(authed(req, token))
+            .await
+            .unwrap()
+            .into_inner()
+            .scheduled_patching
+    }
+
+    fn instant(t: &Option<ScheduledWindow>) -> DateTime<Utc> {
+        let s = t.as_ref().unwrap().start.as_ref().unwrap();
+        DateTime::from_timestamp(s.seconds, s.nanos as u32).unwrap()
+    }
+
+    #[sqlx::test]
+    async fn next_window_uses_the_endpoint_timezone_or_the_fallback(pool: PgPool) {
+        let (mut client, pool, _sessions) = start_with_sessions(pool).await;
+        let token = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let eps = env_and_endpoints(&pool, &["nz", "none"]).await;
+        set_policy(&pool, eps[0], true, "{2}", "02:00", "UTC").await;
+        set_timezone(&pool, eps[0], "linux", "Pacific/Auckland").await;
+        set_timezone(&pool, eps[1], "linux", "").await;
+        let policy = load_update_policy(&pool, {
+            sqlx::query_scalar("SELECT environment_id FROM endpoints WHERE id = $1")
+                .bind(eps[0])
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        let nz = scheduled(&mut client, &token, eps[0]).await.unwrap();
+        let utc = scheduled(&mut client, &token, eps[1]).await.unwrap();
+        let now = Utc::now();
+        let want = |tz| update_window::next_window(&policy, tz, now).unwrap().start;
+        assert_eq!(nz.timezone, "Pacific/Auckland");
+        assert_eq!(utc.timezone, "UTC");
+        assert_eq!(instant(&nz.next_window), want(Some("Pacific/Auckland")));
+        assert_eq!(instant(&utc.next_window), want(None));
+        assert_ne!(instant(&nz.next_window), instant(&utc.next_window));
+        assert!(nz.policy_enabled && nz.current_window.is_none() && nz.last_run.is_none());
+    }
+
+    #[sqlx::test]
+    async fn an_open_window_is_current_and_the_next_follows(pool: PgPool) {
+        let (mut client, pool, _sessions) = start_with_sessions(pool).await;
+        let token = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let eps = env_and_endpoints(&pool, &["a"]).await;
+        let start = (Utc::now() - chrono::Duration::minutes(30)).format("%H:%M");
+        set_policy(
+            &pool,
+            eps[0],
+            true,
+            "{1,2,3,4,5,6,7}",
+            &start.to_string(),
+            "UTC",
+        )
+        .await;
+        let sp = scheduled(&mut client, &token, eps[0]).await.unwrap();
+        let current = sp.current_window.unwrap();
+        let end = current.end.unwrap().seconds;
+        assert!(
+            current.start.unwrap().seconds < Utc::now().timestamp() && end > Utc::now().timestamp()
+        );
+        assert!(instant(&sp.next_window).timestamp() >= end);
+    }
+
+    #[sqlx::test]
+    async fn last_run_is_the_latest_with_its_install_status(pool: PgPool) {
+        let (mut client, pool, _sessions) = start_with_sessions(pool).await;
+        let token = login(&mut client, "admin", PASSWORD).await.unwrap();
+        // (run state, install status): one Endpoint each.
+        let cases: [(i16, Option<UpdateInstallStatus>); 8] = [
+            (1, None),
+            (3, None),
+            (4, None),
+            (2, Some(UpdateInstallStatus::Succeeded)),
+            (2, Some(UpdateInstallStatus::Failed)),
+            (2, Some(UpdateInstallStatus::Interrupted)),
+            (2, Some(UpdateInstallStatus::Requested)),
+            (2, Some(UpdateInstallStatus::Running)),
+        ];
+        let names: Vec<String> = (0..cases.len()).map(|i| format!("h{i}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let eps = env_and_endpoints(&pool, &names).await;
+        set_policy(&pool, eps[0], true, "{2}", "02:00", "UTC").await;
+        for (ep, (state, status)) in eps.iter().zip(cases) {
+            let install = Uuid::now_v7();
+            if let Some(status) = status {
+                sqlx::query("INSERT INTO update_installs (id, endpoint_id, endpoint_hostname, operator_username, selection, reboot, status) VALUES ($1, $2, 'a', 'policy', 1, 1, $3)")
+                    .bind(install)
+                    .bind(ep)
+                    .bind(status as i16)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+            sqlx::query("INSERT INTO update_policy_runs (endpoint_id, window_start, window_end, state, selection, reboot, update_install_id) VALUES ($1, now() - interval '2 days', now() - interval '47 hours', 3, 1, 1, NULL), ($1, now() - interval '1 day', now() - interval '23 hours', $2, 1, 1, $3)")
+                .bind(ep)
+                .bind(state)
+                .bind(status.map(|_| install))
+                .execute(&pool)
+                .await
+                .unwrap();
+            let run = scheduled(&mut client, &token, *ep)
+                .await
+                .unwrap()
+                .last_run
+                .unwrap();
+            assert_eq!(run.state, state as i32);
+            assert_eq!(run.install_status, status.map(|s| s as i32));
+            let start = run.window_start.unwrap().seconds;
+            let ago = Utc::now().timestamp() - start;
+            assert!((86_000..87_000).contains(&ago), "the later run wins");
+        }
+    }
+
+    #[sqlx::test]
+    async fn scheduled_patching_is_absent_when_untracked_and_empty_when_off(pool: PgPool) {
+        let (mut client, pool, _sessions) = start_with_sessions(pool).await;
+        let token = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let eps = env_and_endpoints(&pool, &["mac", "revoked", "off"]).await;
+        set_policy(&pool, eps[0], false, "{2}", "02:00", "UTC").await;
+        set_timezone(&pool, eps[0], "macos", "UTC").await;
+        sqlx::query("UPDATE endpoints SET revoked_at = now() WHERE id = $1")
+            .bind(eps[1])
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(scheduled(&mut client, &token, eps[0]).await.is_none());
+        assert!(scheduled(&mut client, &token, eps[1]).await.is_none());
+        let sp = scheduled(&mut client, &token, eps[2]).await.unwrap();
+        assert!(!sp.policy_enabled);
+        assert!(sp.current_window.is_none() && sp.next_window.is_none() && sp.last_run.is_none());
     }
 }
