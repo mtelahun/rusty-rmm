@@ -102,6 +102,10 @@ The final counts, per Environment, of what happened in the scheduled runs of one
 An Operator's request that an Online Endpoint's Agent replace itself with a release the Server hosts in its Agent releases folder (one binary per version and target). The Agent downloads it from the Server, checks it, swaps it in and restarts. Pending until the Endpoint says hello on the new version (succeeded), or failed when the Agent reports an error or 30 minutes pass. Never queued: Offline Endpoints, and Agents too old to update themselves, are skipped.
 _Avoid_: Upgrade, self-update (as the general term)
 
+**Audit entry**:
+A record that an Operator (or the Update Policy sweep, as `policy`) successfully did something that changes an Environment or its Endpoints: run a Command, request an Update Install or an Agent update, add or remove a Hold, create or revoke a Pairing Token, Revoke or delete an Endpoint. It names the actor, the action, the Environment and the target, and keeps the details. Failed calls leave none. Entries are kept for a year, and Operators see only those of their own Environments.
+_Avoid_: Audit trail, activity log, history
+
 **Hold**:
 A rule that stops RustyRMM installing matching Updates on an Environment's Endpoints or on one Endpoint, until it is removed or expires. An Update Install the Server requests skips the held Updates (each ends _held_) and the Updates that would pull in a held package (each ends _blocked by hold_); neither is a failure. An Endpoint whose Agent is too old to honour Holds is refused an Update Install while a Hold matches. An Operator can still install a held Update by name.
 _Avoid_: Exclusion, deferral, pin

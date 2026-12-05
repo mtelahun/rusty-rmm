@@ -774,6 +774,10 @@ pub async fn apply_retention(pool: &PgPool, retention: Retention) -> sqlx::Resul
             ONE_YEAR,
         ),
         (
+            "DELETE FROM audit_log WHERE at < now() - make_interval(secs => $1)",
+            ONE_YEAR,
+        ),
+        (
             "DELETE FROM notifications WHERE created_at < now() - make_interval(secs => $1)",
             Duration::from_secs(30 * 86_400),
         ),
@@ -2147,5 +2151,27 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(notified().await, vec![(alice, WENT_NOT_BACK); 2]);
+    }
+
+    #[sqlx::test]
+    async fn audit_retention_removes_a_year_old_entry_and_keeps_a_recent_one(pool: PgPool) {
+        for (name, age) in [("old", "13 months"), ("recent", "1 day")] {
+            sqlx::query(
+                "INSERT INTO audit_log (id, at, actor, action, target_name)
+                 VALUES ($1, now() - $2::interval, 'x', 'create_hold', $3)",
+            )
+            .bind(Uuid::now_v7())
+            .bind(age)
+            .bind(name)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        apply_retention(&pool, Retention::default()).await.unwrap();
+        let left: Vec<String> = sqlx::query_scalar("SELECT target_name FROM audit_log")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(left, ["recent"]);
     }
 }
