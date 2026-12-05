@@ -387,3 +387,8 @@ tr.unread {
 .security {
   color: var(--accent);
 }
+
+td.detail {
+  max-width: 24rem;
+  overflow-wrap: anywhere;
+}
