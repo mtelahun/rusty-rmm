@@ -1428,15 +1428,15 @@ impl OperatorService for OperatorApi {
         let req = req.into_inner();
         let endpoint_id = parse_id(&req.endpoint_id, "endpoint_id")?;
         self.require_endpoint(&operator, endpoint_id).await?;
-        let (interpreter, timeout_seconds) =
-            validate_command(req.interpreter, &req.script, req.timeout_seconds)?;
+        let run = self.resolve_run(&req).await?;
         let cmd = NewCommand {
             endpoint_id,
             operator_username: operator.username,
-            interpreter,
-            script: req.script,
-            timeout_seconds,
+            interpreter: run.interpreter,
+            script: run.script,
+            timeout_seconds: run.timeout_seconds,
             batch_id: None,
+            script_name: run.script_name,
         };
         match commands::dispatch(&self.pool, &self.sessions, cmd).await {
             Ok(id) => Ok(Response::new(RunCommandResponse {
@@ -1455,8 +1455,7 @@ impl OperatorService for OperatorApi {
         let req = req.into_inner();
         let environment_id = parse_id(&req.environment_id, "environment_id")?;
         self.require_environment(&operator, environment_id).await?;
-        let (interpreter, timeout_seconds) =
-            validate_command(req.interpreter, &req.script, req.timeout_seconds)?;
+        let run = self.resolve_run(&req).await?;
         let mut wanted = Vec::new();
         for id in &req.endpoint_ids {
             wanted.push(parse_id(id, "endpoint_ids")?);
@@ -1496,10 +1495,11 @@ impl OperatorService for OperatorApi {
             let cmd = NewCommand {
                 endpoint_id,
                 operator_username: operator.username.clone(),
-                interpreter,
-                script: req.script.clone(),
-                timeout_seconds,
+                interpreter: run.interpreter,
+                script: run.script.clone(),
+                timeout_seconds: run.timeout_seconds,
                 batch_id: Some(batch_id),
+                script_name: run.script_name.clone(),
             };
             match commands::dispatch(&self.pool, &self.sessions, cmd).await {
                 Ok(id) => resp.commands.push(BatchCommand {
@@ -1584,6 +1584,121 @@ impl OperatorService for OperatorApi {
             commands: rows.into_iter().map(command_from_row).collect(),
             next_page_token,
         }))
+    }
+
+    async fn create_script(&self, req: Request<ScriptRequest>) -> Result<Response<Script>, Status> {
+        let operator = authenticate(&self.pool, &req).await?;
+        require_admin(&operator)?;
+        let req = req.into_inner();
+        validate_script_name(&req.name)?;
+        let (interpreter, timeout_seconds) =
+            validate_command(req.interpreter, &req.body, req.timeout_seconds)?;
+        let mut tx = self.pool.begin().await.map_err(internal)?;
+        let row: Option<ScriptRow> = sqlx::query_as(&format!(
+            "INSERT INTO scripts (name, interpreter, body, timeout_seconds, created_by)
+             VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING RETURNING {SCRIPT_COLUMNS}"
+        ))
+        .bind(&req.name)
+        .bind(interpreter as i16)
+        .bind(&req.body)
+        .bind(timeout_seconds as i32)
+        .bind(&operator.username)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(internal)?;
+        let row = row.ok_or_else(|| Status::already_exists("a Script with that name exists"))?;
+        record_script_audit(
+            &mut tx,
+            &operator,
+            audit::CREATE_SCRIPT,
+            &req.name,
+            interpreter,
+        )
+        .await?;
+        tx.commit().await.map_err(internal)?;
+        Ok(Response::new(script_from_row(row)))
+    }
+
+    async fn update_script(&self, req: Request<ScriptRequest>) -> Result<Response<Script>, Status> {
+        let operator = authenticate(&self.pool, &req).await?;
+        require_admin(&operator)?;
+        let req = req.into_inner();
+        let (interpreter, timeout_seconds) =
+            validate_command(req.interpreter, &req.body, req.timeout_seconds)?;
+        let mut tx = self.pool.begin().await.map_err(internal)?;
+        let row: ScriptRow = sqlx::query_as(&format!(
+            "UPDATE scripts SET interpreter = $2, body = $3, timeout_seconds = $4,
+                    updated_at = now()
+             WHERE name = $1 RETURNING {SCRIPT_COLUMNS}"
+        ))
+        .bind(&req.name)
+        .bind(interpreter as i16)
+        .bind(&req.body)
+        .bind(timeout_seconds as i32)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| Status::not_found("no such Script"))?;
+        record_script_audit(
+            &mut tx,
+            &operator,
+            audit::UPDATE_SCRIPT,
+            &req.name,
+            interpreter,
+        )
+        .await?;
+        tx.commit().await.map_err(internal)?;
+        Ok(Response::new(script_from_row(row)))
+    }
+
+    async fn delete_script(
+        &self,
+        req: Request<GetScriptRequest>,
+    ) -> Result<Response<DeleteScriptResponse>, Status> {
+        let operator = authenticate(&self.pool, &req).await?;
+        require_admin(&operator)?;
+        let name = req.into_inner().name;
+        let mut tx = self.pool.begin().await.map_err(internal)?;
+        let interpreter: i16 =
+            sqlx::query_scalar("DELETE FROM scripts WHERE name = $1 RETURNING interpreter")
+                .bind(&name)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(internal)?
+                .ok_or_else(|| Status::not_found("no such Script"))?;
+        let interpreter = Interpreter::try_from(i32::from(interpreter)).unwrap_or_default();
+        record_script_audit(&mut tx, &operator, audit::DELETE_SCRIPT, &name, interpreter).await?;
+        tx.commit().await.map_err(internal)?;
+        Ok(Response::new(DeleteScriptResponse {}))
+    }
+
+    async fn list_scripts(
+        &self,
+        req: Request<ListScriptsRequest>,
+    ) -> Result<Response<ListScriptsResponse>, Status> {
+        authenticate(&self.pool, &req).await?;
+        let rows: Vec<ScriptRow> = sqlx::query_as(&format!(
+            "SELECT {SCRIPT_COLUMNS} FROM scripts ORDER BY name"
+        ))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(internal)?;
+        Ok(Response::new(ListScriptsResponse {
+            scripts: rows.into_iter().map(script_from_row).collect(),
+        }))
+    }
+
+    async fn get_script(&self, req: Request<GetScriptRequest>) -> Result<Response<Script>, Status> {
+        authenticate(&self.pool, &req).await?;
+        let row: ScriptRow = sqlx::query_as(&format!(
+            "SELECT {SCRIPT_COLUMNS} FROM scripts WHERE name = $1"
+        ))
+        .bind(&req.into_inner().name)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| Status::not_found("no such Script"))?;
+        Ok(Response::new(script_from_row(row)))
     }
 
     async fn install_updates(
@@ -2615,7 +2730,7 @@ type EndpointRow = (
 
 const COMMAND_SELECT: &str = "SELECT id, endpoint_id, endpoint_hostname, operator_username,
         interpreter, script, timeout_seconds, status, created_at, exit_code, stdout, stderr,
-        truncated, timed_out, started_at, finished_at, batch_id
+        truncated, timed_out, started_at, finished_at, batch_id, script_name
      FROM commands";
 
 #[derive(sqlx::FromRow)]
@@ -2637,6 +2752,7 @@ struct CommandRow {
     started_at: Option<DateTime<Utc>>,
     finished_at: Option<DateTime<Utc>>,
     batch_id: Option<Uuid>,
+    script_name: Option<String>,
 }
 
 fn command_from_row(r: CommandRow) -> CommandRecord {
@@ -2662,6 +2778,142 @@ fn command_from_row(r: CommandRow) -> CommandRecord {
             finished_at: r.finished_at.map(ts),
         }),
         batch_id: r.batch_id.map(|b| b.to_string()).unwrap_or_default(),
+        script_name: r.script_name.unwrap_or_default(),
+    }
+}
+
+const SCRIPT_COLUMNS: &str =
+    "name, interpreter, body, timeout_seconds, created_by, created_at, updated_at";
+
+#[derive(sqlx::FromRow)]
+struct ScriptRow {
+    name: String,
+    interpreter: i16,
+    body: String,
+    timeout_seconds: i32,
+    created_by: String,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+}
+
+fn script_from_row(r: ScriptRow) -> Script {
+    Script {
+        name: r.name,
+        interpreter: r.interpreter.into(),
+        body: r.body,
+        timeout_seconds: r.timeout_seconds.try_into().unwrap_or(0),
+        created_by: r.created_by,
+        created_at: Some(ts(r.created_at)),
+        updated_at: Some(ts(r.updated_at)),
+    }
+}
+
+fn validate_script_name(name: &str) -> Result<(), Status> {
+    if name.is_empty() || name.chars().count() > 64 {
+        return Err(Status::invalid_argument("name must be 1 to 64 characters"));
+    }
+    Ok(())
+}
+
+/// Script audit entries have no Environment, so only Admins see them. The body is never logged.
+async fn record_script_audit(
+    tx: &mut sqlx::PgConnection,
+    operator: &Operator,
+    action: &'static str,
+    name: &str,
+    interpreter: Interpreter,
+) -> Result<(), Status> {
+    audit::record(
+        tx,
+        audit::Entry {
+            actor: &operator.username,
+            action,
+            environment_id: None,
+            target_id: None,
+            target_name: name,
+            detail: json!({ "name": name, "interpreter": interpreter.as_str_name() }),
+        },
+    )
+    .await
+    .map_err(internal)
+}
+
+/// What a run request resolves to: inline settings, or a saved Script's.
+struct ResolvedRun {
+    interpreter: Interpreter,
+    script: String,
+    timeout_seconds: u32,
+    script_name: Option<String>,
+}
+
+/// The fields `RunCommandRequest` and `RunCommandBatchRequest` share.
+trait RunRequest {
+    fn fields(&self) -> (i32, &str, u32, &str);
+}
+
+impl RunRequest for RunCommandRequest {
+    fn fields(&self) -> (i32, &str, u32, &str) {
+        (
+            self.interpreter,
+            &self.script,
+            self.timeout_seconds,
+            &self.script_name,
+        )
+    }
+}
+
+impl RunRequest for RunCommandBatchRequest {
+    fn fields(&self) -> (i32, &str, u32, &str) {
+        (
+            self.interpreter,
+            &self.script,
+            self.timeout_seconds,
+            &self.script_name,
+        )
+    }
+}
+
+impl OperatorApi {
+    /// Exactly one of an inline script or a Script name; a nonzero timeout overrides the Script's.
+    async fn resolve_run(&self, req: &impl RunRequest) -> Result<ResolvedRun, Status> {
+        let (interpreter, script, timeout, name) = req.fields();
+        if name.is_empty() {
+            if script.is_empty() {
+                return Err(Status::invalid_argument("give a script or a script_name"));
+            }
+            let (interpreter, timeout_seconds) = validate_command(interpreter, script, timeout)?;
+            return Ok(ResolvedRun {
+                interpreter,
+                script: script.into(),
+                timeout_seconds,
+                script_name: None,
+            });
+        }
+        if !script.is_empty() || interpreter != 0 {
+            return Err(Status::invalid_argument(
+                "give either a script or a script_name, not both",
+            ));
+        }
+        let (interpreter, body, script_timeout): (i16, String, i32) = sqlx::query_as(
+            "SELECT interpreter, body, timeout_seconds FROM scripts WHERE name = $1",
+        )
+        .bind(name)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| Status::not_found("no such Script"))?;
+        let timeout = if timeout == 0 {
+            script_timeout.try_into().unwrap_or(0)
+        } else {
+            timeout
+        };
+        let (interpreter, timeout_seconds) = validate_command(interpreter.into(), &body, timeout)?;
+        Ok(ResolvedRun {
+            interpreter,
+            script: body,
+            timeout_seconds,
+            script_name: Some(name.into()),
+        })
     }
 }
 
@@ -4261,6 +4513,7 @@ mod tests {
                     interpreter: interpreter as i32,
                     script,
                     timeout_seconds,
+                    ..Default::default()
                 },
                 &token,
             )
@@ -4354,6 +4607,7 @@ mod tests {
             interpreter: Interpreter::Sh as i32,
             script: script.into(),
             timeout_seconds: 0,
+            ..Default::default()
         }
     }
 
@@ -4464,6 +4718,7 @@ mod tests {
                     interpreter: Interpreter::Sh as i32,
                     script: "true".into(),
                     timeout_seconds: 0,
+                    ..Default::default()
                 },
                 &token,
             ))
@@ -5615,6 +5870,7 @@ mod tests {
                                 interpreter: Interpreter::Sh as i32,
                                 script: "true".into(),
                                 timeout_seconds: 0,
+                                ..Default::default()
                             },
                             token,
                         ))
@@ -5633,6 +5889,7 @@ mod tests {
                                 interpreter: Interpreter::Sh as i32,
                                 script: "true".into(),
                                 timeout_seconds: 0,
+                                ..Default::default()
                             },
                             token,
                         ))
@@ -7856,6 +8113,7 @@ mod tests {
                     interpreter: Interpreter::Sh as i32,
                     script: "echo \u{e9}".repeat(300),
                     timeout_seconds: 0,
+                    ..Default::default()
                 },
                 &token,
             )
@@ -8804,5 +9062,424 @@ mod tests {
             .unwrap_err();
         assert_eq!(e.code(), tonic::Code::InvalidArgument);
         assert!(!e.message().contains("s3cret-path") && !e.message().contains("10.0.0.1"));
+    }
+
+    fn script_req(name: &str, interpreter: Interpreter, body: &str, timeout: u32) -> ScriptRequest {
+        ScriptRequest {
+            name: name.into(),
+            interpreter: interpreter as i32,
+            body: body.into(),
+            timeout_seconds: timeout,
+        }
+    }
+
+    fn name_req(name: &str) -> GetScriptRequest {
+        GetScriptRequest { name: name.into() }
+    }
+
+    fn run_script_req(ep: Uuid, name: &str, timeout: u32) -> RunCommandRequest {
+        RunCommandRequest {
+            endpoint_id: ep.to_string(),
+            script_name: name.into(),
+            timeout_seconds: timeout,
+            ..Default::default()
+        }
+    }
+
+    #[sqlx::test]
+    async fn scripts_are_admin_writes_open_reads_with_validation(pool: PgPool) {
+        let (mut client, pool) = start(pool).await;
+        operators::add_operator(&pool, "bob", PASSWORD, "bob@example.com")
+            .await
+            .unwrap();
+        let admin = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let bob = login(&mut client, "bob", PASSWORD).await.unwrap();
+        let sh = Interpreter::Sh;
+
+        let made = client
+            .create_script(authed(script_req("disk", sh, "df -h", 0), &admin))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            (made.timeout_seconds, made.created_by.as_str()),
+            (300, "admin")
+        );
+
+        // Every Operator reads; only Admins write.
+        let listed = client
+            .list_scripts(authed(ListScriptsRequest {}, &bob))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(listed.scripts.len(), 1);
+        let got = client
+            .get_script(authed(name_req("disk"), &bob))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(got.body, "df -h");
+        let denied = |c: tonic::Code| assert_eq!(c, tonic::Code::PermissionDenied);
+        denied(
+            client
+                .create_script(authed(script_req("x", sh, "true", 0), &bob))
+                .await
+                .unwrap_err()
+                .code(),
+        );
+        denied(
+            client
+                .update_script(authed(script_req("disk", sh, "true", 0), &bob))
+                .await
+                .unwrap_err()
+                .code(),
+        );
+        denied(
+            client
+                .delete_script(authed(name_req("disk"), &bob))
+                .await
+                .unwrap_err()
+                .code(),
+        );
+
+        let code = |r: Result<Response<Script>, Status>| r.unwrap_err().code();
+        assert_eq!(
+            code(
+                client
+                    .create_script(authed(script_req("disk", sh, "x", 0), &admin))
+                    .await
+            ),
+            tonic::Code::AlreadyExists
+        );
+        for name in ["", &"n".repeat(65)] {
+            assert_eq!(
+                code(
+                    client
+                        .create_script(authed(script_req(name, sh, "x", 0), &admin))
+                        .await
+                ),
+                tonic::Code::InvalidArgument
+            );
+        }
+        assert_eq!(
+            code(client.get_script(authed(name_req("nope"), &admin)).await),
+            tonic::Code::NotFound
+        );
+        assert_eq!(
+            code(
+                client
+                    .update_script(authed(script_req("nope", sh, "x", 0), &admin))
+                    .await
+            ),
+            tonic::Code::NotFound
+        );
+        assert_eq!(
+            client
+                .delete_script(authed(name_req("nope"), &admin))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::NotFound
+        );
+
+        // Invalid settings are refused on create and on update.
+        let big = "x".repeat(64 * 1024 + 1);
+        let bad = [
+            script_req("n", sh, &big, 0),
+            script_req("n", sh, "x", 3601),
+            script_req("n", Interpreter::Unspecified, "x", 0),
+        ];
+        for req in bad {
+            let mut update = req.clone();
+            update.name = "disk".into();
+            assert_eq!(
+                code(client.create_script(authed(req, &admin)).await),
+                tonic::Code::InvalidArgument
+            );
+            assert_eq!(
+                code(client.update_script(authed(update, &admin)).await),
+                tonic::Code::InvalidArgument
+            );
+        }
+
+        // Update changes the settings, not the name or creator.
+        client
+            .create_script(authed(script_req("other", sh, "x", 5), &admin))
+            .await
+            .unwrap();
+        let up = client
+            .update_script(authed(
+                script_req("disk", Interpreter::Bash, "ls", 60),
+                &admin,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            (
+                up.name.as_str(),
+                up.interpreter,
+                up.body.as_str(),
+                up.timeout_seconds
+            ),
+            ("disk", Interpreter::Bash as i32, "ls", 60)
+        );
+        assert_eq!(up.created_by, "admin");
+        assert_eq!(up.created_at, made.created_at);
+    }
+
+    #[sqlx::test]
+    async fn script_runs_record_the_name_and_survive_deletion(pool: PgPool) {
+        let (mut client, pool, sessions) = start_with_sessions(pool).await;
+        let admin = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let eps = env_and_endpoints(&pool, &["a", "b", "c", "d"]).await;
+        let env = env_of(&pool, eps[0]).await;
+        let (mut rx, _reg) = online(&sessions, eps[0]);
+        let _live: Vec<_> = eps[1..3].iter().map(|e| online(&sessions, *e)).collect();
+        sqlx::query("UPDATE endpoints SET revoked_at = now() WHERE id = $1")
+            .bind(eps[2])
+            .execute(&pool)
+            .await
+            .unwrap();
+        client
+            .create_script(authed(
+                script_req("disk", Interpreter::Bash, "df -h", 90),
+                &admin,
+            ))
+            .await
+            .unwrap();
+
+        // Validation: both, neither, unknown.
+        let code = |e: Status| e.code();
+        let both = RunCommandRequest {
+            interpreter: Interpreter::Sh as i32,
+            script: "true".into(),
+            ..run_script_req(eps[0], "disk", 0)
+        };
+        let neither = RunCommandRequest {
+            endpoint_id: eps[0].to_string(),
+            ..Default::default()
+        };
+        for req in [both, neither, run_script_req(eps[0], "ghost", 0)] {
+            let want = if req.script_name == "ghost" {
+                tonic::Code::NotFound
+            } else {
+                tonic::Code::InvalidArgument
+            };
+            assert_eq!(
+                code(client.run_command(authed(req, &admin)).await.unwrap_err()),
+                want
+            );
+        }
+        let mut b_both = batch_req(env, vec![], "true");
+        b_both.script_name = "disk".into();
+        let mut b_neither = batch_req(env, vec![], "");
+        b_neither.interpreter = 0;
+        let mut b_ghost = batch_req(env, vec![], "");
+        b_ghost.interpreter = 0;
+        b_ghost.script_name = "ghost".into();
+        for (req, want) in [
+            (b_both, tonic::Code::InvalidArgument),
+            (b_neither, tonic::Code::InvalidArgument),
+            (b_ghost, tonic::Code::NotFound),
+        ] {
+            assert_eq!(
+                code(
+                    client
+                        .run_command_batch(authed(req, &admin))
+                        .await
+                        .unwrap_err()
+                ),
+                want
+            );
+        }
+        assert_eq!(command_count(&pool).await, 0);
+
+        // A single run uses the Script's settings; an inline run has no name.
+        let id = client
+            .run_command(authed(run_script_req(eps[0], "disk", 0), &admin))
+            .await
+            .unwrap()
+            .into_inner()
+            .command_id;
+        let Some(server_message::Message::Command(cmd)) = rx.recv().await.unwrap().unwrap().message
+        else {
+            panic!("expected a Command");
+        };
+        assert_eq!(
+            (cmd.interpreter, cmd.script.as_str(), cmd.timeout_seconds),
+            (Interpreter::Bash as i32, "df -h", 90)
+        );
+        let id2 = client
+            .run_command(authed(run_script_req(eps[0], "disk", 10), &admin))
+            .await
+            .unwrap()
+            .into_inner()
+            .command_id;
+        let Some(server_message::Message::Command(cmd)) = rx.recv().await.unwrap().unwrap().message
+        else {
+            panic!("expected a Command");
+        };
+        assert_eq!(cmd.timeout_seconds, 10, "the request timeout overrides");
+        let inline = client
+            .run_command(authed(
+                RunCommandRequest {
+                    endpoint_id: eps[0].to_string(),
+                    interpreter: Interpreter::Sh as i32,
+                    script: "true".into(),
+                    ..Default::default()
+                },
+                &admin,
+            ))
+            .await
+            .unwrap()
+            .into_inner()
+            .command_id;
+        let get = |id: String| GetCommandRequest { id };
+        let got = client
+            .get_command(authed(get(id.clone()), &admin))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(got.script_name, "disk");
+        let got = client
+            .get_command(authed(get(inline), &admin))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(got.script_name, "");
+
+        // A batch records the name on every Command and skips as before.
+        let mut breq = batch_req(env, vec![], "");
+        breq.interpreter = 0;
+        breq.script_name = "disk".into();
+        let resp = client
+            .run_command_batch(authed(breq.clone(), &admin))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!((resp.commands.len(), resp.skipped.len()), (2, 2));
+        let batch_names: Vec<String> =
+            sqlx::query_scalar("SELECT script_name FROM commands WHERE batch_id = $1::uuid")
+                .bind(&resp.batch_id)
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(batch_names, ["disk", "disk"]);
+        operators::add_operator(&pool, "bob", PASSWORD, "bob@example.com")
+            .await
+            .unwrap();
+        let bob = login(&mut client, "bob", PASSWORD).await.unwrap();
+        assert!(client.run_command_batch(authed(breq, &bob)).await.is_err());
+
+        // The run audit entry carries the Script name.
+        let audit = audit_rows(&pool).await;
+        let run_entry = audit.iter().find(|r| r.1 == audit::RUN_COMMAND).unwrap();
+        assert_eq!(run_entry.4["script_name"], "disk");
+
+        // Deleting the Script leaves the Commands alone.
+        let before = client
+            .get_command(authed(get(id2.clone()), &admin))
+            .await
+            .unwrap()
+            .into_inner();
+        client
+            .delete_script(authed(name_req("disk"), &admin))
+            .await
+            .unwrap();
+        let after = client
+            .get_command(authed(get(id2), &admin))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(after, before);
+        assert_eq!(after.script_name, "disk");
+        let listed = client
+            .list_commands(authed(
+                ListCommandsRequest {
+                    endpoint_id: Some(eps[0].to_string()),
+                    ..Default::default()
+                },
+                &admin,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            listed
+                .commands
+                .iter()
+                .filter(|c| c.script_name == "disk")
+                .count(),
+            3
+        );
+    }
+
+    #[sqlx::test]
+    async fn script_changes_are_audited_for_admins_only(pool: PgPool) {
+        let (mut client, pool) = start(pool).await;
+        operators::add_operator(&pool, "bob", PASSWORD, "bob@example.com")
+            .await
+            .unwrap();
+        let admin = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let bob = login(&mut client, "bob", PASSWORD).await.unwrap();
+        let sh = Interpreter::Sh;
+        client
+            .create_script(authed(script_req("disk", sh, "secret-ish body", 0), &admin))
+            .await
+            .unwrap();
+        // Failed calls leave nothing.
+        assert!(client
+            .create_script(authed(script_req("disk", sh, "x", 0), &admin))
+            .await
+            .is_err());
+        assert!(client
+            .create_script(authed(script_req("y", sh, "x", 0), &bob))
+            .await
+            .is_err());
+        assert_eq!(audit_rows(&pool).await.len(), 1);
+        client
+            .update_script(authed(
+                script_req("disk", Interpreter::Bash, "b", 0),
+                &admin,
+            ))
+            .await
+            .unwrap();
+        client
+            .delete_script(authed(name_req("disk"), &admin))
+            .await
+            .unwrap();
+
+        let rows = audit_rows(&pool).await;
+        let actions: Vec<_> = rows.iter().map(|r| r.1.as_str()).collect();
+        assert_eq!(
+            actions,
+            [
+                audit::CREATE_SCRIPT,
+                audit::UPDATE_SCRIPT,
+                audit::DELETE_SCRIPT
+            ]
+        );
+        for r in &rows {
+            assert_eq!((r.0.as_str(), r.2, r.3.as_str()), ("admin", None, "disk"));
+            assert_eq!(r.4["name"], "disk");
+            assert!(r.4["interpreter"].is_string());
+            assert!(!r.4.to_string().contains("body"));
+        }
+        let seen = |token: &str| {
+            let mut client = client.clone();
+            let req = audit_page(None, 0, "", token);
+            async move {
+                client
+                    .list_audit_log(req)
+                    .await
+                    .unwrap()
+                    .into_inner()
+                    .entries
+                    .len()
+            }
+        };
+        assert_eq!(seen(&admin).await, 3);
+        assert_eq!(seen(&bob).await, 0);
     }
 }

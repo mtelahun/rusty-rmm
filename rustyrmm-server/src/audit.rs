@@ -16,6 +16,9 @@ pub const CREATE_PAIRING_TOKEN: &str = "create_pairing_token";
 pub const REVOKE_PAIRING_TOKEN: &str = "revoke_pairing_token";
 pub const ADD_WEBHOOK: &str = "add_webhook";
 pub const REMOVE_WEBHOOK: &str = "remove_webhook";
+pub const CREATE_SCRIPT: &str = "create_script";
+pub const UPDATE_SCRIPT: &str = "update_script";
+pub const DELETE_SCRIPT: &str = "delete_script";
 
 /// The most script characters an entry keeps.
 const SCRIPT_LIMIT: usize = 1024;
