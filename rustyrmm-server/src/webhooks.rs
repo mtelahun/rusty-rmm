@@ -3,7 +3,9 @@
 //! line, an audit entry or an error message. Only the id, the host and a `Failure` kind do.
 
 use std::collections::BTreeMap;
-use std::net::{IpAddr, SocketAddr};
+use std::future::Future;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -25,10 +27,13 @@ use crate::email::{self, Change};
 
 const POLL: Duration = Duration::from_secs(15);
 const BATCH: i64 = 20;
-/// How long a claimed row stays hidden; longer than `BATCH` posts at the 30 s timeout.
+/// How long a claimed row stays hidden; longer than `BATCH` posts at the 5 s lookup timeout plus
+/// the 30 s post timeout (20 × 35 s = 700 s, under 900 s).
 const LEASE: Duration = Duration::from_secs(15 * 60);
 /// The whole post, connect to response.
 const TIMEOUT: Duration = Duration::from_secs(30);
+/// The guard's name lookup, separate from the post so it also bounds add and test.
+const DNS_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Format {
@@ -111,23 +116,58 @@ pub struct Target {
 fn is_private(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
-            v4.is_unspecified() || v4.is_loopback() || v4.is_private() || v4.is_link_local()
+            let cgnat = v4.octets()[0] == 100 && v4.octets()[1] & 0xc0 == 64;
+            v4.is_unspecified()
+                || v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || cgnat
         }
-        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => is_private(IpAddr::V4(v4)),
-            None => {
-                v6.is_unspecified()
-                    || v6.is_loopback()
-                    || v6.is_unique_local()
-                    || v6.is_unicast_link_local()
+        IpAddr::V6(v6) => {
+            // `::` and `::1` first: they would otherwise read as IPv4-compatible 0.0.0.0/0.0.0.1.
+            if v6.is_unspecified() || v6.is_loopback() {
+                return true;
             }
-        },
+            let s = v6.segments();
+            let v4 = |hi: u16, lo: u16| Ipv4Addr::from((u32::from(hi) << 16) | u32::from(lo));
+            // IPv4-mapped, IPv4-compatible, NAT64 /96 and 6to4 are judged by the IPv4 they embed.
+            let embedded = match s {
+                [0, 0, 0, 0, 0, 0xffff | 0, hi, lo] | [0x64, 0xff9b, 0, 0, 0, 0, hi, lo] => {
+                    Some(v4(hi, lo))
+                }
+                [0x2002, hi, lo, ..] => Some(v4(hi, lo)),
+                _ => None,
+            };
+            match embedded {
+                Some(v4) => is_private(IpAddr::V4(v4)),
+                None => {
+                    s[..3] == [0x64, 0xff9b, 1]
+                        || v6.is_unique_local()
+                        || v6.is_unicast_link_local()
+                        || v6.is_multicast()
+                }
+            }
+        }
     }
+}
+
+/// A pending name lookup: host and port to addresses.
+type Lookup = Pin<Box<dyn Future<Output = std::io::Result<Vec<SocketAddr>>> + Send>>;
+/// Name resolution for the guard; tests pass one that never answers.
+type Resolve = fn(String, u16) -> Lookup;
+
+fn lookup(host: String, port: u16) -> Lookup {
+    Box::pin(async move { Ok(tokio::net::lookup_host((host, port)).await?.collect()) })
 }
 
 /// The SSRF guard: https only, and the host must resolve to public addresses (unless
 /// `allow_private`). Returns the address that was checked, so the post never resolves again.
 pub async fn guard(url: &str, allow_private: bool) -> Result<Target, Failure> {
+    guard_with(url, allow_private, lookup).await
+}
+
+async fn guard_with(url: &str, allow_private: bool, resolve: Resolve) -> Result<Target, Failure> {
     let url = Url::parse(url).map_err(|_| Failure::Url)?;
     if url.scheme() != "https" {
         return Err(Failure::Url);
@@ -137,10 +177,10 @@ pub async fn guard(url: &str, allow_private: bool) -> Result<Target, Failure> {
     let addrs: Vec<SocketAddr> = match &host {
         Host::Ipv4(ip) => vec![SocketAddr::new((*ip).into(), port)],
         Host::Ipv6(ip) => vec![SocketAddr::new((*ip).into(), port)],
-        Host::Domain(d) => tokio::net::lookup_host((*d, port))
+        Host::Domain(d) => tokio::time::timeout(DNS_TIMEOUT, resolve(d.to_string(), port))
             .await
-            .map_err(|_| Failure::AddressRefused)?
-            .collect(),
+            .map_err(|_| Failure::Timeout)?
+            .map_err(|_| Failure::AddressRefused)?,
     };
     if addrs.is_empty() || (!allow_private && addrs.iter().any(|a| is_private(a.ip()))) {
         return Err(Failure::AddressRefused);
@@ -223,7 +263,19 @@ pub async fn deliver(
     secret: &str,
     body: &str,
 ) -> Result<(), Failure> {
-    let target = guard(url, allow_private).await?;
+    deliver_with(config, allow_private, url, format, secret, body, lookup).await
+}
+
+async fn deliver_with(
+    config: &Arc<ClientConfig>,
+    allow_private: bool,
+    url: &str,
+    format: Format,
+    secret: &str,
+    body: &str,
+    resolve: Resolve,
+) -> Result<(), Failure> {
+    let target = guard_with(url, allow_private, resolve).await?;
     post(config, &target, format, secret, body).await
 }
 
@@ -231,7 +283,12 @@ pub async fn deliver(
 pub fn payload(format: Format, environment: &str, public_url: &str, changes: &[Change]) -> String {
     let (subject, body) = email::digest(environment, public_url, changes);
     match format {
-        Format::Slack | Format::Teams => json!({ "text": format!("{subject}\n\n{body}") }),
+        // Slack reads `<...>` as links and mentions; `&` first so the entities stay single.
+        Format::Slack => json!({ "text": format!("{subject}\n\n{body}")
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;") }),
+        Format::Teams => json!({ "text": format!("{subject}\n\n{body}") }),
         Format::Json => json!({
             "environment": environment,
             "subject": subject,
@@ -299,6 +356,15 @@ pub async fn send_due(
     config: &Arc<ClientConfig>,
     allow_private: bool,
 ) -> sqlx::Result<()> {
+    send_due_with(pool, config, allow_private, lookup).await
+}
+
+async fn send_due_with(
+    pool: &PgPool,
+    config: &Arc<ClientConfig>,
+    allow_private: bool,
+    resolve: Resolve,
+) -> sqlx::Result<()> {
     let mut tx = pool.begin().await?;
     let due: Vec<Due> = sqlx::query_as(
         "SELECT b.id, w.id, w.url, w.format, w.secret, b.body, b.attempts
@@ -324,7 +390,9 @@ pub async fn send_due(
     tx.commit().await?;
     for (id, webhook_id, url, format, secret, body, attempts) in due {
         let sent = match Format::parse(&format) {
-            Some(format) => deliver(config, allow_private, &url, format, &secret, &body).await,
+            Some(format) => {
+                deliver_with(config, allow_private, &url, format, &secret, &body, resolve).await
+            }
             None => Err(Failure::Request),
         };
         let Err(failure) = sent else {
@@ -642,6 +710,18 @@ pub(crate) mod tests {
             "https://[fe80::1]/hook",
             "https://[::ffff:10.0.0.1]/hook",
             "https://localhost/hook",
+            "https://100.64.0.1/hook",
+            "https://100.127.255.254/hook",
+            "https://224.0.0.1/hook",
+            "https://239.255.255.250/hook",
+            "https://[ff02::1]/hook",
+            "https://[64:ff9b::a9fe:a9fe]/hook",
+            "https://[64:ff9b::a00:1]/hook",
+            "https://[64:ff9b:1::1]/hook",
+            "https://[2002:a9fe:a9fe::1]/hook",
+            "https://[2002:a00:1::1]/hook",
+            "https://[::ffff:127.0.0.1]/hook",
+            "https://[::a00:1]/hook",
         ] {
             assert_eq!(
                 guard(url, false).await.err(),
@@ -650,7 +730,44 @@ pub(crate) mod tests {
             );
             assert!(guard(url, true).await.is_ok(), "{url} with the flag");
         }
-        assert!(guard("https://8.8.8.8/hook", false).await.is_ok());
+        for url in [
+            "https://8.8.8.8/hook",
+            "https://[64:ff9b::808:808]/hook",
+            "https://[2002:808:808::1]/hook",
+        ] {
+            assert!(guard(url, false).await.is_ok(), "{url}");
+        }
+    }
+
+    fn hung(_: String, _: u16) -> Lookup {
+        Box::pin(std::future::pending())
+    }
+
+    #[tokio::test]
+    async fn webhook_guard_times_out_a_hung_lookup() {
+        let limit = DNS_TIMEOUT + Duration::from_secs(5);
+        let guarded =
+            tokio::time::timeout(limit, guard_with("https://hung.example/hook", false, hung))
+                .await
+                .expect("the guard has its own lookup limit");
+        assert_eq!(guarded.err(), Some(Failure::Timeout));
+    }
+
+    #[sqlx::test]
+    async fn webhook_hung_lookup_is_a_failure_that_keeps_the_row(pool: PgPool) {
+        let env = environment(&pool).await;
+        let id = hook(&pool, env, "https://hung.example/hook", "slack").await;
+        queued(&pool, id, "{}").await;
+        let limit = DNS_TIMEOUT + Duration::from_secs(10);
+        tokio::time::timeout(limit, send_due_with(&pool, &client_config(), false, hung))
+            .await
+            .expect("send_due returns inside the lookup limit")
+            .unwrap();
+        let attempts: Vec<i32> = sqlx::query_scalar("SELECT attempts FROM webhook_outbox")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(attempts, [1]);
     }
 
     #[tokio::test]
@@ -725,6 +842,36 @@ pub(crate) mod tests {
                     "detail": null,
                 }],
             })
+        );
+    }
+
+    #[test]
+    fn webhook_slack_text_escapes_angle_brackets_and_ampersands() {
+        let change = Change {
+            endpoint_id: Uuid::nil(),
+            hostname: "<!channel> & co".into(),
+            kind: rustyrmm_proto::operator::v1::NotificationKind::WentOffline,
+            last_seen_at: "2026-01-02T03:04:05Z".parse().unwrap(),
+            offline_seconds: None,
+            detail: None,
+        };
+        let url = "https://rmm.example.com";
+        let changes = std::slice::from_ref(&change);
+        let text = |f| serde_json::from_str::<serde_json::Value>(&payload(f, "lab", url, changes));
+        let slack = text(Format::Slack).unwrap()["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(slack.contains("&lt;!channel&gt; &amp; co"), "{slack}");
+        assert!(!slack.contains("<!channel>"));
+        let (subject, body) = email::digest("lab", url, changes);
+        assert_eq!(
+            text(Format::Teams).unwrap()["text"],
+            format!("{subject}\n\n{body}")
+        );
+        assert_eq!(
+            text(Format::Json).unwrap()["changes"][0]["hostname"],
+            "<!channel> & co"
         );
     }
 }
