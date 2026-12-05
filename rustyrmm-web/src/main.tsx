@@ -171,6 +171,10 @@ function Endpoints({ onSessionEnded }: { onSessionEnded: () => void }) {
   const [environments, setEnvironments] = useState<Environment[]>([]);
   const [environmentId, setEnvironmentId] = useState("");
   const [compliance, setCompliance] = useState<ComplianceState | "">("");
+  const [hostname, setHostname] = useState("");
+  const [online, setOnline] = useState("");
+  const [osFamily, setOsFamily] = useState("");
+  const [tag, setTag] = useState("");
   const [endpoints, setEndpoints] = useState<Endpoint[] | undefined>(undefined);
   const [error, setError] = useState("");
 
@@ -189,23 +193,37 @@ function Endpoints({ onSessionEnded }: { onSessionEnded: () => void }) {
   }, []);
 
   useEffect(() => {
+    let stale = false; // A response for earlier filters must not overwrite a newer one.
     const load = () => {
       void all(async (pageToken) => {
-        const r = await api.listEndpoints({ environmentId: environmentId || undefined, pageToken });
+        const r = await api.listEndpoints({
+          environmentId: environmentId || undefined,
+          hostnameContains: hostname || undefined,
+          online: online === "" ? undefined : online === "true",
+          osFamily: osFamily || undefined,
+          tag: tag.trim() || undefined,
+          pageToken,
+        });
         return { items: r.endpoints, next: r.nextPageToken };
       })
         .then((list) => {
+          if (stale) return;
           setEndpoints(list);
           setError("");
         })
-        .catch(failed);
+        .catch((e) => {
+          if (!stale) failed(e);
+        });
     };
     load();
     const timer = setInterval(load, 30_000); // Online status changes; refresh like the charts will.
     return () => {
+      stale = true;
       clearInterval(timer);
     };
-  }, [environmentId]);
+  }, [environmentId, hostname, online, osFamily, tag]);
+
+  const filtered = environmentId !== "" || compliance !== "" || hostname !== "" || online !== "" || osFamily !== "" || tag.trim() !== "";
 
   const shown = endpoints?.filter((e) => compliance === "" || e.compliance?.state === compliance);
   const envName = (id: string) => environments.find((e) => e.id === id)?.name ?? "";
@@ -236,11 +254,36 @@ function Endpoints({ onSessionEnded }: { onSessionEnded: () => void }) {
             ))}
           </select>
         </label>
+        <label>
+          Hostname{" "}
+          <input type="search" value={hostname} onChange={(e) => setHostname(e.currentTarget.value)} />
+        </label>
+        <label>
+          Status{" "}
+          <select value={online} onChange={(e) => setOnline(e.currentTarget.value)}>
+            <option value="">All</option>
+            <option value="true">Online</option>
+            <option value="false">Offline</option>
+          </select>
+        </label>
+        <label>
+          OS{" "}
+          <select value={osFamily} onChange={(e) => setOsFamily(e.currentTarget.value)}>
+            <option value="">All</option>
+            <option value="linux">Linux</option>
+            <option value="windows">Windows</option>
+            <option value="macos">macOS</option>
+          </select>
+        </label>
+        <label>
+          Tag{" "}
+          <input type="search" value={tag} onChange={(e) => setTag(e.currentTarget.value)} />
+        </label>
       </div>
       {error && <p class="error" role="alert">{error}</p>}
       {endpoints === undefined ? (
         <p class="muted">Loading…</p>
-      ) : endpoints.length === 0 ? (
+      ) : endpoints.length === 0 && !filtered ? (
         <p class="muted">No Endpoints yet. Create a Pairing Token and install the Agent on a machine.</p>
       ) : shown?.length === 0 ? (
         <p class="muted">No Endpoints match the filter.</p>
