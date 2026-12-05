@@ -100,6 +100,7 @@ export function EndpointDetail({ id, onSessionEnded }: { id: string; onSessionEn
       </div>
       {error && <p class="error" role="alert">{error}</p>}
       <Compliance endpoint={endpoint} />
+      <Tags endpoint={endpoint} setEndpoint={setEndpoint} failed={failed} />
       <ScheduledPatching endpoint={endpoint} />
       <Updates endpoint={endpoint} failed={failed} />
       <Agent endpoint={endpoint} updated={load} failed={failed} />
@@ -545,6 +546,69 @@ function Services({ endpoint }: { endpoint: Endpoint }) {
           </Fragment>
         ))}
       </dl>
+    </section>
+  );
+}
+
+function Tags({ endpoint, setEndpoint, failed }: { endpoint: Endpoint; setEndpoint: (e: Endpoint) => void; failed: (e: unknown) => void }) {
+  const [tag, setTag] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  async function run(call: () => Promise<Endpoint>, added: boolean) {
+    setBusy(true);
+    setError("");
+    try {
+      setEndpoint(await call());
+      if (added) setTag("");
+    } catch (err) {
+      if (needsLogin(err)) failed(err);
+      else setError(message(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <section>
+      <h3>Tags</h3>
+      {endpoint.tags.length === 0 ? (
+        <p class="muted">No tags</p>
+      ) : (
+        <ul>
+          {endpoint.tags.map((t) => (
+            <li key={t}>
+              {t}
+              {!endpoint.revoked && (
+                <>
+                  {" "}
+                  <button type="button" aria-label={`Remove tag ${t}`} disabled={busy} onClick={() => void run(() => api.removeEndpointTag({ endpointId: endpoint.id, tag: t }), false)}>
+                    Remove
+                  </button>
+                </>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+      {!endpoint.revoked && (
+        <form
+          class="inline"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void run(() => api.addEndpointTag({ endpointId: endpoint.id, tag }), true);
+          }}
+        >
+          <label>
+            Add tag{" "}
+            <input value={tag} onInput={(e) => setTag(e.currentTarget.value)} />
+          </label>{" "}
+          <button type="submit" disabled={busy}>
+            Add
+          </button>
+        </form>
+      )}
+      {error && <p class="error" role="alert">{error}</p>}
     </section>
   );
 }
