@@ -146,6 +146,8 @@ rustyrmm env create "Home"   # optionally: --owner "<customer or site>"
 rustyrmm pairing-token create Home
 ```
 
+After 5 wrong passwords for a username, or 20 wrong passwords from one IP address, further logins from that username or IP address are locked for 15 minutes. Restarting the Server clears the locks.
+
 The command prints one-liners for Linux/macOS and Windows. Run the right one on the Endpoint; it installs the Agent, pairs it and installs its service. On Windows, run it in PowerShell as Administrator: Pairing restricts the state directory (`C:\ProgramData\RustyRMM`) to SYSTEM and Administrators, and fails otherwise. The web UI shows the Endpoint in its Environment within a minute. The token is shown only once.
 
 ## 11. Upgrading

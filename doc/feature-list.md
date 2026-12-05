@@ -33,3 +33,6 @@ real-time monitoring:
 - Memory usage
 - Network usage
 - process list - PID, name, PPID, state, memory usage, cpu usage, disk usage, net usage, command line
+## Security
+
+- Operator logins are locked for 15 minutes after 5 failures per username or 20 per IP address

@@ -5,9 +5,12 @@ use argon2::password_hash::PasswordVerifier;
 use argon2::Argon2;
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;
+use std::net::IpAddr;
+use std::time::Instant;
 use tonic::{Request, Status};
 use uuid::Uuid;
 
+use crate::login_limit::LoginLimiter;
 use crate::pairing::hash_secret;
 
 pub const SESSION_TTL: chrono::Duration = chrono::Duration::hours(12);
@@ -40,13 +43,22 @@ pub struct Operator {
     pub token_hash: Vec<u8>,
 }
 
-/// Checks a password and starts a session. Wrong username and wrong password are
-/// indistinguishable, including in timing.
+/// Checks a password and starts a session. Wrong username, wrong password and a locked
+/// username or IP are indistinguishable, including in timing: a refused login still verifies
+/// against the dummy hash.
 pub async fn login(
     pool: &PgPool,
+    limiter: &LoginLimiter,
+    ip: Option<IpAddr>,
     username: &str,
     password: &str,
 ) -> Result<(String, DateTime<Utc>), Status> {
+    let ip_text = ip.map_or("unknown".to_string(), |ip| ip.to_string());
+    let Some(attempt) = limiter.begin(Instant::now(), ip, username) else {
+        verify(&DUMMY_HASH, password);
+        eprintln!("warn: login refused (locked): username {username:?}, ip {ip_text}");
+        return Err(Status::unauthenticated("wrong username or password"));
+    };
     let row: Option<(Uuid, String)> =
         sqlx::query_as("SELECT id, password_hash FROM operators WHERE username = $1")
             .bind(username)
@@ -55,16 +67,12 @@ pub async fn login(
             .map_err(internal)?;
     // Verify against a dummy hash for unknown users, so the work done is the same.
     let (id, hash) = row.unwrap_or_else(|| (Uuid::nil(), DUMMY_HASH.clone()));
-    let verified = PasswordHash::new(&hash)
-        .map(|h| {
-            Argon2::default()
-                .verify_password(password.as_bytes(), &h)
-                .is_ok()
-        })
-        .unwrap_or(false);
-    if !verified || id.is_nil() {
+    if !verify(&hash, password) || id.is_nil() {
+        attempt.failed(Instant::now());
+        eprintln!("warn: login failed: username {username:?}, ip {ip_text}");
         return Err(Status::unauthenticated("wrong username or password"));
     }
+    attempt.succeeded();
 
     let token = hex::encode(rand::random::<[u8; 32]>());
     let expires_at = Utc::now() + SESSION_TTL;
@@ -78,6 +86,16 @@ pub async fn login(
     .await
     .map_err(internal)?;
     Ok((token, expires_at))
+}
+
+fn verify(hash: &str, password: &str) -> bool {
+    PasswordHash::new(hash)
+        .map(|h| {
+            Argon2::default()
+                .verify_password(password.as_bytes(), &h)
+                .is_ok()
+        })
+        .unwrap_or(false)
 }
 
 pub async fn logout(pool: &PgPool, operator: &Operator) -> Result<(), Status> {
@@ -196,5 +214,55 @@ mod tests {
     #[test]
     fn dummy_hash_parses() {
         assert!(PasswordHash::new(&DUMMY_HASH).is_ok());
+    }
+
+    async fn try_login(
+        pool: &PgPool,
+        l: &LoginLimiter,
+        user: &str,
+        pw: &str,
+    ) -> Result<(), Status> {
+        login(pool, l, None, user, pw).await.map(|_| ())
+    }
+
+    #[sqlx::test]
+    async fn five_wrong_passwords_lock_the_username(pool: PgPool) {
+        crate::operators::add_operator(&pool, "admin", "right password", "a@example.com")
+            .await
+            .unwrap();
+        let l = LoginLimiter::default();
+        for _ in 0..5 {
+            try_login(&pool, &l, "admin", "wrong").await.unwrap_err();
+        }
+        let locked = try_login(&pool, &l, "admin", "right password")
+            .await
+            .unwrap_err();
+        let unknown = try_login(&pool, &l, "nobody", "right password")
+            .await
+            .unwrap_err();
+        assert_eq!(locked.code(), tonic::Code::Unauthenticated);
+        assert_eq!(locked.message(), "wrong username or password");
+        assert_eq!(unknown.code(), locked.code());
+        assert_eq!(unknown.message(), locked.message());
+    }
+
+    #[sqlx::test]
+    async fn success_resets_the_username_count(pool: PgPool) {
+        crate::operators::add_operator(&pool, "admin", "right password", "a@example.com")
+            .await
+            .unwrap();
+        let l = LoginLimiter::default();
+        for _ in 0..4 {
+            try_login(&pool, &l, "admin", "wrong").await.unwrap_err();
+        }
+        try_login(&pool, &l, "admin", "right password")
+            .await
+            .unwrap();
+        for _ in 0..4 {
+            try_login(&pool, &l, "admin", "wrong").await.unwrap_err();
+        }
+        try_login(&pool, &l, "admin", "right password")
+            .await
+            .unwrap();
     }
 }
