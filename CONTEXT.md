@@ -64,6 +64,10 @@ _Avoid_: Alert (that is the condition, not the message)
 The state of an Endpoint whose Agent is no longer allowed to open a Session.
 _Avoid_: Disabled, banned, blocked
 
+**Disabled**:
+The state of an Operator who is not allowed to sign in: sign-in is refused and their sign-in sessions have ended. They get no Notifications or email. Reversible by enabling.
+_Avoid_: Revoked (Endpoints use Revoked), deleted, banned
+
 **Update**:
 One pending operating-system update on an Endpoint (a Linux package upgrade or a Windows update), which may be a security Update. Patch management is the feature that shows and installs them.
 _Avoid_: Patch, package

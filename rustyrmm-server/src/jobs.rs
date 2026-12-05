@@ -382,6 +382,7 @@ pub(crate) async fn notify_recipients(
          FROM environment_alert_recipients r
          JOIN operators o ON o.id = r.operator_id
          WHERE r.environment_id = $1
+           AND o.disabled_at IS NULL
            AND (o.is_admin OR EXISTS (SELECT 1 FROM environment_members m
                                       WHERE m.environment_id = r.environment_id
                                         AND m.operator_id = r.operator_id))",
@@ -1139,6 +1140,51 @@ mod tests {
                 .unwrap();
         assert_eq!(subject, "lab: 2 Endpoints went offline, 1 back online");
         assert!(body.contains("Went offline:") && body.contains("Back online:"));
+    }
+
+    #[sqlx::test]
+    async fn disabled_operators_get_no_notification_or_email_until_enabled(pool: PgPool) {
+        let (env, alice, bob) = alert_env(&pool).await;
+        set_channels(&pool, alice, true, true).await;
+        set_channels(&pool, bob, true, true).await;
+        let queued = |id: Uuid| {
+            sqlx::query(
+                "INSERT INTO email_outbox (id, operator_id, subject, body) VALUES ($1, $2, 's', 'b')",
+            )
+            .bind(Uuid::now_v7())
+            .bind(id)
+        };
+        queued(bob).execute(&pool).await.unwrap();
+        crate::operators::set_disabled(&pool, "bob", true)
+            .await
+            .unwrap();
+        assert_eq!(count(&pool, "SELECT count(*) FROM email_outbox").await, 0);
+
+        let now = Utc::now();
+        let started = now - chrono::Duration::hours(2);
+        seen_endpoint(&pool, env, now, 60).await;
+        let sessions = Sessions::default();
+        check_offline_alerts(&pool, &sessions, started, now, Some(URL))
+            .await
+            .unwrap();
+        let per_operator = |id: Uuid| {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT (SELECT count(*) FROM notifications WHERE operator_id = $1)
+                      + (SELECT count(*) FROM email_outbox WHERE operator_id = $1)",
+            )
+            .bind(id)
+        };
+        assert_eq!(per_operator(bob).fetch_one(&pool).await.unwrap(), 0);
+        assert_eq!(per_operator(alice).fetch_one(&pool).await.unwrap(), 2);
+
+        crate::operators::set_disabled(&pool, "bob", false)
+            .await
+            .unwrap();
+        seen_endpoint(&pool, env, now, 60).await;
+        check_offline_alerts(&pool, &sessions, started, now, Some(URL))
+            .await
+            .unwrap();
+        assert_eq!(per_operator(bob).fetch_one(&pool).await.unwrap(), 2);
     }
 
     #[sqlx::test]

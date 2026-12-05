@@ -7,7 +7,9 @@ The `rustyrmm` Operator command-line interface.
 ```sh
 rustyrmm operator add <username> <email>     # Admins only; prompts for the password
 rustyrmm operator email <username> <email>   # your own address, or anyone's as an Admin
-rustyrmm operator list                       # Admins only; includes each email
+rustyrmm operator list                       # Admins only; includes each email and disabled state
+rustyrmm operator disable <username>         # Admins only; refuses sign-in, ends their sessions, drops queued email
+rustyrmm operator enable <username>          # Admins only; they can sign in again
 ```
 
 ## Webhooks
