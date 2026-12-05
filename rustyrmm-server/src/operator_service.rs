@@ -4477,51 +4477,56 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        let seed = |env: Option<Uuid>,
-                    host: &'static str,
-                    items: &'static [(&'static str, &'static str)]| {
-            let pool = pool.clone();
-            async move {
-                let ep = Uuid::now_v7();
-                sqlx::query(
-                    "INSERT INTO endpoints (id, environment_id, hostname) VALUES ($1, $2, $3)",
-                )
-                .bind(ep)
-                .bind(env)
-                .bind(host)
-                .execute(&pool)
-                .await
-                .unwrap();
-                crate::ingest::installed_software(
-                    &pool,
-                    ep,
-                    &rustyrmm_proto::common::v1::InstalledSoftware {
-                        known: true,
-                        items: items
-                            .iter()
-                            .map(|(name, version)| SoftwareItem {
-                                name: (*name).into(),
-                                version: (*version).into(),
-                                publisher: Some("pub".into()),
-                                architecture: None,
-                            })
-                            .collect(),
-                        collected_at: None,
-                    },
-                )
-                .await
-                .unwrap();
-                ep
-            }
-        };
+        let seed =
+            |env: Uuid, host: &'static str, items: &'static [(&'static str, &'static str)]| {
+                let pool = pool.clone();
+                async move {
+                    let ep = Uuid::now_v7();
+                    sqlx::query(
+                        "INSERT INTO endpoints (id, environment_id, hostname) VALUES ($1, $2, $3)",
+                    )
+                    .bind(ep)
+                    .bind(env)
+                    .bind(host)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                    crate::ingest::installed_software(
+                        &pool,
+                        ep,
+                        &rustyrmm_proto::common::v1::InstalledSoftware {
+                            known: true,
+                            items: items
+                                .iter()
+                                .map(|(name, version)| SoftwareItem {
+                                    name: (*name).into(),
+                                    version: (*version).into(),
+                                    publisher: Some("pub".into()),
+                                    architecture: None,
+                                })
+                                .collect(),
+                            collected_at: None,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                    ep
+                }
+            };
         let a = seed(
-            Some(lab),
+            lab,
             "a",
             &[("openssl", "3.0"), ("libssl3", "3.1"), ("curl", "8")],
         )
         .await;
-        seed(Some(prod), "b", &[("OpenSSL", "3.0"), ("100%_pure", "1")]).await;
-        seed(None, "gone", &[("openssl", "3.0")]).await;
+        seed(prod, "b", &[("OpenSSL", "3.0"), ("100%_pure", "1")]).await;
+        // A deleted Endpoint takes its rows with it.
+        let gone = seed(prod, "gone", &[("openssl", "3.0")]).await;
+        sqlx::query("DELETE FROM endpoints WHERE id = $1")
+            .bind(gone)
+            .execute(&pool)
+            .await
+            .unwrap();
         let search =
             |token: &str, name: &str, version: &str, environment: &str, size: u32, page: &str| {
                 authed(
@@ -4542,14 +4547,15 @@ mod tests {
         };
 
         let r = find(&admin, "SSL", "", "").await.unwrap().into_inner();
-        let got: Vec<_> = r
+        let mut got: Vec<_> = r
             .matches
             .iter()
             .map(|m| (m.hostname.as_str(), m.name.as_str()))
             .collect();
+        got.sort(); // row order follows the database collation
         assert_eq!(
             got,
-            [("a", "libssl3"), ("b", "OpenSSL"), ("a", "openssl")],
+            [("a", "libssl3"), ("a", "openssl"), ("b", "OpenSSL")],
             "no deleted Endpoint"
         );
         let m = &r.matches[0];
