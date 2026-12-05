@@ -12,7 +12,10 @@ use rustyrmm_proto::common::v1::{
 use rustyrmm_proto::operator::v1::*;
 use tonic::Status;
 
-use output::{bytes, details, parse_duration, parse_until, render_updates, safe, time, Table};
+use output::{
+    alert_details, bytes, details, parse_duration, parse_until, render_alerts,
+    render_notifications, render_software, render_updates, safe, time, Table,
+};
 use session::{connect, server_url, Api, Saved};
 
 #[derive(Parser)]
@@ -107,6 +110,99 @@ enum Cmd {
         #[command(subcommand)]
         command: AgentCmd,
     },
+    /// Alerts: list, resolve, snooze and add notes.
+    Alert {
+        #[command(subcommand)]
+        command: AlertCmd,
+    },
+    /// Notifications: list and mark as read.
+    Notification {
+        #[command(subcommand)]
+        command: NotificationCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum AlertCmd {
+    /// Open Alerts, newest first.
+    List {
+        /// Only this Environment (name or id).
+        #[arg(long)]
+        environment: Option<String>,
+        #[arg(long, value_enum)]
+        kind: Option<AlertKindArg>,
+        #[arg(long, value_enum)]
+        severity: Option<AlertSeverityArg>,
+        /// Also resolved Alerts.
+        #[arg(long)]
+        include_resolved: bool,
+        /// Also snoozed Alerts.
+        #[arg(long)]
+        include_snoozed: bool,
+    },
+    /// Resolve an Alert.
+    Resolve { id: String },
+    /// Hide an open Alert from the unhandled count for 12 hours.
+    Snooze { id: String },
+    /// Add a note (one line, up to 200 characters) to an Alert.
+    Note { id: String, text: String },
+}
+
+#[derive(Subcommand)]
+enum NotificationCmd {
+    /// Your Notifications, unread first.
+    List {
+        /// Only unread ones.
+        #[arg(long)]
+        unread: bool,
+    },
+    /// Mark one Notification, or all of them, as read.
+    Read {
+        #[arg(conflicts_with = "all", required_unless_present = "all")]
+        id: Option<String>,
+        #[arg(long)]
+        all: bool,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum AlertKindArg {
+    Offline,
+    Behind,
+    NotBackAfterReboot,
+    HighCpu,
+    HighMemory,
+    DiskAlmostFull,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum AlertSeverityArg {
+    Informational,
+    Warning,
+    Error,
+}
+
+impl From<AlertKindArg> for AlertKind {
+    fn from(k: AlertKindArg) -> Self {
+        match k {
+            AlertKindArg::Offline => AlertKind::Offline,
+            AlertKindArg::Behind => AlertKind::Behind,
+            AlertKindArg::NotBackAfterReboot => AlertKind::NotBackAfterReboot,
+            AlertKindArg::HighCpu => AlertKind::HighCpu,
+            AlertKindArg::HighMemory => AlertKind::HighMemory,
+            AlertKindArg::DiskAlmostFull => AlertKind::DiskAlmostFull,
+        }
+    }
+}
+
+impl From<AlertSeverityArg> for AlertSeverity {
+    fn from(s: AlertSeverityArg) -> Self {
+        match s {
+            AlertSeverityArg::Informational => AlertSeverity::Informational,
+            AlertSeverityArg::Warning => AlertSeverity::Warning,
+            AlertSeverityArg::Error => AlertSeverity::Error,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -390,6 +486,13 @@ enum EndpointCmd {
     },
     Delete {
         endpoint: String,
+    },
+    /// The installed software an Agent last reported.
+    Software {
+        endpoint: String,
+        /// Only software whose name contains this (any case).
+        #[arg(long)]
+        name: Option<String>,
     },
 }
 
@@ -871,6 +974,136 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                         .await
                         .map_err(status)?;
                     println!("Deleted");
+                }
+                EndpointCmd::Software { endpoint, name } => {
+                    let endpoint_id = endpoint_by_ref(&mut api, &endpoint).await?.id;
+                    let r = api
+                        .client
+                        .list_installed_software(
+                            api.req(ListInstalledSoftwareRequest { endpoint_id }),
+                        )
+                        .await
+                        .map_err(access)?
+                        .into_inner();
+                    println!("{}", render_software(&r, name.as_deref(), json));
+                }
+            }
+        }
+        Cmd::Alert { command } => {
+            let mut api = Api::from_saved().await?;
+            let now = chrono::Utc::now().timestamp();
+            match command {
+                AlertCmd::List {
+                    environment,
+                    kind,
+                    severity,
+                    include_resolved,
+                    include_snoozed,
+                } => {
+                    let environment_id = match environment {
+                        Some(e) => Some(environment_id(&mut api, &e).await?),
+                        None => None,
+                    };
+                    let mut all = Vec::new();
+                    let mut page_token = String::new();
+                    loop {
+                        let req = list_alerts_request(
+                            environment_id.clone(),
+                            kind,
+                            severity,
+                            include_resolved,
+                            include_snoozed,
+                            page_token,
+                        );
+                        let r = api
+                            .client
+                            .list_alerts(api.req(req))
+                            .await
+                            .map_err(access)?
+                            .into_inner();
+                        all.extend(r.alerts);
+                        if r.next_page_token.is_empty() {
+                            break;
+                        }
+                        page_token = r.next_page_token;
+                    }
+                    println!("{}", render_alerts(&all, now, json));
+                }
+                AlertCmd::Resolve { id } => {
+                    let a = api
+                        .client
+                        .resolve_alert(api.req(AlertIdRequest { id }))
+                        .await
+                        .map_err(access)?
+                        .into_inner();
+                    println!("{}", alert_details(&a, now, json));
+                }
+                AlertCmd::Snooze { id } => {
+                    let a = api
+                        .client
+                        .snooze_alert(api.req(AlertIdRequest { id }))
+                        .await
+                        .map_err(access)?
+                        .into_inner();
+                    println!("{}", alert_details(&a, now, json));
+                }
+                AlertCmd::Note { id, text } => {
+                    let a = api
+                        .client
+                        .add_alert_action(api.req(AddAlertActionRequest { id, text }))
+                        .await
+                        .map_err(access)?
+                        .into_inner();
+                    println!("{}", alert_details(&a, now, json));
+                }
+            }
+        }
+        Cmd::Notification { command } => {
+            let mut api = Api::from_saved().await?;
+            match command {
+                NotificationCmd::List { unread } => {
+                    let mut all = Vec::new();
+                    let mut page_token = String::new();
+                    loop {
+                        let req = api.req(ListNotificationsRequest {
+                            page_size: 0,
+                            page_token,
+                        });
+                        let r = api
+                            .client
+                            .list_notifications(req)
+                            .await
+                            .map_err(access)?
+                            .into_inner();
+                        all.extend(r.notifications);
+                        if r.next_page_token.is_empty() {
+                            break;
+                        }
+                        page_token = r.next_page_token;
+                    }
+                    let names = environments(&mut api)
+                        .await?
+                        .into_iter()
+                        .map(|e| (e.id, e.name))
+                        .collect();
+                    println!("{}", render_notifications(&all, &names, unread, json));
+                }
+                NotificationCmd::Read { id, all } => {
+                    if let (false, Some(id)) = (all, id) {
+                        api.client
+                            .mark_notification_read(api.req(MarkNotificationReadRequest { id }))
+                            .await
+                            .map_err(access)?;
+                        println!("Marked as read");
+                    } else {
+                        api.client
+                            .mark_all_notifications_read(
+                                api.req(MarkAllNotificationsReadRequest {}),
+                            )
+                            .await
+                            .map_err(access)?;
+                        println!("Marked all as read");
+                    }
                 }
             }
         }
@@ -1964,6 +2197,35 @@ fn status(s: Status) -> anyhow::Error {
     anyhow::anyhow!("{} ({:?})", s.message(), s.code())
 }
 
+/// `status`, but a denied Environment gets a plain message. For the Alert, Notification and
+/// software commands.
+fn access(s: Status) -> anyhow::Error {
+    if s.code() == tonic::Code::PermissionDenied {
+        anyhow::anyhow!("You don't have access to that Environment.")
+    } else {
+        status(s)
+    }
+}
+
+fn list_alerts_request(
+    environment_id: Option<String>,
+    kind: Option<AlertKindArg>,
+    severity: Option<AlertSeverityArg>,
+    include_resolved: bool,
+    include_snoozed: bool,
+    page_token: String,
+) -> ListAlertsRequest {
+    ListAlertsRequest {
+        environment_id,
+        severity: severity.map(|s| AlertSeverity::from(s) as i32),
+        kind: kind.map(|k| AlertKind::from(k) as i32),
+        include_snoozed,
+        include_resolved,
+        page_token,
+        ..Default::default()
+    }
+}
+
 fn prompt(label: &str) -> anyhow::Result<String> {
     use std::io::Write;
     print!("{label}");
@@ -1986,6 +2248,72 @@ fn password(from_stdin: bool, label: &str) -> anyhow::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from(std::iter::once("rustyrmm").chain(args.iter().copied()))
+    }
+
+    #[test]
+    fn alert_and_notification_commands_parse() {
+        assert!(parse(&["alert", "list"]).is_ok());
+        assert!(parse(&[
+            "alert",
+            "list",
+            "--environment",
+            "Home",
+            "--kind",
+            "disk-almost-full",
+            "--severity",
+            "warning",
+            "--include-resolved",
+            "--include-snoozed"
+        ])
+        .is_ok());
+        assert!(parse(&["alert", "list", "--kind", "bogus"]).is_err());
+        assert!(parse(&["alert", "list", "--severity", "bogus"]).is_err());
+        assert!(parse(&["alert", "resolve", "a1"]).is_ok());
+        assert!(parse(&["alert", "snooze", "a1"]).is_ok());
+        assert!(parse(&["alert", "snooze", "a1", "--duration", "1h"]).is_err());
+        assert!(parse(&["alert", "note", "a1", "looking into it"]).is_ok());
+        assert!(parse(&["alert", "note", "a1"]).is_err());
+        assert!(parse(&["notification", "list", "--unread"]).is_ok());
+        assert!(parse(&["notification", "read"]).is_err());
+        assert!(parse(&["notification", "read", "n1", "--all"]).is_err());
+        assert!(parse(&["notification", "read", "n1"]).is_ok());
+        assert!(parse(&["notification", "read", "--all"]).is_ok());
+        assert!(parse(&["endpoint", "software", "host", "--name", "Fire"]).is_ok());
+        assert!(parse(&["--json", "endpoint", "software", "host"]).is_ok());
+    }
+
+    #[test]
+    fn alert_list_flags_fill_the_request() {
+        let r = list_alerts_request(None, None, None, false, false, String::new());
+        assert!(!r.include_resolved && !r.include_snoozed);
+        assert_eq!((r.environment_id, r.kind, r.severity), (None, None, None));
+        let r = list_alerts_request(
+            Some("e1".into()),
+            Some(AlertKindArg::HighCpu),
+            Some(AlertSeverityArg::Error),
+            true,
+            true,
+            "tok".into(),
+        );
+        assert!(r.include_resolved && r.include_snoozed);
+        assert_eq!(r.environment_id.as_deref(), Some("e1"));
+        assert_eq!(r.kind, Some(AlertKind::HighCpu as i32));
+        assert_eq!(r.severity, Some(AlertSeverity::Error as i32));
+        assert_eq!(r.page_token, "tok");
+    }
+
+    #[test]
+    fn permission_denied_has_a_plain_message() {
+        let e = access(Status::permission_denied("nope"));
+        assert_eq!(e.to_string(), "You don't have access to that Environment.");
+        assert_eq!(
+            access(Status::not_found("gone")).to_string(),
+            "gone (NotFound)"
+        );
+    }
 
     #[test]
     fn reboot_deferred_has_text() {
