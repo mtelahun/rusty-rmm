@@ -80,6 +80,7 @@ impl Sampler {
             memory_total_bytes: self.system.total_memory(),
             disks,
             interfaces,
+            services: Vec::new(),
         }
     }
 }
@@ -260,8 +261,8 @@ pub fn process_list() -> Vec<ProcessInfo> {
     list
 }
 
-/// Sends a Sample every `every`, until the Session closes.
-pub async fn send_samples(tx: mpsc::Sender<AgentMessage>, every: Duration) {
+/// Sends a Sample every `every`, with the state of the `watched` services, until the Session closes.
+pub async fn send_samples(tx: mpsc::Sender<AgentMessage>, every: Duration, watched: Vec<String>) {
     let Ok(mut sampler) = tokio::task::spawn_blocking(Sampler::new)
         .await
         .map_err(drop)
@@ -274,7 +275,7 @@ pub async fn send_samples(tx: mpsc::Sender<AgentMessage>, every: Duration) {
     tick.tick().await; // Rates need a full interval since the Sampler's first refresh.
     loop {
         tick.tick().await;
-        let Ok((sample, back)) = tokio::task::spawn_blocking(move || {
+        let Ok((mut sample, back)) = tokio::task::spawn_blocking(move || {
             let s = sampler.sample();
             (s, sampler)
         })
@@ -283,6 +284,7 @@ pub async fn send_samples(tx: mpsc::Sender<AgentMessage>, every: Duration) {
             return;
         };
         sampler = back;
+        sample.services = crate::services::states(&watched).await;
         if tx
             .send(message(agent_message::Message::Sample(sample)))
             .await

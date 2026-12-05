@@ -109,6 +109,14 @@ impl AgentService for AgentApi {
             inventory_interval: Some(proto_duration(s.inventory_interval)),
             sample_interval: Some(proto_duration(s.sample_interval)),
             heartbeat_interval: Some(proto_duration(s.heartbeat_interval)),
+            watched_services: sqlx::query_scalar(
+                "SELECT env.watched_services FROM endpoints e
+                 JOIN environments env ON env.id = e.environment_id WHERE e.id = $1",
+            )
+            .bind(endpoint_id)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(internal)?,
         };
         outbound
             .send(Ok(ServerMessage {
@@ -646,6 +654,28 @@ mod tests {
             let mut stream = resp.unwrap();
             stream.message().await.unwrap().unwrap();
             assert_eq!(stored_boot_time(&h.pool, ep).await, expected);
+        }
+    }
+
+    #[sqlx::test]
+    async fn hello_ack_lists_the_watched_services_and_protocol_3_still_connects(pool: PgPool) {
+        let h = start(pool).await;
+        let (ep, identity) = paired_endpoint(&h).await;
+        sqlx::query(
+            "UPDATE environments SET watched_services = '{nginx,sshd.service}'
+             WHERE id = (SELECT environment_id FROM endpoints WHERE id = $1)",
+        )
+        .bind(ep)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+        for version in [3, 4] {
+            let (_tx, resp) = open(&h, identity.clone(), hello(version)).await;
+            let ack = resp.unwrap().message().await.unwrap().unwrap();
+            let Some(server_message::Message::HelloAck(ack)) = ack.message else {
+                panic!("expected HelloAck, got {ack:?}");
+            };
+            assert_eq!(ack.watched_services, ["nginx", "sshd.service"]);
         }
     }
 

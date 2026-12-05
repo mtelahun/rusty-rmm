@@ -1,7 +1,7 @@
 import { Fragment } from "preact";
 import { useEffect, useState } from "preact/hooks";
 import { timestampDate, timestampFromDate, type Timestamp } from "@bufbuild/protobuf/wkt";
-import { Interpreter, RebootPolicy, RebootRequired, UpdateResultStatus, UpdateSelection, type ProcessInfo, type Sample, type SoftwareItem } from "./gen/rustyrmm/common/v1/common_pb";
+import { Interpreter, RebootPolicy, RebootRequired, ServiceStatus, UpdateResultStatus, UpdateSelection, type ProcessInfo, type Sample, type SoftwareItem } from "./gen/rustyrmm/common/v1/common_pb";
 import { AgentUpdateStatus, BehindReason, CommandStatus, ComplianceState, ScheduledRunState, UpdateInstallRebootState, UpdateInstallStatus, type AgentRelease, type CommandRecord, type Endpoint, type Environment, type ScheduledWindow, type ListPendingUpdatesResponse, type UpdateInstallRecord } from "./gen/rustyrmm/operator/v1/operator_pb";
 import { all, api, COMPLIANCE_LABELS, message, needsLogin, SCHEDULED_RUN_LABELS, THRESHOLD_ERROR, thresholdMinutes, when } from "./api";
 
@@ -104,6 +104,7 @@ export function EndpointDetail({ id, onSessionEnded }: { id: string; onSessionEn
       <Updates endpoint={endpoint} failed={failed} />
       <Agent endpoint={endpoint} updated={load} failed={failed} />
       <AlertSettings key={endpoint.id} endpoint={endpoint} saved={load} failed={failed} />
+      <Services endpoint={endpoint} />
       <Inventory endpoint={endpoint} />
       <Software id={id} failed={failed} />
       <Charts id={id} failed={failed} />
@@ -524,6 +525,29 @@ const AGENT_UPDATE_STATE: Record<number, string> = {
   [AgentUpdateStatus.SUCCEEDED]: "Updated",
   [AgentUpdateStatus.FAILED]: "Update failed",
 };
+
+const SERVICE_STATE: Record<number, string> = {
+  [ServiceStatus.RUNNING]: "Running",
+  [ServiceStatus.STOPPED]: "Not running",
+  [ServiceStatus.NOT_FOUND]: "Not found",
+};
+
+function Services({ endpoint }: { endpoint: Endpoint }) {
+  if (endpoint.services.length === 0) return null;
+  return (
+    <section>
+      <h3>Services</h3>
+      <dl class="inventory">
+        {endpoint.services.map((s) => (
+          <Fragment key={s.name}>
+            <dt>{s.name}</dt>
+            <dd>{SERVICE_STATE[s.status] ?? "Unknown"}</dd>
+          </Fragment>
+        ))}
+      </dl>
+    </section>
+  );
+}
 
 function Agent({ endpoint, updated, failed }: { endpoint: Endpoint; updated: () => void; failed: (e: unknown) => void }) {
   const [releases, setReleases] = useState<AgentRelease[] | undefined>(undefined);

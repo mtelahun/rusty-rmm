@@ -2,7 +2,9 @@
 
 use chrono::{DateTime, Utc};
 use prost::Message;
-use rustyrmm_proto::common::v1::{InstalledSoftware, Inventory, PendingUpdates, Sample};
+use rustyrmm_proto::common::v1::{
+    InstalledSoftware, Inventory, PendingUpdates, Sample, ServiceState, ServiceStatus,
+};
 use rustyrmm_proto::operator::v1::UpdateInstallRebootState;
 use serde_json::json;
 use sqlx::PgPool;
@@ -190,6 +192,40 @@ pub async fn sample(pool: &PgPool, endpoint_id: Uuid, s: &Sample) -> sqlx::Resul
     .bind(to_bigint(s.memory_total_bytes))
     .bind(json!(disks))
     .bind(json!(interfaces))
+    .execute(pool)
+    .await?;
+    services(pool, endpoint_id, &s.services).await
+}
+
+/// Keeps the latest state of each watched service the Sample reports and counts consecutive
+/// stopped reports. Names off the Environment's watch list are ignored, and dropped if stored.
+async fn services(pool: &PgPool, endpoint_id: Uuid, states: &[ServiceState]) -> sqlx::Result<()> {
+    let (names, statuses): (Vec<&str>, Vec<i16>) = states
+        .iter()
+        .filter(|s| {
+            (ServiceStatus::Running as i32..=ServiceStatus::NotFound as i32).contains(&s.status)
+        })
+        .map(|s| (s.name.as_str(), s.status as i16))
+        .unzip();
+    sqlx::query(
+        "WITH watched AS (
+             SELECT env.watched_services AS names FROM endpoints e
+             JOIN environments env ON env.id = e.environment_id WHERE e.id = $1),
+         gone AS (
+             DELETE FROM endpoint_services
+             WHERE endpoint_id = $1 AND name <> ALL (SELECT unnest(names) FROM watched))
+         INSERT INTO endpoint_services (endpoint_id, name, status, down_reports, reported_at)
+         SELECT DISTINCT ON (t.name) $1, t.name, t.status, (t.status = 2)::int, now()
+         FROM unnest($2::text[], $3::smallint[]) AS t(name, status)
+         WHERE t.name = ANY (SELECT unnest(names) FROM watched)
+         ON CONFLICT (endpoint_id, name) DO UPDATE SET status = excluded.status,
+             down_reports = CASE WHEN excluded.status = 2
+                                 THEN endpoint_services.down_reports + 1 ELSE 0 END,
+             reported_at = excluded.reported_at",
+    )
+    .bind(endpoint_id)
+    .bind(names)
+    .bind(statuses)
     .execute(pool)
     .await?;
     Ok(())
