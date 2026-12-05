@@ -10,6 +10,15 @@ rustyrmm operator email <username> <email>   # your own address, or anyone's as 
 rustyrmm operator list                       # Admins only; includes each email
 ```
 
+## Endpoints
+
+```sh
+rustyrmm endpoint list [--env <env>] [--search <text>] [--online | --offline] [--os <family>] [--tag <tag>]   # filters combine (AND)
+rustyrmm endpoint tag <endpoint> add|rm <tag>    # prints the Endpoint's Tags; `endpoint show` lists them too
+```
+
+`--search` matches hostnames containing the text (any case); `--os` is the OS family (linux, windows, macos).
+
 ## Update Installs
 
 Linux Endpoints (apt, dnf) only; macOS Endpoints are refused. `--reboot never|if-required|always` sets the reboot policy (default never).

@@ -203,6 +203,10 @@ impl Sessions {
         }
     }
 
+    pub fn online_ids(&self) -> Vec<Uuid> {
+        self.live.lock().unwrap().keys().copied().collect()
+    }
+
     pub fn is_online(&self, endpoint_id: Uuid) -> bool {
         self.live.lock().unwrap().contains_key(&endpoint_id)
     }
