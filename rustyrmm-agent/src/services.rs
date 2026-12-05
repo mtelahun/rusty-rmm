@@ -1,9 +1,13 @@
 //! The state of the Environment's watched services, for each Sample.
 
+#[cfg(any(target_os = "linux", test))]
 use std::future::Future;
 
-use rustyrmm_proto::common::v1::{ServiceState, ServiceStatus};
+use rustyrmm_proto::common::v1::ServiceState;
+#[cfg(any(target_os = "linux", test))]
+use rustyrmm_proto::common::v1::ServiceStatus;
 
+#[cfg(any(target_os = "linux", test))]
 use crate::update_install::{parse_unit, Unit};
 
 /// The state of each watched service. A name that fails validation is never run, and one whose
@@ -23,6 +27,7 @@ pub async fn states(_names: &[String]) -> Vec<ServiceState> {
     Vec::new()
 }
 
+#[cfg(any(target_os = "linux", test))]
 /// `states`, with `run` standing in for running systemctl: (exit code, stdout), or None.
 async fn states_with<F, Fut>(names: &[String], run: F) -> Vec<ServiceState>
 where
