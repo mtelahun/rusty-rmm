@@ -701,10 +701,11 @@ pub(crate) mod tests {
             detail: None,
         };
         let url = "https://rmm.example.com";
-        let (subject, body) = email::digest("lab", url, &[change.clone()]);
+        let (subject, body) = email::digest("lab", url, std::slice::from_ref(&change));
         for f in [Format::Slack, Format::Teams] {
             let v: serde_json::Value =
-                serde_json::from_str(&payload(f, "lab", url, &[change.clone()])).unwrap();
+                serde_json::from_str(&payload(f, "lab", url, std::slice::from_ref(&change)))
+                    .unwrap();
             assert_eq!(v, json!({ "text": format!("{subject}\n\n{body}") }));
         }
         let v: serde_json::Value =

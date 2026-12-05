@@ -8260,7 +8260,7 @@ mod tests {
         assert_eq!(e.code(), tonic::Code::NotFound);
 
         let audit: Vec<(String, String, String, String)> = sqlx::query_as(
-            "SELECT action, target_name, detail, actor FROM audit_log WHERE action LIKE '%_webhook' ORDER BY action",
+            "SELECT action, target_name, detail::text, actor FROM audit_log WHERE action LIKE '%_webhook' ORDER BY action",
         )
         .fetch_all(&pool)
         .await
