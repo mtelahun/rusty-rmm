@@ -77,6 +77,14 @@ export function thresholdMinutes(text: string): number | undefined {
 
 export const THRESHOLD_ERROR = "The offline threshold must be a whole number of minutes from 5 to 43200.";
 
+// A resource Alert threshold: whole percent from 50 to 99, or 0 for off; undefined when the text isn't one.
+export function thresholdPercent(text: string): number | undefined {
+  const n = Number(text);
+  return /^\d+$/.test(text.trim()) && (n === 0 || (n >= 50 && n <= 99)) ? n : undefined;
+}
+
+export const PERCENT_ERROR = "CPU, memory and disk thresholds must be whole percents from 50 to 99, or 0 for off.";
+
 // Whole days from 1 to 3650 (the Update policy thresholds' range), or undefined when the text isn't one.
 export function policyDays(text: string): number | undefined {
   const n = Number(text);

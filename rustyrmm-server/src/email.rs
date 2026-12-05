@@ -6,6 +6,7 @@ use chrono::{DateTime, Utc};
 use lettre::message::{header::ContentType, Mailbox};
 use lettre::transport::smtp::authentication::Credentials;
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
+use rustyrmm_proto::operator::v1::NotificationKind;
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -91,22 +92,42 @@ impl SmtpArgs {
 pub struct Change {
     pub endpoint_id: Uuid,
     pub hostname: String,
-    /// When the Update Install finished, for the reboot changes.
+    /// What changed.
+    pub kind: NotificationKind,
+    /// When the Endpoint was last seen; when the Update Install finished, for the reboot kinds;
+    /// when the Alert opened or resolved, for the resource kinds.
     pub last_seen_at: DateTime<Utc>,
     /// Some for "back online".
     pub offline_seconds: Option<i64>,
-    /// Some(true) for "went behind", Some(false) for "no longer behind"; None for offline changes.
-    pub behind: Option<bool>,
-    /// Some for the reboot kinds.
-    pub reboot: Option<Reboot>,
+    /// What was measured, for the resource kinds.
+    pub detail: Option<String>,
 }
 
-#[derive(Clone, Copy)]
-pub enum Reboot {
-    NotBack,
-    Back,
-    BackWithoutRebooting,
-}
+/// Every kind in digest order, with its title (capitalised in the body).
+const KINDS: [(NotificationKind, &str); 13] = [
+    (NotificationKind::WentOffline, "went offline"),
+    (NotificationKind::BackOnline, "back online"),
+    (NotificationKind::WentBehind, "went behind"),
+    (NotificationKind::NoLongerBehind, "no longer behind"),
+    (
+        NotificationKind::NotBackAfterReboot,
+        "not back after reboot",
+    ),
+    (NotificationKind::BackAfterReboot, "back after reboot"),
+    (
+        NotificationKind::BackWithoutRebooting,
+        "back without rebooting",
+    ),
+    (NotificationKind::HighCpu, "high CPU"),
+    (NotificationKind::CpuBackToNormal, "CPU back to normal"),
+    (NotificationKind::HighMemory, "high memory"),
+    (
+        NotificationKind::MemoryBackToNormal,
+        "memory back to normal",
+    ),
+    (NotificationKind::DiskAlmostFull, "disk almost full"),
+    (NotificationKind::DiskBackToNormal, "disk back to normal"),
+];
 
 /// Replaces control characters (CR and LF included) so a name cannot add lines or headers.
 fn clean(s: &str) -> String {
@@ -119,37 +140,23 @@ fn endpoints(n: usize) -> String {
     format!("{n} Endpoint{}", if n == 1 { "" } else { "s" })
 }
 
+fn capitalise(s: &str) -> String {
+    let mut c = s.chars();
+    c.next()
+        .map(|f| f.to_uppercase().chain(c).collect())
+        .unwrap_or_default()
+}
+
 /// The (subject, plain-text body) of one Operator's digest for one Environment.
 pub fn digest(environment: &str, public_url: &str, changes: &[Change]) -> (String, String) {
     let environment = clean(environment);
-    let mut lists: [Vec<&Change>; 7] = Default::default();
-    for c in changes {
-        let i = match (c.reboot, c.behind, c.offline_seconds) {
-            (Some(Reboot::NotBack), _, _) => 4,
-            (Some(Reboot::Back), _, _) => 5,
-            (Some(Reboot::BackWithoutRebooting), _, _) => 6,
-            (None, Some(true), _) => 2,
-            (None, Some(false), _) => 3,
-            (None, None, None) => 0,
-            (None, None, Some(_)) => 1,
-        };
-        lists[i].push(c);
-    }
-    let titles = [
-        "went offline",
-        "back online",
-        "went behind",
-        "no longer behind",
-        "not back after reboot",
-        "back after reboot",
-        "back without rebooting",
-    ];
-    let mut parts = lists
+    let lists: Vec<(&str, Vec<&Change>)> = KINDS
         .iter()
-        .zip(titles)
-        .filter(|(l, _)| !l.is_empty())
-        .map(|(l, t)| (l.len(), t));
-    let (n, t) = parts.next().unwrap_or((0, titles[0]));
+        .map(|&(kind, title)| (title, changes.iter().filter(|c| c.kind == kind).collect()))
+        .filter(|(_, l): &(_, Vec<_>)| !l.is_empty())
+        .collect();
+    let mut parts = lists.iter().map(|(t, l)| (l.len(), *t));
+    let (n, t) = parts.next().unwrap_or((0, KINDS[0].1));
     let rest: Vec<String> = parts.map(|(n, t)| format!("{n} {t}")).collect();
     let subject = if rest.is_empty() {
         format!("{} in {environment} {t}", endpoints(n))
@@ -158,28 +165,21 @@ pub fn digest(environment: &str, public_url: &str, changes: &[Change]) -> (Strin
     };
     let base = public_url.trim_end_matches('/');
     let mut body = String::new();
-    for (title, list) in [
-        "Went offline",
-        "Back online",
-        "Went behind",
-        "No longer behind",
-        "Not back after reboot",
-        "Back after reboot",
-        "Back without rebooting",
-    ]
-    .into_iter()
-    .zip(lists)
-    {
-        if list.is_empty() {
-            continue;
-        }
-        body.push_str(&format!("{title}:\n"));
+    for (title, list) in lists {
+        body.push_str(&format!("{}:\n", capitalise(title)));
         for c in list {
             let seen = c.last_seen_at.format("%Y-%m-%d %H:%M UTC");
-            let detail = match (c.reboot, c.offline_seconds) {
-                (Some(_), _) => format!("after the Update Install finished {seen}"),
-                (None, Some(s)) => format!("was offline {} min since {seen}", s / 60),
-                (None, None) => format!("last seen {seen}"),
+            let detail = match (c.kind, c.offline_seconds, &c.detail) {
+                (_, _, Some(d)) => format!("{} at {seen}", clean(d)),
+                (
+                    NotificationKind::NotBackAfterReboot
+                    | NotificationKind::BackAfterReboot
+                    | NotificationKind::BackWithoutRebooting,
+                    _,
+                    _,
+                ) => format!("after the Update Install finished {seen}"),
+                (_, Some(s), _) => format!("was offline {} min since {seen}", s / 60),
+                _ => format!("last seen {seen}"),
             };
             body.push_str(&format!(
                 "- {} ({detail}) {base}/#/endpoints/{}\n",
@@ -327,10 +327,21 @@ mod tests {
         Change {
             endpoint_id: Uuid::nil(),
             hostname: hostname.into(),
+            kind: if offline_seconds.is_some() {
+                NotificationKind::BackOnline
+            } else {
+                NotificationKind::WentOffline
+            },
             last_seen_at: Utc::now(),
             offline_seconds,
-            behind: None,
-            reboot: None,
+            detail: None,
+        }
+    }
+
+    fn of(hostname: &str, kind: NotificationKind) -> Change {
+        Change {
+            kind,
+            ..change(hostname, None)
         }
     }
 
@@ -345,9 +356,15 @@ mod tests {
 
     #[test]
     fn behind_changes_are_named_in_subject_and_body() {
-        let behind = |h, b| Change {
-            behind: Some(b),
-            ..change(h, None)
+        let behind = |h, b| {
+            of(
+                h,
+                if b {
+                    NotificationKind::WentBehind
+                } else {
+                    NotificationKind::NoLongerBehind
+                },
+            )
         };
         let url = "https://rmm.example.com";
         let (subject, body) = digest("lab", url, &[behind("a", true), behind("b", true)]);
@@ -367,12 +384,13 @@ mod tests {
 
     #[test]
     fn not_back_after_reboot_changes_name_the_update_install() {
-        let not_back = |h, r| Change {
-            reboot: Some(r),
-            ..change(h, None)
-        };
+        let not_back = of;
         let url = "https://rmm.example.com";
-        let (subject, body) = digest("lab", url, &[not_back("a", Reboot::NotBack)]);
+        let (subject, body) = digest(
+            "lab",
+            url,
+            &[not_back("a", NotificationKind::NotBackAfterReboot)],
+        );
         assert_eq!(subject, "1 Endpoint in lab not back after reboot");
         assert!(body.starts_with("Not back after reboot:\n- a (after the Update Install finished "));
         let (subject, body) = digest(
@@ -380,9 +398,9 @@ mod tests {
             url,
             &[
                 change("c", None),
-                not_back("a", Reboot::NotBack),
-                not_back("b", Reboot::Back),
-                not_back("d", Reboot::BackWithoutRebooting),
+                not_back("a", NotificationKind::NotBackAfterReboot),
+                not_back("b", NotificationKind::BackAfterReboot),
+                not_back("d", NotificationKind::BackWithoutRebooting),
             ],
         );
         assert_eq!(
@@ -390,11 +408,44 @@ mod tests {
             "lab: 1 Endpoint went offline, 1 not back after reboot, 1 back after reboot, 1 back without rebooting"
         );
         assert!(body.contains("Back after reboot:\n- b (after the Update Install finished "));
-        let (subject, body) = digest("lab", url, &[not_back("a", Reboot::BackWithoutRebooting)]);
+        let (subject, body) = digest(
+            "lab",
+            url,
+            &[not_back("a", NotificationKind::BackWithoutRebooting)],
+        );
         assert_eq!(subject, "1 Endpoint in lab back without rebooting");
         assert!(
             body.starts_with("Back without rebooting:\n- a (after the Update Install finished ")
         );
+    }
+
+    #[test]
+    fn resource_changes_show_their_detail() {
+        let resource = |h, kind, d: &str| Change {
+            detail: Some(d.into()),
+            ..of(h, kind)
+        };
+        let url = "https://rmm.example.com";
+        let (subject, body) = digest(
+            "lab",
+            url,
+            &[
+                resource("a", NotificationKind::HighCpu, "CPU averaged 97%"),
+                resource("b", NotificationKind::DiskAlmostFull, "/var\nis 95% full"),
+                resource(
+                    "c",
+                    NotificationKind::MemoryBackToNormal,
+                    "memory averaged 40%",
+                ),
+            ],
+        );
+        assert_eq!(
+            subject,
+            "lab: 1 Endpoint high CPU, 1 memory back to normal, 1 disk almost full"
+        );
+        assert!(body.starts_with("High CPU:\n- a (CPU averaged 97% at "));
+        assert!(body.contains("Disk almost full:\n- b (/var is 95% full at "));
+        assert!(body.contains("Memory back to normal:\n- c (memory averaged 40% at "));
     }
 
     #[test]

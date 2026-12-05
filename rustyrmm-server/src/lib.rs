@@ -14,6 +14,7 @@ pub mod jobs;
 pub mod operator_service;
 pub mod operators;
 pub mod pairing;
+pub mod resource_alerts;
 pub mod sessions;
 pub mod update_installs;
 pub mod update_policy_runs;
