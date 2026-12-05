@@ -474,7 +474,7 @@ mod tests {
         let j: Value = serde_json::from_str(&render_alerts(&[a.clone()], 100, true)).unwrap();
         assert_eq!(j[0]["state"], "resolved");
         let j: Value = serde_json::from_str(&alert_details(&a, 100, true)).unwrap();
-        assert_eq!(j["last action"], "on it");
+        assert_eq!(j["last_action"], "on it");
     }
 
     #[test]
