@@ -24,6 +24,7 @@ pub struct NewCommand {
     pub interpreter: Interpreter,
     pub script: String,
     pub timeout_seconds: u32,
+    pub batch_id: Option<Uuid>,
 }
 
 /// Records the Command and sends it to the Endpoint's live Session. Commands are never queued:
@@ -38,8 +39,8 @@ pub async fn dispatch(
     // Stored before sending so a fast result always finds its row.
     sqlx::query(
         "INSERT INTO commands (id, endpoint_id, endpoint_hostname, operator_username,
-                               interpreter, script, timeout_seconds, status)
-         SELECT $1, id, hostname, $2, $3, $4, $5, $6 FROM endpoints WHERE id = $7",
+                               interpreter, script, timeout_seconds, status, batch_id)
+         SELECT $1, id, hostname, $2, $3, $4, $5, $6, $8 FROM endpoints WHERE id = $7",
     )
     .bind(id)
     .bind(&cmd.operator_username)
@@ -48,6 +49,7 @@ pub async fn dispatch(
     .bind(i32::try_from(cmd.timeout_seconds).unwrap_or(i32::MAX))
     .bind(CommandStatus::Dispatched as i16)
     .bind(cmd.endpoint_id)
+    .bind(cmd.batch_id)
     .execute(pool)
     .await?;
 

@@ -98,6 +98,10 @@ service OperatorService {
 
   // UNAVAILABLE when the Endpoint is Offline; Commands are never queued.
   rpc RunCommand(RunCommandRequest) returns (RunCommandResponse);
+  // One Command per Online Endpoint of the Environment (or of the listed Endpoints). Offline and
+  // Revoked Endpoints are skipped, never queued. INVALID_ARGUMENT or PERMISSION_DENIED for an
+  // endpoint_ids entry that is not in the Environment: nothing runs.
+  rpc RunCommandBatch(RunCommandBatchRequest) returns (RunCommandBatchResponse);
   rpc GetCommand(GetCommandRequest) returns (CommandRecord);
   rpc ListCommands(ListCommandsRequest) returns (ListCommandsResponse);
 
@@ -707,6 +711,33 @@ message RunCommandResponse {
   string command_id = 1;
 }
 
+message RunCommandBatchRequest {
+  string environment_id = 1;
+  // Empty means every Endpoint of the Environment.
+  repeated string endpoint_ids = 2;
+  rustyrmm.common.v1.Interpreter interpreter = 3;
+  string script = 4;
+  uint32 timeout_seconds = 5;
+}
+
+message BatchCommand {
+  string command_id = 1;
+  string endpoint_id = 2;
+  string endpoint_hostname = 3;
+}
+
+message RunCommandBatchResponse {
+  string batch_id = 1;
+  repeated BatchCommand commands = 2;
+  repeated SkippedBatchEndpoint skipped = 3;
+}
+
+message SkippedBatchEndpoint {
+  string endpoint_id = 1;
+  string endpoint_hostname = 2;
+  string reason = 3;
+}
+
 enum CommandStatus {
   COMMAND_STATUS_UNSPECIFIED = 0;
   // Sent to the Agent; no result yet.
@@ -728,6 +759,8 @@ message CommandRecord {
   CommandStatus status = 8;
   google.protobuf.Timestamp created_at = 9;
   optional rustyrmm.common.v1.CommandResult result = 10;
+  // Empty unless the Command was started by RunCommandBatch.
+  string batch_id = 11;
 }
 
 message GetCommandRequest {
@@ -738,6 +771,7 @@ message ListCommandsRequest {
   optional string endpoint_id = 1;
   uint32 page_size = 2;
   string page_token = 3;
+  optional string batch_id = 4;
 }
 
 message ListCommandsResponse {
