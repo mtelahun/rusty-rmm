@@ -1,6 +1,10 @@
 //! Tables for people, the same rows as JSON for scripts (`--json`).
 
-use rustyrmm_proto::operator::v1::ListPendingUpdatesResponse;
+use std::collections::HashMap;
+
+use rustyrmm_proto::operator::v1::{
+    Alert, ListInstalledSoftwareResponse, ListPendingUpdatesResponse, Notification,
+};
 use serde_json::{Map, Value};
 
 pub struct Table {
@@ -148,6 +152,159 @@ pub fn render_updates(r: &ListPendingUpdatesResponse, json: bool) -> String {
     format!("{refreshed}\n{}", t.render(false))
 }
 
+/// An enum's proto name as lowercase words, e.g. `ALERT_KIND_HIGH_CPU` -> "high cpu".
+fn enum_text(name: &str, prefix: &str) -> String {
+    name.trim_start_matches(prefix)
+        .to_lowercase()
+        .replace('_', " ")
+}
+
+/// `resolved`, else `snoozed` while the snooze lies in the future, else `open`.
+pub fn alert_state(a: &Alert, now: i64) -> &'static str {
+    if a.resolved_at.is_some() {
+        "resolved"
+    } else if a.snoozed_until.as_ref().is_some_and(|t| t.seconds > now) {
+        "snoozed"
+    } else {
+        "open"
+    }
+}
+
+pub fn render_alerts(alerts: &[Alert], now: i64, json: bool) -> String {
+    let mut t = Table::new(&[
+        "id",
+        "severity",
+        "kind",
+        "hostname",
+        "environment",
+        "message",
+        "opened",
+        "state",
+    ]);
+    for a in alerts {
+        t.row(vec![
+            a.id.clone(),
+            enum_text(a.severity().as_str_name(), "ALERT_SEVERITY_"),
+            enum_text(a.kind().as_str_name(), "ALERT_KIND_"),
+            safe(&a.hostname),
+            safe(&a.environment_name),
+            safe(&a.message),
+            time(a.opened_at.as_ref()),
+            alert_state(a, now).into(),
+        ]);
+    }
+    t.render(json)
+}
+
+/// One Alert as details, for the commands that change it.
+pub fn alert_details(a: &Alert, now: i64, json: bool) -> String {
+    let mut fields = vec![
+        ("id", a.id.clone()),
+        (
+            "severity",
+            enum_text(a.severity().as_str_name(), "ALERT_SEVERITY_"),
+        ),
+        ("kind", enum_text(a.kind().as_str_name(), "ALERT_KIND_")),
+        ("hostname", safe(&a.hostname)),
+        ("environment", safe(&a.environment_name)),
+        ("message", safe(&a.message)),
+        ("opened", time(a.opened_at.as_ref())),
+        ("state", alert_state(a, now).into()),
+    ];
+    if a.snoozed_until.is_some() {
+        fields.push(("snoozed until", time(a.snoozed_until.as_ref())));
+    }
+    if let Some(action) = &a.last_action {
+        fields.push(("last action", safe(action)));
+    }
+    details(&fields, json)
+}
+
+/// Unread first (stable, so the Server's order holds within each group); `unread_only` drops the
+/// read ones. `environments` maps an Environment id to its name.
+pub fn render_notifications(
+    notifications: &[Notification],
+    environments: &HashMap<String, String>,
+    unread_only: bool,
+    json: bool,
+) -> String {
+    let mut shown: Vec<&Notification> = notifications
+        .iter()
+        .filter(|n| !unread_only || n.read_at.is_none())
+        .collect();
+    shown.sort_by_key(|n| n.read_at.is_some());
+    let mut t = Table::new(&[
+        "id",
+        "kind",
+        "hostname",
+        "environment",
+        "time",
+        "read",
+        "detail",
+    ]);
+    for n in shown {
+        t.row(vec![
+            n.id.clone(),
+            enum_text(n.kind().as_str_name(), "NOTIFICATION_KIND_"),
+            safe(&n.hostname),
+            safe(
+                environments
+                    .get(&n.environment_id)
+                    .unwrap_or(&n.environment_id),
+            ),
+            time(n.created_at.as_ref()),
+            if n.read_at.is_some() {
+                "read"
+            } else {
+                "unread"
+            }
+            .into(),
+            safe(&n.detail),
+        ]);
+    }
+    t.render(json)
+}
+
+/// The installed software whose name contains `name` (any case); a never-reported list says so.
+pub fn render_software(
+    r: &ListInstalledSoftwareResponse,
+    name: Option<&str>,
+    json: bool,
+) -> String {
+    let needle = name.map(str::to_lowercase);
+    let dash = |s: Option<&String>| s.map_or("-".into(), |s| safe(s));
+    let mut t = Table::new(&["name", "version", "publisher", "architecture"]);
+    for i in r.items.iter().filter(|i| {
+        needle
+            .as_ref()
+            .is_none_or(|n| i.name.to_lowercase().contains(n))
+    }) {
+        t.row(vec![
+            safe(&i.name),
+            safe(&i.version),
+            dash(i.publisher.as_ref()),
+            dash(i.architecture.as_ref()),
+        ]);
+    }
+    let reported = r.reported_at.as_ref();
+    if json {
+        let items: Value = serde_json::from_str(&t.render(true)).expect("rendered JSON parses");
+        let reported_at = reported.map(|_| time(reported));
+        return serde_json::to_string_pretty(&serde_json::json!({
+            "reported_at": reported_at,
+            "items": items,
+        }))
+        .expect("strings serialize");
+    }
+    if reported.is_none() {
+        return "The Agent has never reported a software list.".into();
+    }
+    format!(
+        "Software list reported {}\n{}",
+        time(reported),
+        t.render(false)
+    )
+}
 /// "YYYY-MM-DD" (the end of that day, UTC) or an RFC 3339 time.
 pub fn parse_until(s: &str) -> anyhow::Result<chrono::DateTime<chrono::Utc>> {
     if let Ok(d) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
@@ -177,6 +334,8 @@ pub fn parse_duration(s: &str) -> anyhow::Result<chrono::Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustyrmm_proto::common::v1::SoftwareItem;
+    use rustyrmm_proto::operator::v1::{AlertKind, AlertSeverity, NotificationKind};
 
     #[test]
     fn until_is_a_day_or_a_time() {
@@ -278,6 +437,106 @@ mod tests {
             "Update lists unknown\nNo pending Updates"
         );
         assert_eq!(render_updates(&r, true), "[]");
+    }
+
+    fn ts(seconds: i64) -> Option<prost_types::Timestamp> {
+        Some(prost_types::Timestamp { seconds, nanos: 0 })
+    }
+
+    #[test]
+    fn alert_states_and_rendering() {
+        let mut a = Alert {
+            id: "a1".into(),
+            hostname: "web1".into(),
+            environment_name: "Home".into(),
+            message: "Offline".into(),
+            severity: AlertSeverity::Warning as i32,
+            kind: AlertKind::HighCpu as i32,
+            opened_at: ts(1_767_225_600),
+            ..Default::default()
+        };
+        assert_eq!(alert_state(&a, 100), "open");
+        a.snoozed_until = ts(200);
+        assert_eq!(alert_state(&a, 100), "snoozed");
+        assert_eq!(alert_state(&a, 300), "open");
+        a.resolved_at = ts(50);
+        assert_eq!(alert_state(&a, 100), "resolved");
+        a.last_action = Some("on it".into());
+        let d = alert_details(&a, 100, false);
+        assert!(d.contains("state          resolved"));
+        assert!(d.contains("snoozed until"));
+        assert!(d.contains("last action    on it"));
+        assert_eq!(
+            render_alerts(std::slice::from_ref(&a), 100, false),
+            "id  severity  kind      hostname  environment  message  opened                state\n\
+             a1  warning   high cpu  web1      Home         Offline  2026-01-01 00:00:00Z  resolved"
+        );
+        let j: Value = serde_json::from_str(&render_alerts(&[a.clone()], 100, true)).unwrap();
+        assert_eq!(j[0]["state"], "resolved");
+        let j: Value = serde_json::from_str(&alert_details(&a, 100, true)).unwrap();
+        assert_eq!(j["last action"], "on it");
+    }
+
+    #[test]
+    fn notifications_unread_first() {
+        let n = |id: &str, read: bool| Notification {
+            id: id.into(),
+            environment_id: "e1".into(),
+            kind: NotificationKind::HighCpu as i32,
+            created_at: ts(0),
+            read_at: if read { ts(1) } else { None },
+            ..Default::default()
+        };
+        let all = [n("r1", true), n("u1", false), n("r2", true), n("u2", false)];
+        let names = HashMap::from([("e1".to_string(), "Home".to_string())]);
+        let ids = |s: String| -> Vec<String> {
+            let j: Value = serde_json::from_str(&s).unwrap();
+            j.as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["id"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        assert_eq!(
+            ids(render_notifications(&all, &names, false, true)),
+            ["u1", "u2", "r1", "r2"]
+        );
+        assert_eq!(
+            ids(render_notifications(&all, &names, true, true)),
+            ["u1", "u2"]
+        );
+        let t = render_notifications(&all[..1], &HashMap::new(), false, false);
+        assert!(t.contains("e1") && t.contains("high cpu") && t.contains("read"));
+        let t = render_notifications(&all[..1], &names, false, false);
+        assert!(t.contains("Home"));
+    }
+
+    #[test]
+    fn software_filter_and_never_reported() {
+        let item = |name: &str, publisher: Option<&str>| SoftwareItem {
+            name: name.into(),
+            version: "1".into(),
+            publisher: publisher.map(Into::into),
+            architecture: None,
+        };
+        let mut r = ListInstalledSoftwareResponse {
+            reported_at: ts(1_767_225_600),
+            items: vec![item("firefox", Some("Mozilla")), item("vim", None)],
+        };
+        let t = render_software(&r, Some("Fire"), false);
+        assert!(t.starts_with("Software list reported 2026-01-01 00:00:00Z\nname"));
+        assert!(t.contains("firefox  1        Mozilla    -") && !t.contains("vim"));
+        assert!(render_software(&r, None, false).contains("vim"));
+        let j: Value = serde_json::from_str(&render_software(&r, Some("FIRE"), true)).unwrap();
+        assert_eq!(j["items"].as_array().unwrap().len(), 1);
+        assert_eq!(j["items"][0]["publisher"], "Mozilla");
+        r.reported_at = None;
+        assert_eq!(
+            render_software(&r, None, false),
+            "The Agent has never reported a software list."
+        );
+        let j: Value = serde_json::from_str(&render_software(&r, None, true)).unwrap();
+        assert!(j["reported_at"].is_null());
     }
 
     #[test]
