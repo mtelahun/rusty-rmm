@@ -41,6 +41,9 @@ service OperatorService {
 
   rpc CreateEnvironment(CreateEnvironmentRequest) returns (Environment);
   rpc UpdateEnvironment(UpdateEnvironmentRequest) returns (Environment);
+  // Admin only. NOT_FOUND for an unknown id; INVALID_ARGUMENT unless confirm_name equals the
+  // Environment's name exactly; FAILED_PRECONDITION while it has any Endpoint, revoked or not.
+  rpc DeleteEnvironment(DeleteEnvironmentRequest) returns (DeleteEnvironmentResponse);
   rpc ListEnvironments(ListEnvironmentsRequest) returns (ListEnvironmentsResponse);
 
   rpc CreatePairingToken(CreatePairingTokenRequest) returns (CreatePairingTokenResponse);
@@ -325,6 +328,13 @@ message UpdateEnvironmentRequest {
   string owner = 2;
 }
 
+message DeleteEnvironmentRequest {
+  string id = 1;
+  string confirm_name = 2;
+}
+
+message DeleteEnvironmentResponse {}
+
 message ListEnvironmentsRequest {
   uint32 page_size = 1;
   string page_token = 2;
@@ -516,6 +526,8 @@ message Notification {
   optional google.protobuf.Timestamp read_at = 8;
   // The resource kinds: what was measured, e.g. "/var is 95% full"; empty otherwise.
   string detail = 9;
+  // The Environment's name when the Notification was raised; it survives the Environment.
+  string environment_name = 10;
 }
 
 message ListNotificationsRequest {

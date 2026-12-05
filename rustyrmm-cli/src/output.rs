@@ -1,7 +1,4 @@
 //! Tables for people, the same rows as JSON for scripts (`--json`).
-
-use std::collections::HashMap;
-
 use rustyrmm_proto::operator::v1::{
     Alert, ListInstalledSoftwareResponse, ListPendingUpdatesResponse, Notification,
 };
@@ -221,10 +218,9 @@ pub fn alert_details(a: &Alert, now: i64, json: bool) -> String {
 }
 
 /// Unread first (stable, so the Server's order holds within each group); `unread_only` drops the
-/// read ones. `environments` maps an Environment id to its name.
+/// read ones.
 pub fn render_notifications(
     notifications: &[Notification],
-    environments: &HashMap<String, String>,
     unread_only: bool,
     json: bool,
 ) -> String {
@@ -247,11 +243,7 @@ pub fn render_notifications(
             n.id.clone(),
             enum_text(n.kind().as_str_name(), "NOTIFICATION_KIND_"),
             safe(&n.hostname),
-            safe(
-                environments
-                    .get(&n.environment_id)
-                    .unwrap_or(&n.environment_id),
-            ),
+            safe(&n.environment_name),
             time(n.created_at.as_ref()),
             if n.read_at.is_some() {
                 "read"
@@ -482,13 +474,13 @@ mod tests {
         let n = |id: &str, read: bool| Notification {
             id: id.into(),
             environment_id: "e1".into(),
+            environment_name: "Home".into(),
             kind: NotificationKind::HighCpu as i32,
             created_at: ts(0),
             read_at: if read { ts(1) } else { None },
             ..Default::default()
         };
         let all = [n("r1", true), n("u1", false), n("r2", true), n("u2", false)];
-        let names = HashMap::from([("e1".to_string(), "Home".to_string())]);
         let ids = |s: String| -> Vec<String> {
             let j: Value = serde_json::from_str(&s).unwrap();
             j.as_array()
@@ -498,17 +490,12 @@ mod tests {
                 .collect()
         };
         assert_eq!(
-            ids(render_notifications(&all, &names, false, true)),
+            ids(render_notifications(&all, false, true)),
             ["u1", "u2", "r1", "r2"]
         );
-        assert_eq!(
-            ids(render_notifications(&all, &names, true, true)),
-            ["u1", "u2"]
-        );
-        let t = render_notifications(&all[..1], &HashMap::new(), false, false);
-        assert!(t.contains("e1") && t.contains("high cpu") && t.contains("read"));
-        let t = render_notifications(&all[..1], &names, false, false);
-        assert!(t.contains("Home"));
+        assert_eq!(ids(render_notifications(&all, true, true)), ["u1", "u2"]);
+        let t = render_notifications(&all[..1], false, false);
+        assert!(t.contains("Home") && t.contains("high cpu") && t.contains("read"));
     }
 
     #[test]
