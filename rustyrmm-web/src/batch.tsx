@@ -245,7 +245,7 @@ export function RunOnEnvironment({ environment, failed }: { environment: Environ
             chosenMode && (
               <div class="stack">
                 {endpoints.map((e) => (
-                  <label key={e.id}>
+                  <label key={e.id} class="check">
                     <input
                       type="checkbox"
                       checked={chosen.has(e.id)}
