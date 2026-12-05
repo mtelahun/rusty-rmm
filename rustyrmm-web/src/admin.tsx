@@ -217,7 +217,7 @@ function UpdatePolicySettings({ environment, failed }: { environment: Environmen
           <input inputMode="numeric" value={days.behindDays} onInput={(e) => { edit("behindDays", e.currentTarget.value); }} />
         </label>
         <label>
-          Update windows a security Update may stay pending (stored only, not yet used)
+          Missed Update windows in a row that make an Endpoint Behind
           <input inputMode="numeric" value={days.behindWindows} onInput={(e) => { edit("behindWindows", e.currentTarget.value); }} />
         </label>
         <label>

@@ -1571,6 +1571,7 @@ fn compliance_reasons(c: &Compliance) -> String {
         .iter()
         .filter_map(|r| match BehindReason::try_from(*r) {
             Ok(BehindReason::PendingSecurityTooLong) => Some("pending security too long"),
+            Ok(BehindReason::ScheduledPatching) => Some("scheduled patching"),
             Ok(BehindReason::ListStale) => Some("list stale"),
             _ => None,
         })
@@ -1847,6 +1848,7 @@ mod tests {
                 state: ComplianceState::Behind as i32,
                 reasons: vec![
                     BehindReason::PendingSecurityTooLong as i32,
+                    BehindReason::ScheduledPatching as i32,
                     BehindReason::ListStale as i32,
                 ],
                 held_count: 2,
@@ -1865,7 +1867,7 @@ mod tests {
         assert_eq!(get("compliance"), Some("Behind"));
         assert_eq!(
             get("compliance reasons"),
-            Some("pending security too long, list stale")
+            Some("pending security too long, scheduled patching, list stale")
         );
         assert!(get("behind since").is_some());
         assert_eq!(get("held updates"), Some("2"));
