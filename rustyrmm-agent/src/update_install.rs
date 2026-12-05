@@ -175,7 +175,7 @@ pub trait Host: Send + Sync + 'static {
     fn boot_time(&self) -> u64 {
         0
     }
-    /// Runs `shutdown -r +1`. Only Linux can reboot; elsewhere the decision is never rebooting.
+    /// Schedules a reboot a minute from now (`shutdown -r +1`, `shutdown /r /t 60`).
     fn reboot(&self) -> impl Future<Output = anyhow::Result<()>> + Send {
         async { anyhow::bail!("rebooting is not supported here") }
     }
@@ -426,7 +426,7 @@ impl<H: Host> Installer<H> {
             RebootRequired::Unknown
         };
         o.reboot_required = signal as i32;
-        let mut decision = decide(kind, record.manager, record.reboot_policy, signal);
+        let mut decision = decide(kind, record.reboot_policy, signal);
         if decision == RebootDecision::Rebooting {
             // Without a boot time a reboot could not be told from a pending one: don't.
             match self.host.boot_time() {
@@ -633,21 +633,12 @@ fn message(m: agent_message::Message) -> AgentMessage {
     AgentMessage { message: Some(m) }
 }
 
-/// What to do about rebooting after an outcome: only a Finished one can reboot. Windows
-/// Agents can't reboot yet, so they report unknown rather than a false "not needed".
-fn decide(
-    kind: UpdateInstallOutcomeKind,
-    manager: Manager,
-    policy: i32,
-    signal: RebootRequired,
-) -> RebootDecision {
+/// What to do about rebooting after an outcome: only a Finished one can reboot.
+fn decide(kind: UpdateInstallOutcomeKind, policy: i32, signal: RebootRequired) -> RebootDecision {
     if kind != UpdateInstallOutcomeKind::Finished {
         return RebootDecision::Unspecified;
     }
     match RebootPolicy::try_from(policy) {
-        Ok(RebootPolicy::Always | RebootPolicy::IfRequired) if manager == Manager::Windows => {
-            RebootDecision::Unknown
-        }
         Ok(RebootPolicy::Always) => RebootDecision::Rebooting,
         Ok(RebootPolicy::IfRequired) => match signal {
             RebootRequired::Yes => RebootDecision::Rebooting,
@@ -1425,6 +1416,60 @@ mod tests {
         async fn check(&self) -> UpdateStatus {
             self.0.check().await
         }
+        async fn reboot_required(&self, r: &Record, dir: &Path) -> RebootRequired {
+            crate::update_install_windows::read_reboot(r, dir)
+        }
+        fn boot_time(&self) -> u64 {
+            self.0.boot_time()
+        }
+        async fn reboot(&self) -> anyhow::Result<()> {
+            self.0.reboot().await
+        }
+    }
+
+    #[tokio::test]
+    async fn windows_reboots_by_policy_and_the_result_file() {
+        use std::sync::atomic::Ordering::SeqCst;
+        for (policy, file_says, want, shuts_down) in [
+            (
+                RebootPolicy::IfRequired,
+                "true",
+                RebootDecision::Rebooting,
+                1,
+            ),
+            (
+                RebootPolicy::IfRequired,
+                "false",
+                RebootDecision::NotNeeded,
+                0,
+            ),
+            (RebootPolicy::IfRequired, "null", RebootDecision::Unknown, 0),
+            (RebootPolicy::Always, "false", RebootDecision::Rebooting, 1),
+            (RebootPolicy::Never, "true", RebootDecision::Unspecified, 0),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let fake = Fake::new(&[&["u1"]], &[Unit::Gone]);
+            fake.boot.store(1000, SeqCst);
+            let installer = Installer::new(dir.path(), WinFake(fake));
+            assert!(matches!(
+                installer.begin(with_policy(policy)).await,
+                Begin::Started
+            ));
+            let json = format!(
+                r#"{{"Updates":[{{"UpdateID":"u1","ResultCode":2,"HResult":0}}],"RebootRequired":{file_says}}}"#
+            );
+            std::fs::write(result_path(dir.path(), ID), json).unwrap();
+            installer.watch(true).await;
+            let o = installer.unsent().unwrap();
+            assert_eq!(kind(&o), UpdateInstallOutcomeKind::Finished);
+            assert_eq!(o.reboot_decision, want as i32, "{policy:?} {file_says}");
+            installer.acknowledge(ID, false, &ack_tx()).await;
+            assert_eq!(
+                installer.host.0.shutdowns.load(SeqCst),
+                shuts_down,
+                "{policy:?} {file_says}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1511,31 +1556,15 @@ mod tests {
         use RebootDecision::*;
         use RebootRequired as S;
         let fin = UpdateInstallOutcomeKind::Finished;
-        let d = |m, p: RebootPolicy, s| decide(fin, m, p as i32, s);
+        let d = |p: RebootPolicy, s| decide(fin, p as i32, s);
         for (policy, expected) in [
             (RebootPolicy::Never, [Unspecified; 3]),
             (RebootPolicy::IfRequired, [Rebooting, NotNeeded, Unknown]),
             (RebootPolicy::Always, [Rebooting; 3]),
         ] {
             for (signal, want) in [S::Yes, S::No, S::Unknown].into_iter().zip(expected) {
-                assert_eq!(
-                    d(Manager::Apt, policy, signal),
-                    want,
-                    "{policy:?} {signal:?}"
-                );
+                assert_eq!(d(policy, signal), want, "{policy:?} {signal:?}");
             }
-        }
-        // Windows Agents never reboot: unknown, or empty under Never.
-        for signal in [S::Yes, S::No, S::Unknown] {
-            assert_eq!(d(Manager::Windows, RebootPolicy::Always, signal), Unknown);
-            assert_eq!(
-                d(Manager::Windows, RebootPolicy::IfRequired, signal),
-                Unknown
-            );
-            assert_eq!(
-                d(Manager::Windows, RebootPolicy::Never, signal),
-                Unspecified
-            );
         }
     }
 
