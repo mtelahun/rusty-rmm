@@ -132,9 +132,11 @@ function Compliance({ endpoint }: { endpoint: Endpoint }) {
             <ul>
               {c.reasons.map((r) => (
                 <li key={r}>
-                  {r === BehindReason.PENDING_SECURITY_TOO_LONG
-                    ? `A security Update has been pending for more than ${c.behindDays} days`
-                    : `The Update list is more than ${c.staleDays} days old`}
+                  {r === BehindReason.PENDING_SECURITY_TOO_LONG &&
+                    `A security Update has been pending for more than ${c.behindDays} days`}
+                  {r === BehindReason.SCHEDULED_PATCHING &&
+                    'The last scheduled run failed, or several scheduled windows in a row were missed'}
+                  {r === BehindReason.LIST_STALE && `The Update list is more than ${c.staleDays} days old`}
                 </li>
               ))}
             </ul>

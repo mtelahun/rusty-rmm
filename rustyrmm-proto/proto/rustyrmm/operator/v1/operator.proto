@@ -224,7 +224,7 @@ message UpdatePolicy {
   // Compliance thresholds, each 1..=3650. An Endpoint is Behind when a security Update has been
   // pending longer than `behind_days`, or its Update list is older than `stale_days`.
   uint32 behind_days = 8;
-  // Consecutive Update windows a security Update may stay pending; stored only for now.
+  // Consecutive missed scheduled Update windows that make an Endpoint Behind.
   uint32 behind_windows = 9;
   uint32 stale_days = 10;
 }
@@ -339,6 +339,9 @@ enum BehindReason {
   BEHIND_REASON_UNSPECIFIED = 0;
   // A non-held security Update has been pending longer than `behind_days`.
   BEHIND_REASON_PENDING_SECURITY_TOO_LONG = 1;
+  // The latest started scheduled run's Update Install failed, or the last `behind_windows`
+  // scheduled windows in a row were missed.
+  BEHIND_REASON_SCHEDULED_PATCHING = 2;
   // The Update list was last refreshed more than `stale_days` ago.
   BEHIND_REASON_LIST_STALE = 3;
 }
