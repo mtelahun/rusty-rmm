@@ -1104,12 +1104,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                         }
                         page_token = r.next_page_token;
                     }
-                    let names = environments(&mut api)
-                        .await?
-                        .into_iter()
-                        .map(|e| (e.id, e.name))
-                        .collect();
-                    println!("{}", render_notifications(&all, &names, unread, json));
+                    println!("{}", render_notifications(&all, unread, json));
                 }
                 NotificationCmd::Read { id, all } => {
                     if let (false, Some(id)) = (all, id) {

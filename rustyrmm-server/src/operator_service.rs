@@ -6449,6 +6449,19 @@ mod tests {
             .await
             .unwrap();
         for sql in [
+            "INSERT INTO holds (id, environment_id, os, match_pattern, note, created_by)
+             VALUES (gen_random_uuid(), $1, 1, 'x', 'n', 'admin')",
+            "INSERT INTO update_policies (environment_id) VALUES ($1)",
+            "INSERT INTO update_window_rollups
+             VALUES ($1, current_date, '00:00', 0, 0, 0, 0, 0, 0, now())",
+        ] {
+            sqlx::query(sql)
+                .bind(empty_id)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        for sql in [
             "INSERT INTO environment_members (environment_id, operator_id) VALUES ($1, $2)",
             "INSERT INTO environment_alert_recipients (environment_id, operator_id) VALUES ($1, $2)",
         ] {
@@ -6520,6 +6533,9 @@ mod tests {
             "SELECT count(*) FROM pairing_tokens WHERE environment_id = $1",
             "SELECT count(*) FROM environment_members WHERE environment_id = $1",
             "SELECT count(*) FROM environment_alert_recipients WHERE environment_id = $1",
+            "SELECT count(*) FROM holds WHERE environment_id = $1",
+            "SELECT count(*) FROM update_policies WHERE environment_id = $1",
+            "SELECT count(*) FROM update_window_rollups WHERE environment_id = $1",
         ] {
             assert_eq!(count(sql).await, 0, "{sql}");
         }
