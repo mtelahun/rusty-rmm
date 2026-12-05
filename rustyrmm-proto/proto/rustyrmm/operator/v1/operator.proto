@@ -237,6 +237,8 @@ message Environment {
   uint32 cpu_threshold_percent = 7;
   uint32 memory_threshold_percent = 8;
   uint32 disk_threshold_percent = 9;
+  // systemd units whose Linux Agents report them; a watched service not running opens an Alert.
+  repeated string watched_services = 10;
 }
 
 message AlertRecipient {
@@ -255,6 +257,12 @@ message SetEnvironmentAlertSettingsRequest {
   optional uint32 cpu_threshold_percent = 4;
   optional uint32 memory_threshold_percent = 5;
   optional uint32 disk_threshold_percent = 6;
+  // Absent keeps the current list; present replaces it (an empty one clears it).
+  optional WatchedServices watched_services = 7;
+}
+
+message WatchedServices {
+  repeated string names = 1;
 }
 
 enum UpdateRebootPolicy {
@@ -423,8 +431,10 @@ message Endpoint {
   string agent_target = 18;
   // The Endpoint's newest Agent update; only on GetEndpoint.
   optional AgentUpdateRecord latest_agent_update = 19;
+  // The latest reported state of each watched service; only on GetEndpoint.
+  repeated rustyrmm.common.v1.ServiceState services = 20;
   // The Endpoint's Tags, sorted.
-  repeated string tags = 20;
+  repeated string tags = 21;
 }
 
 message AddEndpointTagRequest {
@@ -525,6 +535,8 @@ enum NotificationKind {
   NOTIFICATION_KIND_MEMORY_BACK_TO_NORMAL = 11;
   NOTIFICATION_KIND_DISK_ALMOST_FULL = 12;
   NOTIFICATION_KIND_DISK_BACK_TO_NORMAL = 13;
+  NOTIFICATION_KIND_SERVICE_DOWN = 14;
+  NOTIFICATION_KIND_SERVICE_BACK_UP = 15;
 }
 
 message Notification {
@@ -581,6 +593,7 @@ enum AlertKind {
   ALERT_KIND_HIGH_CPU = 4;
   ALERT_KIND_HIGH_MEMORY = 5;
   ALERT_KIND_DISK_ALMOST_FULL = 6;
+  ALERT_KIND_SERVICE_DOWN = 7;
 }
 
 message Alert {

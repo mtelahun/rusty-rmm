@@ -4,6 +4,7 @@ pub mod commands;
 pub mod pairing;
 pub mod self_update;
 pub mod service;
+pub mod services;
 pub mod session;
 pub mod software;
 pub mod state;

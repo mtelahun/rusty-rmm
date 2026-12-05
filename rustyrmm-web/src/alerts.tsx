@@ -15,6 +15,7 @@ const KINDS: [AlertKind, string][] = [
   [AlertKind.HIGH_CPU, "High CPU"],
   [AlertKind.HIGH_MEMORY, "High memory"],
   [AlertKind.DISK_ALMOST_FULL, "Disk almost full"],
+  [AlertKind.SERVICE_DOWN, "Service down"],
 ];
 const kindName = (k: AlertKind) => KINDS.find(([v]) => v === k)?.[1] ?? "";
 const severityName = (s: AlertSeverity) => SEVERITIES.find(([v]) => v === s)?.[1] ?? "";

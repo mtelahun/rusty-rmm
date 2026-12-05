@@ -7,7 +7,7 @@ use chrono::{DateTime, Utc};
 use prost::Message;
 use rustyrmm_proto::common::v1::{
     CommandResult, DiskSample, InterfaceSample, Interpreter, Inventory, RebootPolicy, Sample,
-    SoftwareItem, UpdateResult, UpdateSelection, UpdateStatus,
+    ServiceState, SoftwareItem, UpdateResult, UpdateSelection, UpdateStatus,
 };
 use rustyrmm_proto::operator::v1::operator_service_server::OperatorService;
 use rustyrmm_proto::operator::v1::*;
@@ -166,6 +166,7 @@ impl OperatorService for OperatorApi {
             cpu_threshold_percent: cpu as u32,
             memory_threshold_percent: memory as u32,
             disk_threshold_percent: disk as u32,
+            watched_services: Vec::new(),
         }))
     }
 
@@ -361,6 +362,11 @@ impl OperatorService for OperatorApi {
         let cpu = req.cpu_threshold_percent.map(percent).transpose()?;
         let memory = req.memory_threshold_percent.map(percent).transpose()?;
         let disk = req.disk_threshold_percent.map(percent).transpose()?;
+        let services = req
+            .watched_services
+            .map(|w| rustyrmm_proto::clean_service_names(w.names))
+            .transpose()
+            .map_err(Status::invalid_argument)?;
         for r in &req.alert_recipients {
             if !r.dashboard && !r.email {
                 return Err(Status::invalid_argument(format!(
@@ -379,7 +385,8 @@ impl OperatorService for OperatorApi {
             "UPDATE environments SET offline_threshold_minutes = $2,
                     cpu_threshold_percent = coalesce($3, cpu_threshold_percent),
                     memory_threshold_percent = coalesce($4, memory_threshold_percent),
-                    disk_threshold_percent = coalesce($5, disk_threshold_percent)
+                    disk_threshold_percent = coalesce($5, disk_threshold_percent),
+                    watched_services = coalesce($6, watched_services)
                  WHERE id = $1",
         )
         .bind(id)
@@ -387,6 +394,7 @@ impl OperatorService for OperatorApi {
         .bind(cpu)
         .bind(memory)
         .bind(disk)
+        .bind(services)
         .execute(&mut *tx)
         .await
         .map_err(internal)?
@@ -698,6 +706,16 @@ impl OperatorService for OperatorApi {
             .await?
             .into_iter()
             .next();
+        endpoint.services = sqlx::query_as(
+            "SELECT name, status::int FROM endpoint_services WHERE endpoint_id = $1 ORDER BY name",
+        )
+        .bind(id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(internal)?
+        .into_iter()
+        .map(|(name, status)| ServiceState { name, status })
+        .collect();
         Ok(Response::new(endpoint))
     }
 
@@ -2099,7 +2117,8 @@ const ENVIRONMENT_SELECT: &str =
         ARRAY(SELECT r.email FROM environment_alert_recipients r
               JOIN operators o ON o.id = r.operator_id
               WHERE r.environment_id = e.id ORDER BY o.username),
-        ARRAY[e.cpu_threshold_percent, e.memory_threshold_percent, e.disk_threshold_percent]
+        ARRAY[e.cpu_threshold_percent, e.memory_threshold_percent, e.disk_threshold_percent],
+        e.watched_services
      FROM environments e";
 type EnvironmentRow = (
     Uuid,
@@ -2111,10 +2130,22 @@ type EnvironmentRow = (
     Vec<bool>,
     Vec<bool>,
     Vec<i32>,
+    Vec<String>,
 );
 
 fn environment(
-    (id, name, created_at, owner, minutes, usernames, dashboards, emails, percents): EnvironmentRow,
+    (
+        id,
+        name,
+        created_at,
+        owner,
+        minutes,
+        usernames,
+        dashboards,
+        emails,
+        percents,
+        watched_services,
+    ): EnvironmentRow,
 ) -> Environment {
     let percent = |i: usize| percents.get(i).copied().unwrap_or(0) as u32;
     Environment {
@@ -2126,6 +2157,7 @@ fn environment(
         cpu_threshold_percent: percent(0),
         memory_threshold_percent: percent(1),
         disk_threshold_percent: percent(2),
+        watched_services,
         alert_recipients: usernames
             .into_iter()
             .zip(dashboards)
@@ -2329,6 +2361,7 @@ fn alert(
             4 => format!("{hostname} has high CPU: {}.", detail.unwrap_or_default()),
             5 => format!("{hostname} has high memory use: {}.", detail.unwrap_or_default()),
             6 => format!("{hostname} is almost out of disk space: {}.", detail.unwrap_or_default()),
+            7 => format!("{hostname}: service {} is not running.", detail.unwrap_or_default()),
             _ => format!(
                 "{hostname} has been offline since {}",
                 last_seen_at.format("%Y-%m-%d %H:%M UTC")
@@ -2617,6 +2650,7 @@ fn sample_from_row(r: &SampleRow, raw: bool) -> Sample {
                 link_speed_bps: i.get("link_speed_bps").and_then(serde_json::Value::as_u64),
             })
             .collect(),
+        services: Vec::new(),
     }
 }
 
@@ -2995,6 +3029,7 @@ impl OperatorApi {
             agent_target,
             latest_agent_update: None,
             tags: Vec::new(),
+            services: Vec::new(),
         }
     }
 
@@ -5974,6 +6009,54 @@ mod tests {
             (set.cpu_threshold_percent, set.disk_threshold_percent),
             (0, 80)
         );
+
+        // Watched services: validated, deduplicated; absent keeps the list, empty clears it.
+        let watch = |names: &[&str]| {
+            let mut req = env_settings(&admin, 15, &[]);
+            req.get_mut().watched_services = Some(WatchedServices {
+                names: names.iter().map(|s| s.to_string()).collect(),
+            });
+            req
+        };
+        for bad in ["a b", "x;y", "-x", &"a".repeat(257)] {
+            let err = client
+                .set_environment_alert_settings(watch(&["ok", bad]))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), tonic::Code::InvalidArgument);
+            assert!(err.message().contains(bad), "{}", err.message());
+        }
+        let many: Vec<String> = (0..51).map(|i| format!("s{i}")).collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        assert_eq!(
+            code(client.set_environment_alert_settings(watch(&many)).await),
+            tonic::Code::InvalidArgument
+        );
+        let set = client
+            .set_environment_alert_settings(watch(&["nginx", "sshd.service", "nginx"]))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(set.watched_services, ["nginx", "sshd.service"]);
+        let set = client
+            .set_environment_alert_settings(env_settings(&admin, 15, &[]))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(set.watched_services, ["nginx", "sshd.service"]);
+        let listed = client
+            .list_environments(authed(ListEnvironmentsRequest::default(), &admin))
+            .await
+            .unwrap()
+            .into_inner()
+            .environments;
+        assert_eq!(listed[0].watched_services, ["nginx", "sshd.service"]);
+        let set = client
+            .set_environment_alert_settings(watch(&[]))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(set.watched_services.is_empty());
 
         // Thresholds: 5 and 43200 minutes are the limits.
         for minutes in [4, 43_201] {
