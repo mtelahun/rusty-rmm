@@ -6,6 +6,7 @@ use uuid::Uuid;
 
 pub const RUN_COMMAND: &str = "run_command";
 pub const REVOKE_ENDPOINT: &str = "revoke_endpoint";
+pub const DELETE_ENVIRONMENT: &str = "delete_environment";
 pub const DELETE_ENDPOINT: &str = "delete_endpoint";
 pub const INSTALL_UPDATES: &str = "install_updates";
 pub const UPDATE_AGENT: &str = "update_agent";

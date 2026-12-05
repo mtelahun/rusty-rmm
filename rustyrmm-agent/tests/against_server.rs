@@ -259,6 +259,7 @@ fn sh(endpoint_id: Uuid, script: &str) -> NewCommand {
         interpreter: Interpreter::Sh,
         script: script.into(),
         timeout_seconds: 30,
+        batch_id: None,
     }
 }
 

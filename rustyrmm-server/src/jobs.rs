@@ -363,8 +363,10 @@ pub(crate) async fn notify_recipients(
         }
         sqlx::query(
             "INSERT INTO notifications (id, operator_id, environment_id, hostname, kind,
-                                        last_seen_at, offline_seconds, created_at, detail)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+                                        last_seen_at, offline_seconds, created_at, detail,
+                                        environment_name)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9,
+                     (SELECT name FROM environments WHERE id = $3))",
         )
         .bind(Uuid::now_v7())
         .bind(operator_id)
@@ -1415,8 +1417,8 @@ mod tests {
         for days in [31, 29] {
             sqlx::query(
                 "INSERT INTO notifications (id, operator_id, environment_id, hostname, kind,
-                                            last_seen_at, created_at)
-                 VALUES ($1, $2, $3, 'h', 1, now(), now() - make_interval(days => $4))",
+                                            last_seen_at, created_at, environment_name)
+                 VALUES ($1, $2, $3, 'h', 1, now(), now() - make_interval(days => $4), 'e')",
             )
             .bind(Uuid::now_v7())
             .bind(alice)

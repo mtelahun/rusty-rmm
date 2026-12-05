@@ -25,7 +25,7 @@ The built-in group of Operators who access every Environment and manage Operator
 _Avoid_: Root, superuser
 
 **Environment**:
-A named group of Endpoints, such as a customer or site, on a single Server. An access boundary: Administrators access every Environment; other Operators only the ones they belong to. May have an optional free-text owner (the customer or site it belongs to), which is a label only and is visible and editable only to those who can access the Environment.
+A named group of Endpoints, such as a customer or site, on a single Server. An access boundary: Administrators access every Environment; other Operators only the ones they belong to. May have an optional free-text owner (the customer or site it belongs to), which is a label only and is visible and editable only to those who can access the Environment. An Admin can delete one only when it has no Endpoints; its Notifications outlive it.
 _Avoid_: Tenant, organization, group
 
 **Pairing**:
@@ -41,7 +41,7 @@ The state of an Endpoint whose Agent has a live Session with recent heartbeats.
 _Avoid_: Connected, up
 
 **Command**:
-An Operator's request to run something on an Endpoint, ending in a result.
+An Operator's request to run something on an Endpoint, ending in a result. Commands started together on an Environment share a batch id; Offline and Revoked Endpoints are skipped, never queued.
 _Avoid_: Job, task, action
 
 **Sample**:

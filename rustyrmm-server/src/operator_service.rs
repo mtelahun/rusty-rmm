@@ -56,14 +56,18 @@ pub struct OperatorApi {
     pub email_enabled: bool,
     /// The Agent releases folder, for Agent updates.
     pub releases: agent_updates::Releases,
+    pub login_limiter: crate::login_limit::LoginLimiter,
 }
 
 #[tonic::async_trait]
 impl OperatorService for OperatorApi {
     async fn login(&self, req: Request<LoginRequest>) -> Result<Response<LoginResponse>, Status> {
         let web = auth::is_grpc_web(&req);
+        // The peer address only: no proxy headers, a client could forge those.
+        let ip = req.remote_addr().map(|a| a.ip());
         let LoginRequest { username, password } = req.into_inner();
-        let (token, expires_at) = auth::login(&self.pool, &username, &password).await?;
+        let (token, expires_at) =
+            auth::login(&self.pool, &self.login_limiter, ip, &username, &password).await?;
         let mut resp = Response::new(LoginResponse {
             session_token: token.clone(),
             expires_at: Some(ts(expires_at)),
@@ -163,6 +167,61 @@ impl OperatorService for OperatorApi {
             memory_threshold_percent: memory as u32,
             disk_threshold_percent: disk as u32,
         }))
+    }
+
+    async fn delete_environment(
+        &self,
+        req: Request<DeleteEnvironmentRequest>,
+    ) -> Result<Response<DeleteEnvironmentResponse>, Status> {
+        let operator = authenticate(&self.pool, &req).await?;
+        require_admin(&operator)?;
+        let req = req.into_inner();
+        let id = parse_id(&req.id, "id")?;
+        let mut tx = self.pool.begin().await.map_err(internal)?;
+        // The row lock keeps a pairing from adding an Endpoint between the count and the delete.
+        let name: String =
+            sqlx::query_scalar("SELECT name FROM environments WHERE id = $1 FOR UPDATE")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(internal)?
+                .ok_or_else(|| Status::not_found("no such Environment"))?;
+        if req.confirm_name != name {
+            return Err(Status::invalid_argument(
+                "confirm_name does not match the Environment's name",
+            ));
+        }
+        let endpoints: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM endpoints WHERE environment_id = $1")
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(internal)?;
+        if endpoints > 0 {
+            return Err(Status::failed_precondition(format!(
+                "the Environment still has {endpoints} Endpoint(s); remove them first"
+            )));
+        }
+        sqlx::query("DELETE FROM environments WHERE id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(internal)?;
+        audit::record(
+            &mut *tx,
+            audit::Entry {
+                actor: &operator.username,
+                action: audit::DELETE_ENVIRONMENT,
+                environment_id: Some(id),
+                target_id: Some(id),
+                target_name: &name,
+                detail: json!({}),
+            },
+        )
+        .await
+        .map_err(internal)?;
+        tx.commit().await.map_err(internal)?;
+        Ok(Response::new(DeleteEnvironmentResponse {}))
     }
 
     async fn update_environment(
@@ -678,7 +737,7 @@ impl OperatorService for OperatorApi {
         // Newest first: ids are UUIDv7, so the token is an upper bound.
         let rows: Vec<NotificationRow> = sqlx::query_as(
             "SELECT id, hostname, environment_id, kind, last_seen_at, offline_seconds, created_at,
-                    read_at, detail
+                    read_at, detail, environment_name
              FROM notifications
              WHERE operator_id = $1 AND ($2::uuid IS NULL OR id < $2)
                AND ($4 OR environment_id IN
@@ -707,6 +766,7 @@ impl OperatorService for OperatorApi {
                         created_at,
                         read_at,
                         detail,
+                        environment_name,
                     )| {
                         Notification {
                             id: id.to_string(),
@@ -719,6 +779,7 @@ impl OperatorService for OperatorApi {
                             created_at: Some(ts(created_at)),
                             read_at: read_at.map(ts),
                             detail: detail.unwrap_or_default(),
+                            environment_name,
                         }
                     },
                 )
@@ -1241,26 +1302,15 @@ impl OperatorService for OperatorApi {
         let req = req.into_inner();
         let endpoint_id = parse_id(&req.endpoint_id, "endpoint_id")?;
         self.require_endpoint(&operator, endpoint_id).await?;
-        let interpreter = Interpreter::try_from(req.interpreter)
-            .ok()
-            .filter(|i| *i != Interpreter::Unspecified)
-            .ok_or_else(|| Status::invalid_argument("interpreter is required"))?;
-        if req.script.len() > MAX_SCRIPT_BYTES {
-            return Err(Status::invalid_argument("script is larger than 64 KiB"));
-        }
-        let timeout_seconds = match req.timeout_seconds {
-            0 => DEFAULT_COMMAND_TIMEOUT_SECS,
-            t if t > MAX_COMMAND_TIMEOUT_SECS => {
-                return Err(Status::invalid_argument("timeout_seconds is above 3600"))
-            }
-            t => t,
-        };
+        let (interpreter, timeout_seconds) =
+            validate_command(req.interpreter, &req.script, req.timeout_seconds)?;
         let cmd = NewCommand {
             endpoint_id,
             operator_username: operator.username,
             interpreter,
             script: req.script,
             timeout_seconds,
+            batch_id: None,
         };
         match commands::dispatch(&self.pool, &self.sessions, cmd).await {
             Ok(id) => Ok(Response::new(RunCommandResponse {
@@ -1269,6 +1319,76 @@ impl OperatorService for OperatorApi {
             Err(DispatchError::Live(e)) => Err(self.live_error(endpoint_id, e).await),
             Err(DispatchError::Db(e)) => Err(internal(e)),
         }
+    }
+
+    async fn run_command_batch(
+        &self,
+        req: Request<RunCommandBatchRequest>,
+    ) -> Result<Response<RunCommandBatchResponse>, Status> {
+        let operator = authenticate(&self.pool, &req).await?;
+        let req = req.into_inner();
+        let environment_id = parse_id(&req.environment_id, "environment_id")?;
+        self.require_environment(&operator, environment_id).await?;
+        let (interpreter, timeout_seconds) =
+            validate_command(req.interpreter, &req.script, req.timeout_seconds)?;
+        let mut wanted = Vec::new();
+        for id in &req.endpoint_ids {
+            wanted.push(parse_id(id, "endpoint_ids")?);
+        }
+        wanted.sort();
+        wanted.dedup();
+        let endpoints: Vec<(Uuid, String, bool)> = sqlx::query_as(
+            "SELECT id, hostname, revoked_at IS NOT NULL FROM endpoints
+             WHERE environment_id = $1 AND (cardinality($2::uuid[]) = 0 OR id = ANY($2))
+             ORDER BY hostname, id",
+        )
+        .bind(environment_id)
+        .bind(&wanted)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(internal)?;
+        if endpoints.len() < wanted.len() {
+            return Err(Status::invalid_argument(
+                "an endpoint_ids entry is not an Endpoint of that Environment",
+            ));
+        }
+        let batch_id = Uuid::now_v7();
+        let mut resp = RunCommandBatchResponse {
+            batch_id: batch_id.to_string(),
+            ..Default::default()
+        };
+        for (endpoint_id, hostname, revoked) in endpoints {
+            let skip = |reason: &str| SkippedBatchEndpoint {
+                endpoint_id: endpoint_id.to_string(),
+                endpoint_hostname: hostname.clone(),
+                reason: reason.into(),
+            };
+            if revoked {
+                resp.skipped.push(skip("the Endpoint is Revoked"));
+                continue;
+            }
+            let cmd = NewCommand {
+                endpoint_id,
+                operator_username: operator.username.clone(),
+                interpreter,
+                script: req.script.clone(),
+                timeout_seconds,
+                batch_id: Some(batch_id),
+            };
+            match commands::dispatch(&self.pool, &self.sessions, cmd).await {
+                Ok(id) => resp.commands.push(BatchCommand {
+                    command_id: id.to_string(),
+                    endpoint_id: endpoint_id.to_string(),
+                    endpoint_hostname: hostname,
+                }),
+                Err(DispatchError::Live(LiveError::Offline)) => {
+                    resp.skipped.push(skip("the Endpoint is Offline"))
+                }
+                Err(DispatchError::Live(e)) => return Err(self.live_error(endpoint_id, e).await),
+                Err(DispatchError::Db(e)) => return Err(internal(e)),
+            }
+        }
+        Ok(Response::new(resp))
     }
 
     async fn get_command(
@@ -1307,11 +1427,17 @@ impl OperatorService for OperatorApi {
         if let Some(id) = endpoint_id {
             self.require_endpoint(&operator, id).await?;
         }
+        let batch_id = req
+            .batch_id
+            .as_deref()
+            .map(|id| parse_id(id, "batch_id"))
+            .transpose()?;
         let page = Page::new(req.page_size, &req.page_token)?;
         // Newest first: page backwards through the time-ordered ids.
         let rows: Vec<CommandRow> = sqlx::query_as(&format!(
             "{COMMAND_SELECT}
              WHERE ($1::uuid IS NULL OR endpoint_id = $1) AND ($2::uuid IS NULL OR id < $2)
+               AND ($6::uuid IS NULL OR batch_id = $6)
                AND ($4 OR endpoint_id IN
                     (SELECT e.id FROM endpoints e
                      JOIN environment_members m ON m.environment_id = e.environment_id
@@ -1323,6 +1449,7 @@ impl OperatorService for OperatorApi {
         .bind(page.fetch())
         .bind(operator.is_admin)
         .bind(operator.id)
+        .bind(batch_id)
         .fetch_all(&self.pool)
         .await
         .map_err(internal)?;
@@ -2132,6 +2259,7 @@ type NotificationRow = (
     DateTime<Utc>,
     Option<DateTime<Utc>>,
     Option<String>,
+    String,
 );
 
 /// Endpoint columns, its alert settings and latest Inventory (encoded), if any.
@@ -2164,7 +2292,7 @@ type EndpointRow = (
 
 const COMMAND_SELECT: &str = "SELECT id, endpoint_id, endpoint_hostname, operator_username,
         interpreter, script, timeout_seconds, status, created_at, exit_code, stdout, stderr,
-        truncated, timed_out, started_at, finished_at
+        truncated, timed_out, started_at, finished_at, batch_id
      FROM commands";
 
 #[derive(sqlx::FromRow)]
@@ -2185,6 +2313,7 @@ struct CommandRow {
     timed_out: Option<bool>,
     started_at: Option<DateTime<Utc>>,
     finished_at: Option<DateTime<Utc>>,
+    batch_id: Option<Uuid>,
 }
 
 fn command_from_row(r: CommandRow) -> CommandRecord {
@@ -2209,7 +2338,32 @@ fn command_from_row(r: CommandRow) -> CommandRecord {
             started_at: r.started_at.map(ts),
             finished_at: r.finished_at.map(ts),
         }),
+        batch_id: r.batch_id.map(|b| b.to_string()).unwrap_or_default(),
     }
+}
+
+/// The interpreter, script size and timeout checks shared by `run_command` and
+/// `run_command_batch`; returns the interpreter and the timeout with the default applied.
+fn validate_command(
+    interpreter: i32,
+    script: &str,
+    timeout_seconds: u32,
+) -> Result<(Interpreter, u32), Status> {
+    let interpreter = Interpreter::try_from(interpreter)
+        .ok()
+        .filter(|i| *i != Interpreter::Unspecified)
+        .ok_or_else(|| Status::invalid_argument("interpreter is required"))?;
+    if script.len() > MAX_SCRIPT_BYTES {
+        return Err(Status::invalid_argument("script is larger than 64 KiB"));
+    }
+    let timeout_seconds = match timeout_seconds {
+        0 => DEFAULT_COMMAND_TIMEOUT_SECS,
+        t if t > MAX_COMMAND_TIMEOUT_SECS => {
+            return Err(Status::invalid_argument("timeout_seconds is above 3600"))
+        }
+        t => t,
+    };
+    Ok((interpreter, timeout_seconds))
 }
 
 const AGENT_UPDATE_SELECT: &str = "SELECT id, endpoint_id, endpoint_hostname, operator_username,
@@ -2971,6 +3125,7 @@ mod tests {
             ca_fingerprint: "ab".repeat(32),
             email_enabled: true,
             releases: agent_updates::Releases::new("/nonexistent"),
+            login_limiter: Default::default(),
         };
         tokio::spawn(serve(
             api,
@@ -3013,6 +3168,29 @@ mod tests {
             })
             .await
             .map(|r| r.into_inner().session_token)
+    }
+
+    #[sqlx::test]
+    async fn five_wrong_logins_lock_the_username(pool: PgPool) {
+        let (mut client, _pool) = start(pool).await;
+        for _ in 0..5 {
+            login(&mut client, "admin", "wrong").await.unwrap_err();
+        }
+        let err = login(&mut client, "admin", PASSWORD).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+    }
+
+    /// The only check that the client address reaches the limiter through TLS and gRPC-web.
+    #[sqlx::test]
+    async fn twenty_failures_from_one_client_lock_every_username(pool: PgPool) {
+        let (mut client, _pool) = start(pool).await;
+        for user in ["a", "b", "c", "d", "e"] {
+            for _ in 0..4 {
+                login(&mut client, user, "wrong").await.unwrap_err();
+            }
+        }
+        let err = login(&mut client, "admin", PASSWORD).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
     }
 
     #[sqlx::test]
@@ -3335,7 +3513,9 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        let (token, _) = auth::login(&pool, "admin", PASSWORD).await.unwrap();
+        let (token, _) = auth::login(&pool, &Default::default(), None, "admin", PASSWORD)
+            .await
+            .unwrap();
         let set = |dashboard, email| {
             authed(
                 SetEnvironmentAlertSettingsRequest {
@@ -3358,6 +3538,7 @@ mod tests {
             ca_fingerprint: String::new(),
             email_enabled,
             releases: agent_updates::Releases::new("/nonexistent"),
+            login_limiter: Default::default(),
         };
 
         let off = api(false);
@@ -3406,6 +3587,7 @@ mod tests {
             ca_fingerprint: String::new(),
             email_enabled: false,
             releases: agent_updates::Releases::new("/nonexistent"),
+            login_limiter: Default::default(),
         };
         let marked = |web: bool, cookie: Option<&str>| {
             let mut req = Request::new(ListEnvironmentsRequest::default());
@@ -3608,6 +3790,7 @@ mod tests {
                     endpoint_id: Some(eps[1].to_string()),
                     page_size: 0,
                     page_token: String::new(),
+                    batch_id: None,
                 },
                 &token,
             ))
@@ -3790,6 +3973,228 @@ mod tests {
             (result.exit_code, result.stdout.as_slice()),
             (Some(0), b"hi\n".as_slice())
         );
+    }
+
+    fn batch_req(env: Uuid, endpoint_ids: Vec<Uuid>, script: &str) -> RunCommandBatchRequest {
+        RunCommandBatchRequest {
+            environment_id: env.to_string(),
+            endpoint_ids: endpoint_ids.iter().map(Uuid::to_string).collect(),
+            interpreter: Interpreter::Sh as i32,
+            script: script.into(),
+            timeout_seconds: 0,
+        }
+    }
+
+    async fn env_of(pool: &PgPool, ep: Uuid) -> Uuid {
+        sqlx::query_scalar("SELECT environment_id FROM endpoints WHERE id = $1")
+            .bind(ep)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    async fn command_count(pool: &PgPool) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM commands")
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    #[sqlx::test]
+    async fn run_command_batch_skips_offline_and_revoked_and_lists_by_batch(pool: PgPool) {
+        let (mut client, pool, sessions) = start_with_sessions(pool).await;
+        let token = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let eps = env_and_endpoints(&pool, &["a", "b", "c", "d", "e"]).await;
+        let env = env_of(&pool, eps[0]).await;
+        let _live: Vec<_> = eps[..3].iter().map(|e| online(&sessions, *e)).collect();
+        sqlx::query("UPDATE endpoints SET revoked_at = now() WHERE id = $1")
+            .bind(eps[4])
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let resp = client
+            .run_command_batch(authed(batch_req(env, vec![], "true"), &token))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.commands.len(), 3);
+        assert_eq!(
+            resp.commands
+                .iter()
+                .map(|c| c.endpoint_hostname.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "b", "c"]
+        );
+        assert_eq!(resp.skipped.len(), 2);
+        assert_eq!(resp.skipped[0].endpoint_id, eps[3].to_string());
+        assert_eq!(resp.skipped[0].endpoint_hostname, "d");
+        assert!(resp.skipped[0].reason.contains("Offline"));
+        assert!(resp.skipped[1].reason.contains("Revoked"));
+        let batch: Uuid = resp.batch_id.parse().unwrap();
+        let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM commands WHERE batch_id = $1")
+            .bind(batch)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!((stored, command_count(&pool).await), (3, 3));
+
+        // A subset: only those Endpoints are considered, duplicates collapsed.
+        let some = client
+            .run_command_batch(authed(
+                batch_req(env, vec![eps[0], eps[3], eps[0]], "true"),
+                &token,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!((some.commands.len(), some.skipped.len()), (1, 1));
+
+        // Listing by batch id returns only that batch; a single Command has none.
+        let list = |batch_id: Option<String>| {
+            authed(
+                ListCommandsRequest {
+                    endpoint_id: None,
+                    page_size: 0,
+                    page_token: String::new(),
+                    batch_id,
+                },
+                &token,
+            )
+        };
+        let mine = client
+            .list_commands(list(Some(resp.batch_id.clone())))
+            .await
+            .unwrap()
+            .into_inner()
+            .commands;
+        assert_eq!(mine.len(), 3);
+        assert!(mine.iter().all(|c| c.batch_id == resp.batch_id));
+        assert_eq!(
+            client
+                .list_commands(list(None))
+                .await
+                .unwrap()
+                .into_inner()
+                .commands
+                .len(),
+            4
+        );
+        let bad = client
+            .list_commands(list(Some("nope".into())))
+            .await
+            .unwrap_err();
+        assert_eq!(bad.code(), tonic::Code::InvalidArgument);
+        let single = client
+            .run_command(authed(
+                RunCommandRequest {
+                    endpoint_id: eps[1].to_string(),
+                    interpreter: Interpreter::Sh as i32,
+                    script: "true".into(),
+                    timeout_seconds: 0,
+                },
+                &token,
+            ))
+            .await
+            .unwrap()
+            .into_inner()
+            .command_id;
+        let single = client
+            .get_command(authed(GetCommandRequest { id: single }, &token))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(single.batch_id, "");
+    }
+
+    #[sqlx::test]
+    async fn run_command_batch_refuses_bad_requests_and_non_members(pool: PgPool) {
+        let (mut client, pool, sessions) = start_with_sessions(pool).await;
+        let token = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let eps = env_and_endpoints(&pool, &["a"]).await;
+        let env = env_of(&pool, eps[0]).await;
+        let other_env = Uuid::now_v7();
+        let other = Uuid::now_v7();
+        sqlx::query("INSERT INTO environments (id, name) VALUES ($1, 'other')")
+            .bind(other_env)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO endpoints (id, environment_id, hostname) VALUES ($1, $2, 'x')")
+            .bind(other)
+            .bind(other_env)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let _live = [online(&sessions, eps[0]), online(&sessions, other)];
+        let code = |r: Result<Response<RunCommandBatchResponse>, Status>| r.unwrap_err().code();
+
+        // Validation as in run_command.
+        let mut bad_interpreter = batch_req(env, vec![], "true");
+        bad_interpreter.interpreter = Interpreter::Unspecified as i32;
+        let mut bad_timeout = batch_req(env, vec![], "true");
+        bad_timeout.timeout_seconds = 3601;
+        for req in [
+            bad_interpreter,
+            bad_timeout,
+            batch_req(env, vec![], &"x".repeat(64 * 1024 + 1)),
+        ] {
+            assert_eq!(
+                code(client.run_command_batch(authed(req, &token)).await),
+                tonic::Code::InvalidArgument
+            );
+        }
+
+        // An Endpoint of another Environment, or a malformed id, refuses everything.
+        assert_eq!(
+            code(
+                client
+                    .run_command_batch(authed(batch_req(env, vec![eps[0], other], "true"), &token))
+                    .await
+            ),
+            tonic::Code::InvalidArgument
+        );
+        let mut malformed = batch_req(env, vec![], "true");
+        malformed.endpoint_ids = vec!["nope".into()];
+        assert_eq!(
+            code(client.run_command_batch(authed(malformed, &token)).await),
+            tonic::Code::InvalidArgument
+        );
+        assert_eq!(command_count(&pool).await, 0);
+
+        // A non-member Operator is refused, and sees no batch.
+        operators::add_operator(&pool, "bob", PASSWORD, "bob@example.com")
+            .await
+            .unwrap();
+        let bob = login(&mut client, "bob", PASSWORD).await.unwrap();
+        assert_eq!(
+            code(
+                client
+                    .run_command_batch(authed(batch_req(env, vec![], "true"), &bob))
+                    .await
+            ),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(command_count(&pool).await, 0);
+        let ok = client
+            .run_command_batch(authed(batch_req(env, vec![], "true"), &token))
+            .await
+            .unwrap()
+            .into_inner();
+        let seen = client
+            .list_commands(authed(
+                ListCommandsRequest {
+                    endpoint_id: None,
+                    page_size: 0,
+                    page_token: String::new(),
+                    batch_id: Some(ok.batch_id),
+                },
+                &bob,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(seen.commands.is_empty());
     }
 
     async fn set_os_family(pool: &PgPool, ep: Uuid, family: &str) {
@@ -4762,7 +5167,7 @@ mod tests {
                     client
                         .list_endpoints(authed(
                             ListEndpointsRequest {
-                                environment_id: Some(env),
+                                environment_id: Some(env.clone()),
                                 page_size: 0,
                                 page_token: String::new(),
                             },
@@ -4845,6 +5250,24 @@ mod tests {
                 ),
             ),
             (
+                "run_command_batch",
+                denied(
+                    client
+                        .run_command_batch(authed(
+                            RunCommandBatchRequest {
+                                environment_id: env.clone(),
+                                endpoint_ids: vec![],
+                                interpreter: Interpreter::Sh as i32,
+                                script: "true".into(),
+                                timeout_seconds: 0,
+                            },
+                            token,
+                        ))
+                        .await
+                        .map(drop),
+                ),
+            ),
+            (
                 "get_command",
                 denied(
                     client
@@ -4862,6 +5285,7 @@ mod tests {
                                 endpoint_id: Some(ep.clone()),
                                 page_size: 0,
                                 page_token: String::new(),
+                                batch_id: None,
                             },
                             token,
                         ))
@@ -5112,6 +5536,7 @@ mod tests {
                     endpoint_id: None,
                     page_size: 0,
                     page_token: String::new(),
+                    batch_id: None,
                 },
                 t,
             )
@@ -5564,8 +5989,8 @@ mod tests {
             let id = Uuid::now_v7();
             sqlx::query(
                 "INSERT INTO notifications (id, operator_id, environment_id, hostname, kind,
-                                            last_seen_at, offline_seconds)
-                 VALUES ($1, $2, $3, 'h', $4, now(), CASE WHEN $4 = 2 THEN 90 END)",
+                                            last_seen_at, offline_seconds, environment_name)
+                 VALUES ($1, $2, $3, 'h', $4, now(), CASE WHEN $4 = 2 THEN 90 END, 'e')",
             )
             .bind(id)
             .bind(owner)
@@ -7297,5 +7722,190 @@ mod tests {
                 .unwrap()
         )
         .is_empty());
+    }
+
+    #[sqlx::test]
+    async fn delete_environment_needs_an_empty_environment_and_the_name(pool: PgPool) {
+        let (mut client, pool) = start(pool).await;
+        let admin = login(&mut client, "admin", PASSWORD).await.unwrap();
+        add_user(&mut client, &admin, "bob").await;
+        let bob = login(&mut client, "bob", PASSWORD).await.unwrap();
+        let id = |name: &str| {
+            let mut client = client.clone();
+            let (name, admin) = (name.to_owned(), admin.clone());
+            async move {
+                client
+                    .create_environment(authed(
+                        CreateEnvironmentRequest {
+                            name,
+                            owner: String::new(),
+                        },
+                        &admin,
+                    ))
+                    .await
+                    .unwrap()
+                    .into_inner()
+                    .id
+            }
+        };
+        let (full, empty) = (id("full").await, id("empty").await);
+        let delete = |id: &str, confirm: &str, token: &str| {
+            authed(
+                DeleteEnvironmentRequest {
+                    id: id.into(),
+                    confirm_name: confirm.into(),
+                },
+                token,
+            )
+        };
+        let full_id: Uuid = full.parse().unwrap();
+        let empty_id: Uuid = empty.parse().unwrap();
+        // A revoked Endpoint still blocks the delete.
+        sqlx::query(
+            "INSERT INTO endpoints (id, environment_id, hostname, revoked_at)
+             VALUES ($1, $2, 'h', now())",
+        )
+        .bind(Uuid::now_v7())
+        .bind(full_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let err = client
+            .delete_environment(delete(&full, "full", &admin))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        assert!(err.message().contains('1'));
+
+        let token = client
+            .create_pairing_token(authed(
+                CreatePairingTokenRequest {
+                    environment_id: empty.clone(),
+                    ttl: None,
+                },
+                &admin,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        let operator: Uuid = sqlx::query_scalar("SELECT id FROM operators WHERE username = 'bob'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        for sql in [
+            "INSERT INTO holds (id, environment_id, os, match_pattern, note, created_by)
+             VALUES (gen_random_uuid(), $1, 1, 'x', 'n', 'admin')",
+            "INSERT INTO update_policies (environment_id) VALUES ($1)",
+            "INSERT INTO update_window_rollups
+             VALUES ($1, current_date, '00:00', 0, 0, 0, 0, 0, 0, now())",
+        ] {
+            sqlx::query(sql)
+                .bind(empty_id)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        for sql in [
+            "INSERT INTO environment_members (environment_id, operator_id) VALUES ($1, $2)",
+            "INSERT INTO environment_alert_recipients (environment_id, operator_id) VALUES ($1, $2)",
+        ] {
+            sqlx::query(sql)
+                .bind(empty_id)
+                .bind(operator)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO notifications (id, operator_id, environment_id, hostname, kind,
+                                        last_seen_at, environment_name)
+             VALUES ($1, $2, $3, 'h', 1, now(), 'empty')",
+        )
+        .bind(Uuid::now_v7())
+        .bind(operator)
+        .bind(empty_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        assert_eq!(
+            code(
+                client
+                    .delete_environment(delete(&empty, "empty", &bob))
+                    .await
+            ),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            code(
+                client
+                    .delete_environment(delete(&empty, "Empty", &admin))
+                    .await
+            ),
+            tonic::Code::InvalidArgument
+        );
+        let unknown = Uuid::now_v7().to_string();
+        assert_eq!(
+            code(
+                client
+                    .delete_environment(delete(&unknown, "x", &admin))
+                    .await
+            ),
+            tonic::Code::NotFound
+        );
+        let count = |sql: &'static str| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_scalar::<_, i64>(sql)
+                    .bind(empty_id)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(
+            count("SELECT count(*) FROM environments WHERE id = $1").await,
+            1
+        );
+
+        client
+            .delete_environment(delete(&empty, "empty", &admin))
+            .await
+            .unwrap();
+        for sql in [
+            "SELECT count(*) FROM environments WHERE id = $1",
+            "SELECT count(*) FROM pairing_tokens WHERE environment_id = $1",
+            "SELECT count(*) FROM environment_members WHERE environment_id = $1",
+            "SELECT count(*) FROM environment_alert_recipients WHERE environment_id = $1",
+            "SELECT count(*) FROM holds WHERE environment_id = $1",
+            "SELECT count(*) FROM update_policies WHERE environment_id = $1",
+            "SELECT count(*) FROM update_window_rollups WHERE environment_id = $1",
+        ] {
+            assert_eq!(count(sql).await, 0, "{sql}");
+        }
+        assert_eq!(pairing::redeem(&pool, &token.secret).await.unwrap(), None);
+        assert_eq!(
+            count("SELECT count(*) FROM audit_log WHERE action = 'delete_environment' AND environment_id = $1")
+                .await,
+            1
+        );
+        // The Notification survives with the Environment's name; Admins still see it.
+        let (admin_id,): (Uuid,) =
+            sqlx::query_as("SELECT id FROM operators WHERE username = 'admin'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        sqlx::query("UPDATE notifications SET operator_id = $1")
+            .bind(admin_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let listed = client
+            .list_notifications(authed(ListNotificationsRequest::default(), &admin))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(listed.notifications.len(), 1);
+        assert_eq!(listed.notifications[0].environment_name, "empty");
     }
 }
