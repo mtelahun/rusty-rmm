@@ -511,6 +511,10 @@ enum OperatorCmd {
     Email { username: String, email: String },
     /// List Operators with their Admin flag, email and Environments (Admins only).
     List,
+    /// Change your own password.
+    Password,
+    /// Set another Operator's password (Admins only).
+    ResetPassword { username: String },
     /// Add or remove an Operator from the Admin group.
     Admin {
         #[command(subcommand)]
@@ -1430,6 +1434,33 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             println!("{}", t.render(json));
         }
         Cmd::Operator {
+            command: OperatorCmd::Password,
+        } => {
+            let mut api = Api::from_saved().await?;
+            let current_password = password(false, "Current password: ")?;
+            let new_password = password(false, "New password: ")?;
+            let req = api.req(ChangePasswordRequest {
+                current_password,
+                new_password,
+            });
+            api.client.change_password(req).await.map_err(status)?;
+            println!("Changed your password; your other sign-in sessions have ended");
+        }
+        Cmd::Operator {
+            command: OperatorCmd::ResetPassword { username },
+        } => {
+            let mut api = Api::from_saved().await?;
+            let new_password = password(false, &format!("New password for {username}: "))?;
+            let req = api.req(ResetPasswordRequest {
+                username: username.clone(),
+                new_password,
+            });
+            api.client.reset_password(req).await.map_err(status)?;
+            println!(
+                "Reset the password of {username}; their sign-in sessions have ended. If that was you, run rustyrmm login again."
+            );
+        }
+        Cmd::Operator {
             command: OperatorCmd::Admin { command },
         } => {
             let (username, is_admin) = match command {
@@ -2266,6 +2297,13 @@ mod tests {
             let got = value(&get(Some(sp.clone())), "last scheduled result").unwrap();
             assert!(got.starts_with(want), "{got}");
         }
+    }
+
+    #[test]
+    fn password_commands_parse() {
+        assert!(Cli::try_parse_from(["rustyrmm", "operator", "password"]).is_ok());
+        assert!(Cli::try_parse_from(["rustyrmm", "operator", "reset-password", "bob"]).is_ok());
+        assert!(Cli::try_parse_from(["rustyrmm", "operator", "reset-password"]).is_err());
     }
 
     #[test]
