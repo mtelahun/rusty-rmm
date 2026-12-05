@@ -242,8 +242,9 @@ impl<H: Host> Installer<H> {
     }
 
     /// The Server stored the outcome: forget the Update Install, or, when it decided to
-    /// reboot (unless the Server deferred it) and the machine is still on the same boot, run `shutdown` and keep the record
-    /// (busy) until the next boot. A `shutdown` failure goes to `tx` once; it is not resent.
+    /// reboot (unless the Server deferred it) and the machine is still on the same boot, run
+    /// `shutdown` and keep the record (busy) until the next boot. A `shutdown` failure goes to
+    /// `tx` once; it is not resent.
     pub async fn acknowledge(
         &self,
         id: &str,

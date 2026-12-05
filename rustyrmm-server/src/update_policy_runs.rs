@@ -177,7 +177,6 @@ pub async fn run_policies(
     Ok(changed)
 }
 
-/// Sets a pending row's state, install and next attempt. Returns the rows changed.
 /// The Agent rejected a started run's install as busy: back to pending, to retry later.
 pub async fn retry_busy(pool: &PgPool, install: Uuid) -> sqlx::Result<()> {
     sqlx::query(
@@ -194,6 +193,7 @@ pub async fn retry_busy(pool: &PgPool, install: Uuid) -> sqlx::Result<()> {
     Ok(())
 }
 
+/// Sets a pending row's state, install and next attempt. Returns the rows changed.
 async fn set_state(
     pool: &PgPool,
     (endpoint_id, window_start): (Uuid, DateTime<Utc>),
