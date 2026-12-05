@@ -25,10 +25,16 @@ service OperatorService {
   // address, ALREADY_EXISTS when another Operator has it (compared ignoring case), NOT_FOUND for
   // an unknown username.
   rpc SetOperatorEmail(SetOperatorEmailRequest) returns (SetOperatorEmailResponse);
+  // The calling Operator. INVALID_ARGUMENT for a wrong current password or a short new one. Ends
+  // the Operator's other sign-in sessions; the calling one stays.
+  rpc ChangePassword(ChangePasswordRequest) returns (ChangePasswordResponse);
   // The rest of the Operator management RPCs are Admin only.
   rpc ListOperators(ListOperatorsRequest) returns (ListOperatorsResponse);
   // Idempotent. FAILED_PRECONDITION when removing the last Admin.
   rpc SetAdmin(SetAdminRequest) returns (SetAdminResponse);
+  // NOT_FOUND for an unknown username, INVALID_ARGUMENT for a short new password. Ends all of the
+  // Operator's sign-in sessions, the caller's too when it resets its own password.
+  rpc ResetPassword(ResetPasswordRequest) returns (ResetPasswordResponse);
   // Both idempotent.
   rpc AddEnvironmentMember(EnvironmentMemberRequest) returns (EnvironmentMemberResponse);
   rpc RemoveEnvironmentMember(EnvironmentMemberRequest) returns (EnvironmentMemberResponse);
@@ -180,6 +186,18 @@ message SetAdminRequest {
   bool is_admin = 2;
 }
 message SetAdminResponse {}
+
+message ChangePasswordRequest {
+  string current_password = 1;
+  string new_password = 2;
+}
+message ChangePasswordResponse {}
+
+message ResetPasswordRequest {
+  string username = 1;
+  string new_password = 2;
+}
+message ResetPasswordResponse {}
 
 message EnvironmentMemberRequest {
   string environment_id = 1;

@@ -59,10 +59,12 @@ pub async fn login(
         eprintln!("warn: login refused (locked): username {username:?}, ip {ip_text}");
         return Err(Status::unauthenticated("wrong username or password"));
     };
+    // The share lock makes a concurrent password update wait for this login, then end its session.
+    let mut tx = pool.begin().await.map_err(internal)?;
     let row: Option<(Uuid, String)> =
-        sqlx::query_as("SELECT id, password_hash FROM operators WHERE username = $1")
+        sqlx::query_as("SELECT id, password_hash FROM operators WHERE username = $1 FOR SHARE")
             .bind(username)
-            .fetch_optional(pool)
+            .fetch_optional(&mut *tx)
             .await
             .map_err(internal)?;
     // Verify against a dummy hash for unknown users, so the work done is the same.
@@ -82,9 +84,10 @@ pub async fn login(
     .bind(hash_secret(&token))
     .bind(id)
     .bind(expires_at)
-    .execute(pool)
+    .execute(&mut *tx)
     .await
     .map_err(internal)?;
+    tx.commit().await.map_err(internal)?;
     Ok((token, expires_at))
 }
 
