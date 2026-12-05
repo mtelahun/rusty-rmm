@@ -250,7 +250,7 @@ pub fn render_notifications(
             safe(
                 environments
                     .get(&n.environment_id)
-                    .unwrap_or(&n.environment_id),
+                    .unwrap_or(&n.environment_name),
             ),
             time(n.created_at.as_ref()),
             if n.read_at.is_some() {
@@ -482,6 +482,7 @@ mod tests {
         let n = |id: &str, read: bool| Notification {
             id: id.into(),
             environment_id: "e1".into(),
+            environment_name: "e1".into(),
             kind: NotificationKind::HighCpu as i32,
             created_at: ts(0),
             read_at: if read { ts(1) } else { None },

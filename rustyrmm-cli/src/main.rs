@@ -247,6 +247,14 @@ enum EnvCmd {
         environment: String,
         owner: Option<String>,
     },
+    /// Delete an Environment with no Endpoints (Admins only).
+    Delete {
+        /// Environment name or id.
+        environment: String,
+        /// The Environment's name again, to confirm.
+        #[arg(long)]
+        confirm: String,
+    },
     /// Which Operators belong to an Environment (Admins only).
     Member {
         #[command(subcommand)]
@@ -725,6 +733,21 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                         "{}",
                         details(&[("name", e.name), ("id", e.id), ("owner", e.owner)], json)
                     );
+                }
+                EnvCmd::Delete {
+                    environment,
+                    confirm,
+                } => {
+                    if confirm != environment {
+                        anyhow::bail!("--confirm must equal the Environment name exactly");
+                    }
+                    let id = environment_id(&mut api, &environment).await?;
+                    let req = api.req(DeleteEnvironmentRequest {
+                        id,
+                        confirm_name: confirm,
+                    });
+                    api.client.delete_environment(req).await.map_err(status)?;
+                    println!("Deleted Environment {environment}.");
                 }
                 EnvCmd::Policy { command } => match command {
                     PolicyCmd::Show { environment } => {

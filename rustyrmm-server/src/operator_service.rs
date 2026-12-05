@@ -160,6 +160,47 @@ impl OperatorService for OperatorApi {
         }))
     }
 
+    async fn delete_environment(
+        &self,
+        req: Request<DeleteEnvironmentRequest>,
+    ) -> Result<Response<DeleteEnvironmentResponse>, Status> {
+        require_admin(&authenticate(&self.pool, &req).await?)?;
+        let req = req.into_inner();
+        let id = parse_id(&req.id, "id")?;
+        let mut tx = self.pool.begin().await.map_err(internal)?;
+        // The row lock keeps a pairing from adding an Endpoint between the count and the delete.
+        let name: String =
+            sqlx::query_scalar("SELECT name FROM environments WHERE id = $1 FOR UPDATE")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(internal)?
+                .ok_or_else(|| Status::not_found("no such Environment"))?;
+        if req.confirm_name != name {
+            return Err(Status::invalid_argument(
+                "confirm_name does not match the Environment's name",
+            ));
+        }
+        let endpoints: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM endpoints WHERE environment_id = $1")
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(internal)?;
+        if endpoints > 0 {
+            return Err(Status::failed_precondition(format!(
+                "the Environment still has {endpoints} Endpoint(s); remove them first"
+            )));
+        }
+        sqlx::query("DELETE FROM environments WHERE id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(internal)?;
+        tx.commit().await.map_err(internal)?;
+        Ok(Response::new(DeleteEnvironmentResponse {}))
+    }
+
     async fn update_environment(
         &self,
         req: Request<UpdateEnvironmentRequest>,
@@ -626,7 +667,7 @@ impl OperatorService for OperatorApi {
         // Newest first: ids are UUIDv7, so the token is an upper bound.
         let rows: Vec<NotificationRow> = sqlx::query_as(
             "SELECT id, hostname, environment_id, kind, last_seen_at, offline_seconds, created_at,
-                    read_at, detail
+                    read_at, detail, environment_name
              FROM notifications
              WHERE operator_id = $1 AND ($2::uuid IS NULL OR id < $2)
                AND ($4 OR environment_id IN
@@ -655,6 +696,7 @@ impl OperatorService for OperatorApi {
                         created_at,
                         read_at,
                         detail,
+                        environment_name,
                     )| {
                         Notification {
                             id: id.to_string(),
@@ -667,6 +709,7 @@ impl OperatorService for OperatorApi {
                             created_at: Some(ts(created_at)),
                             read_at: read_at.map(ts),
                             detail: detail.unwrap_or_default(),
+                            environment_name,
                         }
                     },
                 )
@@ -1830,6 +1873,7 @@ type NotificationRow = (
     DateTime<Utc>,
     Option<DateTime<Utc>>,
     Option<String>,
+    String,
 );
 
 /// Endpoint columns, its alert settings and latest Inventory (encoded), if any.
@@ -4936,8 +4980,8 @@ mod tests {
             let id = Uuid::now_v7();
             sqlx::query(
                 "INSERT INTO notifications (id, operator_id, environment_id, hostname, kind,
-                                            last_seen_at, offline_seconds)
-                 VALUES ($1, $2, $3, 'h', $4, now(), CASE WHEN $4 = 2 THEN 90 END)",
+                                            last_seen_at, offline_seconds, environment_name)
+                 VALUES ($1, $2, $3, 'h', $4, now(), CASE WHEN $4 = 2 THEN 90 END, 'e')",
             )
             .bind(id)
             .bind(owner)
@@ -6334,5 +6378,169 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::NotFound);
+    }
+
+    #[sqlx::test]
+    async fn delete_environment_needs_an_empty_environment_and_the_name(pool: PgPool) {
+        let (mut client, pool) = start(pool).await;
+        let admin = login(&mut client, "admin", PASSWORD).await.unwrap();
+        add_user(&mut client, &admin, "bob").await;
+        let bob = login(&mut client, "bob", PASSWORD).await.unwrap();
+        let id = |name: &str| {
+            let mut client = client.clone();
+            let (name, admin) = (name.to_owned(), admin.clone());
+            async move {
+                client
+                    .create_environment(authed(
+                        CreateEnvironmentRequest {
+                            name,
+                            owner: String::new(),
+                        },
+                        &admin,
+                    ))
+                    .await
+                    .unwrap()
+                    .into_inner()
+                    .id
+            }
+        };
+        let (full, empty) = (id("full").await, id("empty").await);
+        let delete = |id: &str, confirm: &str, token: &str| {
+            authed(
+                DeleteEnvironmentRequest {
+                    id: id.into(),
+                    confirm_name: confirm.into(),
+                },
+                token,
+            )
+        };
+        let full_id: Uuid = full.parse().unwrap();
+        let empty_id: Uuid = empty.parse().unwrap();
+        // A revoked Endpoint still blocks the delete.
+        sqlx::query(
+            "INSERT INTO endpoints (id, environment_id, hostname, revoked_at)
+             VALUES ($1, $2, 'h', now())",
+        )
+        .bind(Uuid::now_v7())
+        .bind(full_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let err = client
+            .delete_environment(delete(&full, "full", &admin))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        assert!(err.message().contains('1'));
+
+        let token = client
+            .create_pairing_token(authed(
+                CreatePairingTokenRequest {
+                    environment_id: empty.clone(),
+                    ttl: None,
+                },
+                &admin,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        let operator: Uuid = sqlx::query_scalar("SELECT id FROM operators WHERE username = 'bob'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        for sql in [
+            "INSERT INTO environment_members (environment_id, operator_id) VALUES ($1, $2)",
+            "INSERT INTO environment_alert_recipients (environment_id, operator_id) VALUES ($1, $2)",
+        ] {
+            sqlx::query(sql)
+                .bind(empty_id)
+                .bind(operator)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO notifications (id, operator_id, environment_id, hostname, kind,
+                                        last_seen_at, environment_name)
+             VALUES ($1, $2, $3, 'h', 1, now(), 'empty')",
+        )
+        .bind(Uuid::now_v7())
+        .bind(operator)
+        .bind(empty_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        assert_eq!(
+            code(
+                client
+                    .delete_environment(delete(&empty, "empty", &bob))
+                    .await
+            ),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            code(
+                client
+                    .delete_environment(delete(&empty, "Empty", &admin))
+                    .await
+            ),
+            tonic::Code::InvalidArgument
+        );
+        let unknown = Uuid::now_v7().to_string();
+        assert_eq!(
+            code(
+                client
+                    .delete_environment(delete(&unknown, "x", &admin))
+                    .await
+            ),
+            tonic::Code::NotFound
+        );
+        let count = |sql: &'static str| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_scalar::<_, i64>(sql)
+                    .bind(empty_id)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(
+            count("SELECT count(*) FROM environments WHERE id = $1").await,
+            1
+        );
+
+        client
+            .delete_environment(delete(&empty, "empty", &admin))
+            .await
+            .unwrap();
+        for sql in [
+            "SELECT count(*) FROM environments WHERE id = $1",
+            "SELECT count(*) FROM pairing_tokens WHERE environment_id = $1",
+            "SELECT count(*) FROM environment_members WHERE environment_id = $1",
+            "SELECT count(*) FROM environment_alert_recipients WHERE environment_id = $1",
+        ] {
+            assert_eq!(count(sql).await, 0, "{sql}");
+        }
+        assert_eq!(pairing::redeem(&pool, &token.secret).await.unwrap(), None);
+        // The Notification survives with the Environment's name; Admins still see it.
+        let (admin_id,): (Uuid,) =
+            sqlx::query_as("SELECT id FROM operators WHERE username = 'admin'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        sqlx::query("UPDATE notifications SET operator_id = $1")
+            .bind(admin_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let listed = client
+            .list_notifications(authed(ListNotificationsRequest::default(), &admin))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(listed.notifications.len(), 1);
+        assert_eq!(listed.notifications[0].environment_name, "empty");
     }
 }

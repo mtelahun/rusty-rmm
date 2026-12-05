@@ -125,7 +125,54 @@ export function Environments({ isAdmin, onSessionEnded }: { isAdmin: boolean; on
       {current && <UpdatePolicySettings key={current.id} environment={current} failed={failed} />}
       {current && isAdmin && <AlertSettings key={current.id} environment={current} saved={load} failed={failed} />}
       {current && <PairingTokens key={current.id} environment={current} failed={failed} />}
+      {current && isAdmin && (
+        <DeleteEnvironment
+          key={current.id}
+          environment={current}
+          deleted={() => {
+            setSelected("");
+            load();
+          }}
+          failed={failed}
+        />
+      )}
     </main>
+  );
+}
+
+function DeleteEnvironment({ environment, deleted, failed }: { environment: Environment; deleted: () => void; failed: (e: unknown) => void }) {
+  const [confirming, setConfirming] = useState(false);
+  const [typed, setTyped] = useState("");
+  const remove = (e: Event) => {
+    e.preventDefault();
+    api.deleteEnvironment({ id: environment.id, confirmName: typed }).then(deleted).catch(failed);
+  };
+  return (
+    <section>
+      {confirming ? (
+        <form class="inline" onSubmit={remove}>
+          <label>
+            Type {environment.name} to delete it{" "}
+            <input
+              value={typed}
+              onInput={(e) => {
+                setTyped(e.currentTarget.value);
+              }}
+            />
+          </label>
+          <button type="submit" disabled={typed !== environment.name}>
+            Confirm delete
+          </button>
+          <button type="button" onClick={() => setConfirming(false)}>
+            Cancel
+          </button>
+        </form>
+      ) : (
+        <button type="button" onClick={() => setConfirming(true)}>
+          Delete {environment.name}
+        </button>
+      )}
+    </section>
   );
 }
 
