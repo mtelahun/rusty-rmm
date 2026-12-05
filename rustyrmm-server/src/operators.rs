@@ -202,7 +202,7 @@ pub enum SetAdminError {
     Db(#[from] sqlx::Error),
 }
 
-/// Adds or removes an Operator from the Admin group. The last Admin can't be removed.
+/// Adds or removes an Operator from the Admin group. The last enabled Admin can't be removed.
 pub async fn set_admin(
     pool: &PgPool,
     actor: &str,
@@ -212,7 +212,7 @@ pub async fn set_admin(
     let mut tx = pool.begin().await?;
     // Locking every Admin row makes concurrent removals take turns, so each sees the other's result.
     let admins: Vec<String> =
-        sqlx::query_scalar("SELECT username FROM operators WHERE is_admin ORDER BY id FOR UPDATE")
+        sqlx::query_scalar("SELECT username FROM operators WHERE is_admin AND disabled_at IS NULL ORDER BY id FOR UPDATE")
             .fetch_all(&mut *tx)
             .await?;
     if !is_admin && admins.len() == 1 && admins[0] == username {
@@ -240,6 +240,52 @@ pub async fn set_admin(
         },
     )
     .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Disables or enables an Operator. Disabling ends their sign-in sessions and drops their queued
+/// email; the last enabled Admin can't be disabled. Repeating either is a no-op.
+pub async fn set_disabled(
+    pool: &PgPool,
+    username: &str,
+    disabled: bool,
+) -> Result<(), SetAdminError> {
+    let mut tx = pool.begin().await?;
+    // Same lock as set_admin, so a disable and an Admin removal can't both pass the guard.
+    let admins: Vec<String> = sqlx::query_scalar(
+        "SELECT username FROM operators WHERE is_admin AND disabled_at IS NULL ORDER BY id FOR UPDATE",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    if disabled && admins.len() == 1 && admins[0] == username {
+        return Err(SetAdminError::LastAdmin);
+    }
+    let id: Option<Uuid> = sqlx::query_scalar(
+        "UPDATE operators
+         SET disabled_at = CASE WHEN $2 THEN coalesce(disabled_at, now()) END
+         WHERE username = $1 RETURNING id",
+    )
+    .bind(username)
+    .bind(disabled)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(id) = id else {
+        return Err(SetAdminError::NoSuchOperator(username.to_owned()));
+    };
+    if disabled {
+        sqlx::query(
+            "UPDATE operator_sessions SET revoked_at = now()
+             WHERE operator_id = $1 AND revoked_at IS NULL",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("DELETE FROM email_outbox WHERE operator_id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+    }
     tx.commit().await?;
     Ok(())
 }

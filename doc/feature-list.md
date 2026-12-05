@@ -39,8 +39,9 @@ real-time monitoring:
 - process list - PID, name, PPID, state, memory usage, cpu usage, disk usage, net usage, command line
 - Webhook Notifications - an Environment's webhooks (Slack, Teams or signed generic JSON) get one post per check run's digest, retried for 24 hours (`rustyrmm env webhook add|list|rm|test`; Admins only; needs `--public-url`)
 - Alerts and Notifications from the CLI - `rustyrmm alert list|resolve|snooze|note` and `rustyrmm notification list|read [--all]`
-- Audit log of Operator actions - one Audit entry per successful Command, Update Install, Agent update, Hold, Pairing Token, Webhook, Revoke and delete, and one per Environment, member, alert setting, update policy, Alert (resolve, snooze), Operator, Admin, password and sign-in change (actor, action, Environment, target, details; scripts cut at 1,024 characters; no secrets), kept a year; `rustyrmm audit list [--env <name or id>]` shows the latest 50, Operators see only their own Environments' entries
+- Audit log of Operator actions - one Audit entry per successful Command, Update Install, Agent update, Hold, Pairing Token, Webhook, Revoke and delete, and one per Environment, member, alert setting, update policy, Alert (resolve, snooze), Operator, Admin, password and sign-in change (actor, action, Environment, target, details; scripts cut at 1,024 characters; no secrets), kept a year; `rustyrmm audit list [--env <name or id>]` shows the latest 50; the web has an Admin-only Audit page (filter by Environment) and an Audit section on each Environment, Operators see only their own Environments' entries
 
 ## Security
 
+- Operators change their own password (`rustyrmm operator password`, or the Change your password form on the web UI Operators page; ends their other sign-in sessions) and Admins reset another Operator's password (`rustyrmm operator reset-password <username>`, or Reset password in the web UI Operators table; ends all of that Operator's sign-in sessions)
 - Operator logins are locked for 15 minutes after 5 failures per username or 20 per IP address

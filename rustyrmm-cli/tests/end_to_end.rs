@@ -399,6 +399,36 @@ async fn operator_pairs_an_agent_and_runs_a_command(pool: PgPool) {
         assert!(help.contains("--reboot") && help.contains("always"));
     }
 
+    {
+        let r = rig.clone();
+        let (add, disable, listed, enable) = blocking(move || {
+            let add = r.cli_with_stdin(
+                &[
+                    "operator",
+                    "add",
+                    "bob",
+                    "bob@example.com",
+                    "--password-stdin",
+                ],
+                PASSWORD,
+            );
+            let disable = r.cli(&["operator", "disable", "bob"]);
+            let listed = r.json(&["operator", "list"]);
+            let enable = r.cli(&["operator", "enable", "bob"]);
+            (add, disable, listed, enable)
+        })
+        .await;
+        assert!(add.status.success());
+        assert!(disable.status.success() && enable.status.success());
+        let bob = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["username"] == "bob")
+            .unwrap();
+        assert_eq!(bob["disabled"], "true");
+    }
+
     let r = rig.clone();
     let (logout, after_logout) =
         blocking(move || (r.cli(&["logout"]), r.cli(&["env", "list"]))).await;

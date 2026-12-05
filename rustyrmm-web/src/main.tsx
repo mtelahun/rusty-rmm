@@ -3,6 +3,7 @@ import { useEffect, useState } from "preact/hooks";
 import { ComplianceState, type Endpoint, type Environment } from "./gen/rustyrmm/operator/v1/operator_pb";
 import { all, api, COMPLIANCE_LABELS, message, needsLogin, when } from "./api";
 import { Environments, Operators } from "./admin";
+import { Audit } from "./audit";
 import { AlertBell, AlertsOverview } from "./alerts";
 import { EndpointDetail } from "./detail";
 import { Notifications } from "./notifications";
@@ -92,6 +93,7 @@ function App() {
           {nav("#", "Endpoints", hash === "" || hash === "#" || detailId !== undefined)}
           {nav("#/environments", "Environments", hash === "#/environments")}
           {nav("#/operators", "Operators", hash === "#/operators")}
+          {isAdmin && nav("#/audit", "Audit", hash === "#/audit")}
         </nav>
         <div class="header-actions">
           <AlertBell count={alertCount} notificationCount={notificationCount} />
@@ -114,6 +116,8 @@ function App() {
         <Notifications onSessionEnded={endSession} onChanged={refreshNotificationCount} />
       ) : hash === "#/operators" ? (
         <Operators isAdmin={isAdmin} onSessionEnded={endSession} />
+      ) : isAdmin && hash === "#/audit" ? (
+        <Audit onSessionEnded={endSession} />
       ) : noAccess ? (
         <main>
           <p class="muted">You do not have access to any Environments. Ask an Administrator to add you.</p>
