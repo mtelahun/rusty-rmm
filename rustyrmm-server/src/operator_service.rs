@@ -104,24 +104,31 @@ impl OperatorService for OperatorApi {
         &self,
         req: Request<AddOperatorRequest>,
     ) -> Result<Response<AddOperatorResponse>, Status> {
-        require_admin(&authenticate(&self.pool, &req).await?)?;
+        let operator = authenticate(&self.pool, &req).await?;
+        require_admin(&operator)?;
         let AddOperatorRequest {
             username,
             password,
             email,
         } = req.into_inner();
-        let id = operators::add_operator(&self.pool, &username, &password, &email)
-            .await
-            .map_err(|e| match e {
-                AddOperatorError::UsernameTaken(_) | AddOperatorError::EmailTaken(_) => {
-                    Status::already_exists(e.to_string())
-                }
-                AddOperatorError::InvalidUsername
-                | AddOperatorError::PasswordTooShort
-                | AddOperatorError::EmptyEmail
-                | AddOperatorError::InvalidEmail => Status::invalid_argument(e.to_string()),
-                e => internal(e),
-            })?;
+        let id = operators::add_operator_as(
+            &self.pool,
+            Some(&operator.username),
+            &username,
+            &password,
+            &email,
+        )
+        .await
+        .map_err(|e| match e {
+            AddOperatorError::UsernameTaken(_) | AddOperatorError::EmailTaken(_) => {
+                Status::already_exists(e.to_string())
+            }
+            AddOperatorError::InvalidUsername
+            | AddOperatorError::PasswordTooShort
+            | AddOperatorError::EmptyEmail
+            | AddOperatorError::InvalidEmail => Status::invalid_argument(e.to_string()),
+            e => internal(e),
+        })?;
         Ok(Response::new(AddOperatorResponse {
             operator_id: id.to_string(),
         }))
@@ -131,7 +138,8 @@ impl OperatorService for OperatorApi {
         &self,
         req: Request<CreateEnvironmentRequest>,
     ) -> Result<Response<Environment>, Status> {
-        require_admin(&authenticate(&self.pool, &req).await?)?;
+        let operator = authenticate(&self.pool, &req).await?;
+        require_admin(&operator)?;
         let req = req.into_inner();
         let name = req.name.trim().to_owned();
         let owner = normalise_owner(&req.owner)?;
@@ -141,6 +149,7 @@ impl OperatorService for OperatorApi {
             ));
         }
         let id = Uuid::now_v7();
+        let mut tx = self.pool.begin().await.map_err(internal)?;
         let (created_at, offline_threshold_minutes, cpu, memory, disk): (
             DateTime<Utc>,
             i32,
@@ -155,7 +164,7 @@ impl OperatorService for OperatorApi {
         .bind(id)
         .bind(&name)
         .bind(&owner)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await
         .map_err(|e| match e {
             sqlx::Error::Database(db) if db.is_unique_violation() => {
@@ -163,6 +172,20 @@ impl OperatorService for OperatorApi {
             }
             e => internal(e),
         })?;
+        audit::record(
+            &mut *tx,
+            audit::Entry {
+                actor: &operator.username,
+                action: audit::CREATE_ENVIRONMENT,
+                environment_id: Some(id),
+                target_id: Some(id),
+                target_name: &name,
+                detail: json!({ "name": name, "owner": owner }),
+            },
+        )
+        .await
+        .map_err(internal)?;
+        tx.commit().await.map_err(internal)?;
         Ok(Response::new(Environment {
             id: id.to_string(),
             name,
@@ -241,15 +264,34 @@ impl OperatorService for OperatorApi {
         let id = parse_id(&req.id, "id")?;
         let owner = normalise_owner(&req.owner)?;
         self.require_environment(&operator, id).await?;
-        sqlx::query_scalar::<_, Uuid>(
-            "UPDATE environments SET owner = $2 WHERE id = $1 RETURNING id",
+        let mut tx = self.pool.begin().await.map_err(internal)?;
+        let (name, old_owner): (String, Option<String>) =
+            sqlx::query_as("SELECT name, owner FROM environments WHERE id = $1 FOR UPDATE")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(internal)?
+                .ok_or_else(|| Status::not_found("no such Environment"))?;
+        sqlx::query("UPDATE environments SET owner = $2 WHERE id = $1")
+            .bind(id)
+            .bind(&owner)
+            .execute(&mut *tx)
+            .await
+            .map_err(internal)?;
+        audit::record(
+            &mut *tx,
+            audit::Entry {
+                actor: &operator.username,
+                action: audit::UPDATE_ENVIRONMENT,
+                environment_id: Some(id),
+                target_id: Some(id),
+                target_name: &name,
+                detail: json!({ "old_owner": old_owner, "new_owner": owner }),
+            },
         )
-        .bind(id)
-        .bind(owner)
-        .fetch_optional(&self.pool)
         .await
-        .map_err(internal)?
-        .ok_or_else(|| Status::not_found("no such Environment"))?;
+        .map_err(internal)?;
+        tx.commit().await.map_err(internal)?;
         let row: EnvironmentRow = sqlx::query_as(&format!("{ENVIRONMENT_SELECT} WHERE e.id = $1"))
             .bind(id)
             .fetch_one(&self.pool)
@@ -343,15 +385,22 @@ impl OperatorService for OperatorApi {
         .execute(&mut *tx)
         .await
         .map_err(internal)?;
-        sqlx::query(
-            "INSERT INTO update_policy_audit (environment_id, operator_username, old_policy, new_policy)
-             VALUES ($1, $2, $3, $4)",
+        let name: String = sqlx::query_scalar("SELECT name FROM environments WHERE id = $1")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(internal)?;
+        audit::record(
+            &mut *tx,
+            audit::Entry {
+                actor: &operator.username,
+                action: audit::SET_UPDATE_POLICY,
+                environment_id: Some(id),
+                target_id: Some(id),
+                target_name: &name,
+                detail: json!({ "old": update_policy_json(&old), "new": update_policy_json(&policy) }),
+            },
         )
-        .bind(id)
-        .bind(&operator.username)
-        .bind(update_policy_json(&old))
-        .bind(update_policy_json(&policy))
-        .execute(&mut *tx)
         .await
         .map_err(internal)?;
         tx.commit().await.map_err(internal)?;
@@ -362,7 +411,8 @@ impl OperatorService for OperatorApi {
         &self,
         req: Request<SetEnvironmentAlertSettingsRequest>,
     ) -> Result<Response<Environment>, Status> {
-        require_admin(&authenticate(&self.pool, &req).await?)?;
+        let operator = authenticate(&self.pool, &req).await?;
+        require_admin(&operator)?;
         let req = req.into_inner();
         let id = parse_id(&req.environment_id, "environment_id")?;
         let minutes = threshold(req.offline_threshold_minutes)?;
@@ -388,27 +438,24 @@ impl OperatorService for OperatorApi {
             }
         }
         let mut tx = self.pool.begin().await.map_err(internal)?;
-        let found = sqlx::query(
+        let name: String = sqlx::query_scalar(
             "UPDATE environments SET offline_threshold_minutes = $2,
                     cpu_threshold_percent = coalesce($3, cpu_threshold_percent),
                     memory_threshold_percent = coalesce($4, memory_threshold_percent),
                     disk_threshold_percent = coalesce($5, disk_threshold_percent),
                     watched_services = coalesce($6, watched_services)
-                 WHERE id = $1",
+                 WHERE id = $1 RETURNING name",
         )
         .bind(id)
         .bind(minutes)
         .bind(cpu)
         .bind(memory)
         .bind(disk)
-        .bind(services)
-        .execute(&mut *tx)
+        .bind(&services)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(internal)?
-        .rows_affected();
-        if found == 0 {
-            return Err(Status::not_found("no such Environment"));
-        }
+        .ok_or_else(|| Status::not_found("no such Environment"))?;
         sqlx::query("DELETE FROM environment_alert_recipients WHERE environment_id = $1")
             .bind(id)
             .execute(&mut *tx)
@@ -448,6 +495,31 @@ impl OperatorService for OperatorApi {
             .await
             .map_err(internal)?;
         }
+        let recipients: Vec<_> = req
+            .alert_recipients
+            .iter()
+            .map(|r| json!({ "username": r.username, "dashboard": r.dashboard, "email": r.email }))
+            .collect();
+        audit::record(
+            &mut *tx,
+            audit::Entry {
+                actor: &operator.username,
+                action: audit::SET_ENVIRONMENT_ALERT_SETTINGS,
+                environment_id: Some(id),
+                target_id: Some(id),
+                target_name: &name,
+                detail: json!({
+                    "offline_threshold_minutes": minutes,
+                    "cpu_threshold_percent": cpu,
+                    "memory_threshold_percent": memory,
+                    "disk_threshold_percent": disk,
+                    "watched_services": services,
+                    "alert_recipients": recipients,
+                }),
+            },
+        )
+        .await
+        .map_err(internal)?;
         tx.commit().await.map_err(internal)?;
         let row: EnvironmentRow = sqlx::query_as(&format!("{ENVIRONMENT_SELECT} WHERE e.id = $1"))
             .bind(id)
@@ -770,19 +842,35 @@ impl OperatorService for OperatorApi {
         let id = parse_id(&req.endpoint_id, "endpoint_id")?;
         self.require_endpoint(&operator, id).await?;
         let minutes = req.offline_threshold_minutes.map(threshold).transpose()?;
-        let found = sqlx::query(
-            "UPDATE endpoints SET alerts_enabled = $2, offline_threshold_minutes = $3 WHERE id = $1",
+        let mut tx = self.pool.begin().await.map_err(internal)?;
+        let (environment_id, hostname): (Uuid, String) = sqlx::query_as(
+            "UPDATE endpoints SET alerts_enabled = $2, offline_threshold_minutes = $3 WHERE id = $1
+             RETURNING environment_id, hostname",
         )
         .bind(id)
         .bind(req.alerts_enabled)
         .bind(minutes)
-        .execute(&self.pool)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(internal)?
-        .rows_affected();
-        if found == 0 {
-            return Err(no_endpoint());
-        }
+        .ok_or_else(no_endpoint)?;
+        audit::record(
+            &mut *tx,
+            audit::Entry {
+                actor: &operator.username,
+                action: audit::SET_ENDPOINT_ALERT_SETTINGS,
+                environment_id: Some(environment_id),
+                target_id: Some(id),
+                target_name: &hostname,
+                detail: json!({
+                    "alerts_enabled": req.alerts_enabled,
+                    "offline_threshold_minutes": minutes,
+                }),
+            },
+        )
+        .await
+        .map_err(internal)?;
+        tx.commit().await.map_err(internal)?;
         let row: EndpointRow = sqlx::query_as(&format!("{ENDPOINT_SELECT} WHERE e.id = $1"))
             .bind(id)
             .fetch_one(&self.pool)
@@ -1028,11 +1116,31 @@ impl OperatorService for OperatorApi {
         let operator = authenticate(&self.pool, &req).await?;
         let id = parse_id(&req.into_inner().id, "id")?;
         self.require_open_alert(&operator, id).await?;
-        sqlx::query("UPDATE alerts SET resolved_at = now(), resolved_by_hand = true WHERE id = $1")
-            .bind(id)
-            .execute(&self.pool)
-            .await
-            .map_err(internal)?;
+        let mut tx = self.pool.begin().await.map_err(internal)?;
+        let (environment_id, hostname): (Uuid, String) = sqlx::query_as(
+            "WITH u AS (UPDATE alerts SET resolved_at = now(), resolved_by_hand = true
+                        WHERE id = $1 RETURNING endpoint_id)
+             SELECT e.environment_id, e.hostname FROM u JOIN endpoints e ON e.id = u.endpoint_id",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| Status::not_found("no such Alert"))?;
+        audit::record(
+            &mut *tx,
+            audit::Entry {
+                actor: &operator.username,
+                action: audit::RESOLVE_ALERT,
+                environment_id: Some(environment_id),
+                target_id: Some(id),
+                target_name: &hostname,
+                detail: json!({ "alert_id": id.to_string() }),
+            },
+        )
+        .await
+        .map_err(internal)?;
+        tx.commit().await.map_err(internal)?;
         Ok(Response::new(self.get_alert(id).await?))
     }
 
@@ -1040,11 +1148,32 @@ impl OperatorService for OperatorApi {
         let operator = authenticate(&self.pool, &req).await?;
         let id = parse_id(&req.into_inner().id, "id")?;
         self.require_open_alert(&operator, id).await?;
-        sqlx::query("UPDATE alerts SET snoozed_until = now() + interval '12 hours' WHERE id = $1")
-            .bind(id)
-            .execute(&self.pool)
-            .await
-            .map_err(internal)?;
+        let mut tx = self.pool.begin().await.map_err(internal)?;
+        let (environment_id, hostname, until): (Uuid, String, DateTime<Utc>) = sqlx::query_as(
+            "WITH u AS (UPDATE alerts SET snoozed_until = now() + interval '12 hours'
+                        WHERE id = $1 RETURNING endpoint_id, snoozed_until)
+             SELECT e.environment_id, e.hostname, u.snoozed_until
+             FROM u JOIN endpoints e ON e.id = u.endpoint_id",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| Status::not_found("no such Alert"))?;
+        audit::record(
+            &mut *tx,
+            audit::Entry {
+                actor: &operator.username,
+                action: audit::SNOOZE_ALERT,
+                environment_id: Some(environment_id),
+                target_id: Some(id),
+                target_name: &hostname,
+                detail: json!({ "alert_id": id.to_string(), "snoozed_until": until.to_rfc3339() }),
+            },
+        )
+        .await
+        .map_err(internal)?;
+        tx.commit().await.map_err(internal)?;
         Ok(Response::new(self.get_alert(id).await?))
     }
 
@@ -2184,9 +2313,10 @@ impl OperatorService for OperatorApi {
         &self,
         req: Request<SetAdminRequest>,
     ) -> Result<Response<SetAdminResponse>, Status> {
-        require_admin(&authenticate(&self.pool, &req).await?)?;
+        let operator = authenticate(&self.pool, &req).await?;
+        require_admin(&operator)?;
         let SetAdminRequest { username, is_admin } = req.into_inner();
-        operators::set_admin(&self.pool, &username, is_admin)
+        operators::set_admin(&self.pool, &operator.username, &username, is_admin)
             .await
             .map_err(|e| match e {
                 SetAdminError::NoSuchOperator(_) => Status::not_found(e.to_string()),
@@ -2227,6 +2357,7 @@ impl OperatorService for OperatorApi {
         } = req.into_inner();
         operators::change_password(
             &self.pool,
+            &operator.username,
             operator.id,
             &current_password,
             &new_password,
@@ -2247,12 +2378,13 @@ impl OperatorService for OperatorApi {
         &self,
         req: Request<ResetPasswordRequest>,
     ) -> Result<Response<ResetPasswordResponse>, Status> {
-        require_admin(&authenticate(&self.pool, &req).await?)?;
+        let operator = authenticate(&self.pool, &req).await?;
+        require_admin(&operator)?;
         let ResetPasswordRequest {
             username,
             new_password,
         } = req.into_inner();
-        operators::reset_password(&self.pool, &username, &new_password)
+        operators::reset_password(&self.pool, &operator.username, &username, &new_password)
             .await
             .map_err(|e| match e {
                 ResetPasswordError::NoSuchOperator(_) => Status::not_found(e.to_string()),
@@ -2268,19 +2400,40 @@ impl OperatorService for OperatorApi {
         &self,
         req: Request<EnvironmentMemberRequest>,
     ) -> Result<Response<EnvironmentMemberResponse>, Status> {
-        require_admin(&authenticate(&self.pool, &req).await?)?;
+        let operator = authenticate(&self.pool, &req).await?;
+        require_admin(&operator)?;
         let req = req.into_inner();
         let environment_id = parse_id(&req.environment_id, "environment_id")?;
         let operator_id = self.member_ids(environment_id, &req.username).await?;
+        let mut tx = self.pool.begin().await.map_err(internal)?;
         sqlx::query(
             "INSERT INTO environment_members (environment_id, operator_id) VALUES ($1, $2)
              ON CONFLICT DO NOTHING",
         )
         .bind(environment_id)
         .bind(operator_id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(internal)?;
+        let name: String = sqlx::query_scalar("SELECT name FROM environments WHERE id = $1")
+            .bind(environment_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(internal)?;
+        audit::record(
+            &mut *tx,
+            audit::Entry {
+                actor: &operator.username,
+                action: audit::ADD_ENVIRONMENT_MEMBER,
+                environment_id: Some(environment_id),
+                target_id: Some(operator_id),
+                target_name: &req.username,
+                detail: json!({ "username": req.username, "environment": name }),
+            },
+        )
+        .await
+        .map_err(internal)?;
+        tx.commit().await.map_err(internal)?;
         Ok(Response::new(EnvironmentMemberResponse {}))
     }
 
@@ -2288,18 +2441,39 @@ impl OperatorService for OperatorApi {
         &self,
         req: Request<EnvironmentMemberRequest>,
     ) -> Result<Response<EnvironmentMemberResponse>, Status> {
-        require_admin(&authenticate(&self.pool, &req).await?)?;
+        let operator = authenticate(&self.pool, &req).await?;
+        require_admin(&operator)?;
         let req = req.into_inner();
         let environment_id = parse_id(&req.environment_id, "environment_id")?;
         let operator_id = self.member_ids(environment_id, &req.username).await?;
+        let mut tx = self.pool.begin().await.map_err(internal)?;
         sqlx::query(
             "DELETE FROM environment_members WHERE environment_id = $1 AND operator_id = $2",
         )
         .bind(environment_id)
         .bind(operator_id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(internal)?;
+        let name: String = sqlx::query_scalar("SELECT name FROM environments WHERE id = $1")
+            .bind(environment_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(internal)?;
+        audit::record(
+            &mut *tx,
+            audit::Entry {
+                actor: &operator.username,
+                action: audit::REMOVE_ENVIRONMENT_MEMBER,
+                environment_id: Some(environment_id),
+                target_id: Some(operator_id),
+                target_name: &req.username,
+                detail: json!({ "username": req.username, "environment": name }),
+            },
+        )
+        .await
+        .map_err(internal)?;
+        tx.commit().await.map_err(internal)?;
         Ok(Response::new(EnvironmentMemberResponse {}))
     }
 }
@@ -3902,7 +4076,9 @@ mod tests {
         operators::add_operator(&pool, "admin", PASSWORD, "admin@example.com")
             .await
             .unwrap();
-        operators::set_admin(&pool, "admin", true).await.unwrap();
+        operators::set_admin(&pool, "admin", "admin", true)
+            .await
+            .unwrap();
         let env = Uuid::now_v7();
         sqlx::query("INSERT INTO environments (id, name) VALUES ($1, 'lab')")
             .bind(env)
@@ -7148,8 +7324,8 @@ mod tests {
 
         // Each change is audited.
         let audit: Vec<(String, Uuid, serde_json::Value, serde_json::Value)> = sqlx::query_as(
-            "SELECT operator_username, environment_id, old_policy, new_policy
-             FROM update_policy_audit ORDER BY id",
+            "SELECT actor, environment_id, detail->'old', detail->'new'
+             FROM audit_log WHERE action = 'set_update_policy' ORDER BY id",
         )
         .fetch_all(&pool)
         .await
@@ -7203,7 +7379,7 @@ mod tests {
             .await
             .unwrap();
         let (policies, audits): (i64, i64) = sqlx::query_as(
-            "SELECT (SELECT count(*) FROM update_policies), (SELECT count(*) FROM update_policy_audit)",
+            "SELECT (SELECT count(*) FROM update_policies), (SELECT count(*) FROM audit_log WHERE action = 'set_update_policy')",
         )
         .fetch_one(&pool)
         .await
@@ -8023,6 +8199,10 @@ mod tests {
             .fetch_one(&pool)
             .await
             .unwrap();
+        sqlx::query("DELETE FROM audit_log")
+            .execute(&pool)
+            .await
+            .unwrap();
         let run = |ep: Uuid| {
             authed(
                 RunCommandRequest {
@@ -8226,6 +8406,10 @@ mod tests {
             ))
             .await
             .unwrap();
+        sqlx::query("DELETE FROM audit_log")
+            .execute(&pool)
+            .await
+            .unwrap();
         let entry = |env: Option<Uuid>, name: &'static str| {
             let pool = pool.clone();
             async move {
@@ -8318,6 +8502,607 @@ mod tests {
                 .unwrap()
         )
         .is_empty());
+    }
+
+    async fn audit_count(pool: &PgPool) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM audit_log")
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    /// The entries of one action, oldest first: actor, Environment, target id, target name, detail.
+    async fn audit_of(
+        pool: &PgPool,
+        action: &str,
+    ) -> Vec<(
+        String,
+        Option<Uuid>,
+        Option<Uuid>,
+        String,
+        serde_json::Value,
+    )> {
+        sqlx::query_as(
+            "SELECT actor, environment_id, target_id, target_name, detail
+             FROM audit_log WHERE action = $1 ORDER BY id",
+        )
+        .bind(action)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    #[sqlx::test]
+    async fn environment_member_policy_and_alert_actions_are_audited(pool: PgPool) {
+        let (mut client, pool) = start(pool).await;
+        let admin = login(&mut client, "admin", PASSWORD).await.unwrap();
+        add_user(&mut client, &admin, "bob").await;
+        let bob = login(&mut client, "bob", PASSWORD).await.unwrap();
+
+        // create_environment, update_environment
+        let before = audit_count(&pool).await;
+        assert!(client
+            .create_environment(authed(
+                CreateEnvironmentRequest {
+                    name: " ".into(),
+                    owner: String::new()
+                },
+                &admin
+            ))
+            .await
+            .is_err());
+        assert_eq!(audit_count(&pool).await, before);
+        let env: Uuid = client
+            .create_environment(authed(
+                CreateEnvironmentRequest {
+                    name: "lab".into(),
+                    owner: "Acme".into(),
+                },
+                &admin,
+            ))
+            .await
+            .unwrap()
+            .into_inner()
+            .id
+            .parse()
+            .unwrap();
+        assert_eq!(audit_count(&pool).await, before + 1);
+        let rows = audit_of(&pool, "create_environment").await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (rows[0].0.as_str(), rows[0].1, rows[0].2, rows[0].3.as_str()),
+            ("admin", Some(env), Some(env), "lab")
+        );
+        assert_eq!(rows[0].4, json!({ "name": "lab", "owner": "Acme" }));
+        let update = |id: String, token: &str| {
+            authed(
+                UpdateEnvironmentRequest {
+                    id,
+                    owner: "Beta".into(),
+                },
+                token,
+            )
+        };
+        let before = audit_count(&pool).await;
+        assert!(client
+            .update_environment(update(Uuid::now_v7().to_string(), &admin))
+            .await
+            .is_err());
+        assert!(client
+            .update_environment(update(env.to_string(), &bob))
+            .await
+            .is_err());
+        assert_eq!(audit_count(&pool).await, before);
+        client
+            .update_environment(update(env.to_string(), &admin))
+            .await
+            .unwrap();
+        let rows = audit_of(&pool, "update_environment").await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].0.as_str(), rows[0].1), ("admin", Some(env)));
+        assert_eq!(
+            rows[0].4,
+            json!({ "old_owner": "Acme", "new_owner": "Beta" })
+        );
+
+        // add_environment_member, remove_environment_member
+        let member = |username: &str, env: Uuid| EnvironmentMemberRequest {
+            environment_id: env.to_string(),
+            username: username.into(),
+        };
+        let before = audit_count(&pool).await;
+        assert!(client
+            .add_environment_member(authed(member("nobody", env), &admin))
+            .await
+            .is_err());
+        assert!(client
+            .add_environment_member(authed(member("bob", env), &bob))
+            .await
+            .is_err());
+        assert!(client
+            .remove_environment_member(authed(member("nobody", env), &admin))
+            .await
+            .is_err());
+        assert_eq!(audit_count(&pool).await, before);
+        let bob_id: Uuid = sqlx::query_scalar("SELECT id FROM operators WHERE username = 'bob'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        for (action, remove) in [
+            ("add_environment_member", false),
+            ("remove_environment_member", true),
+        ] {
+            let req = authed(member("bob", env), &admin);
+            if remove {
+                client.remove_environment_member(req).await.unwrap();
+            } else {
+                client.add_environment_member(req).await.unwrap();
+            }
+            let rows = audit_of(&pool, action).await;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(
+                (rows[0].0.as_str(), rows[0].1, rows[0].2, rows[0].3.as_str()),
+                ("admin", Some(env), Some(bob_id), "bob")
+            );
+            assert_eq!(
+                rows[0].4,
+                json!({ "username": "bob", "environment": "lab" })
+            );
+        }
+
+        // set_environment_alert_settings
+        let settings = |token: &str, minutes: u32| {
+            authed(
+                SetEnvironmentAlertSettingsRequest {
+                    environment_id: env.to_string(),
+                    offline_threshold_minutes: minutes,
+                    cpu_threshold_percent: Some(80),
+                    ..Default::default()
+                },
+                token,
+            )
+        };
+        let before = audit_count(&pool).await;
+        assert!(client
+            .set_environment_alert_settings(settings(&admin, 1))
+            .await
+            .is_err());
+        assert!(client
+            .set_environment_alert_settings(settings(&bob, 30))
+            .await
+            .is_err());
+        assert_eq!(audit_count(&pool).await, before);
+        client
+            .set_environment_alert_settings(settings(&admin, 30))
+            .await
+            .unwrap();
+        let rows = audit_of(&pool, "set_environment_alert_settings").await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (rows[0].0.as_str(), rows[0].1, rows[0].3.as_str()),
+            ("admin", Some(env), "lab")
+        );
+        assert_eq!(rows[0].4["offline_threshold_minutes"], 30);
+        assert_eq!(rows[0].4["cpu_threshold_percent"], 80);
+
+        // set_endpoint_alert_settings
+        let ep = Uuid::now_v7();
+        sqlx::query("INSERT INTO endpoints (id, environment_id, hostname) VALUES ($1, $2, 'h')")
+            .bind(ep)
+            .bind(env)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let ep_settings = |id: Uuid, token: &str| {
+            authed(
+                SetEndpointAlertSettingsRequest {
+                    endpoint_id: id.to_string(),
+                    alerts_enabled: false,
+                    offline_threshold_minutes: Some(60),
+                },
+                token,
+            )
+        };
+        let before = audit_count(&pool).await;
+        assert!(client
+            .set_endpoint_alert_settings(ep_settings(Uuid::now_v7(), &admin))
+            .await
+            .is_err());
+        assert_eq!(audit_count(&pool).await, before);
+        client
+            .set_endpoint_alert_settings(ep_settings(ep, &admin))
+            .await
+            .unwrap();
+        let rows = audit_of(&pool, "set_endpoint_alert_settings").await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (rows[0].0.as_str(), rows[0].1, rows[0].2, rows[0].3.as_str()),
+            ("admin", Some(env), Some(ep), "h")
+        );
+        assert_eq!(
+            rows[0].4,
+            json!({ "alerts_enabled": false, "offline_threshold_minutes": 60 })
+        );
+
+        // set_update_policy: a failure writes nothing; a success is listed for a member.
+        client
+            .add_environment_member(authed(member("bob", env), &admin))
+            .await
+            .unwrap();
+        let good = UpdatePolicy {
+            enabled: true,
+            days: vec![1],
+            start_time: "02:30".into(),
+            length_hours: 4,
+            selection: UpdateSelection::Security.into(),
+            reboot: UpdateRebootPolicy::Never.into(),
+            timezone: "UTC".into(),
+            behind_days: 30,
+            behind_windows: 3,
+            stale_days: 10,
+        };
+        let set = |policy: UpdatePolicy| {
+            authed(
+                SetUpdatePolicyRequest {
+                    environment_id: env.to_string(),
+                    policy: Some(policy),
+                },
+                &bob,
+            )
+        };
+        let before = audit_count(&pool).await;
+        let bad = UpdatePolicy {
+            start_time: "nope".into(),
+            ..good.clone()
+        };
+        assert!(client.set_update_policy(set(bad)).await.is_err());
+        assert_eq!(audit_count(&pool).await, before);
+        client.set_update_policy(set(good.clone())).await.unwrap();
+        let rows = audit_of(&pool, "set_update_policy").await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (rows[0].0.as_str(), rows[0].1, rows[0].3.as_str()),
+            ("bob", Some(env), "lab")
+        );
+        assert_eq!(rows[0].4["old"]["enabled"], false);
+        assert_eq!(rows[0].4["new"]["start_time"], "02:30");
+        let listed = client
+            .list_audit_log(audit_page(Some(env), 0, "", &bob))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(listed
+            .entries
+            .iter()
+            .any(|e| e.action == "set_update_policy"));
+        assert!(!sqlx::query_scalar::<_, bool>(
+            "SELECT to_regclass('update_policy_audit') IS NOT NULL"
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap());
+
+        // resolve_alert, snooze_alert
+        let alert = insert_alert(&pool, ep).await;
+        let by_id = |id: Uuid, token: &str| authed(AlertIdRequest { id: id.to_string() }, token);
+        let before = audit_count(&pool).await;
+        assert!(client
+            .snooze_alert(by_id(Uuid::now_v7(), &admin))
+            .await
+            .is_err());
+        assert!(client
+            .resolve_alert(by_id(Uuid::now_v7(), &admin))
+            .await
+            .is_err());
+        assert_eq!(audit_count(&pool).await, before);
+        client.snooze_alert(by_id(alert, &bob)).await.unwrap();
+        let rows = audit_of(&pool, "snooze_alert").await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (rows[0].0.as_str(), rows[0].1, rows[0].2, rows[0].3.as_str()),
+            ("bob", Some(env), Some(alert), "h")
+        );
+        assert_eq!(rows[0].4["alert_id"], alert.to_string());
+        assert!(rows[0].4["snoozed_until"].is_string());
+        client.resolve_alert(by_id(alert, &bob)).await.unwrap();
+        let rows = audit_of(&pool, "resolve_alert").await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (rows[0].0.as_str(), rows[0].1, rows[0].2),
+            ("bob", Some(env), Some(alert))
+        );
+        assert_eq!(rows[0].4, json!({ "alert_id": alert.to_string() }));
+        // Resolving again fails and writes nothing.
+        let before = audit_count(&pool).await;
+        assert!(client.resolve_alert(by_id(alert, &bob)).await.is_err());
+        assert_eq!(audit_count(&pool).await, before);
+    }
+
+    #[sqlx::test]
+    async fn operator_password_admin_and_login_actions_are_audited_without_secrets(pool: PgPool) {
+        let (mut client, pool) = start(pool).await;
+        // A failed login writes nothing; a successful one writes one entry without an Environment.
+        assert!(login(&mut client, "admin", "wrong").await.is_err());
+        assert_eq!(audit_count(&pool).await, 0);
+        let admin = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let rows = audit_of(&pool, "login").await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (rows[0].0.as_str(), rows[0].1, rows[0].3.as_str()),
+            ("admin", None, "admin")
+        );
+        assert_eq!(audit_count(&pool).await, 1);
+
+        // add_operator
+        let add = |name: &str, password: &str| {
+            authed(
+                AddOperatorRequest {
+                    username: name.into(),
+                    password: password.into(),
+                    email: format!("{name}@example.com"),
+                },
+                &admin,
+            )
+        };
+        assert!(client.add_operator(add("bob", "short")).await.is_err());
+        assert!(client.add_operator(add("admin", PASSWORD)).await.is_err());
+        assert_eq!(audit_count(&pool).await, 1);
+        client
+            .add_operator(add("bob", "bobs first password"))
+            .await
+            .unwrap();
+        let rows = audit_of(&pool, "add_operator").await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (rows[0].0.as_str(), rows[0].1, rows[0].3.as_str()),
+            ("admin", None, "bob")
+        );
+        assert_eq!(rows[0].4, json!({ "email": "bob@example.com" }));
+        let bob = login(&mut client, "bob", "bobs first password")
+            .await
+            .unwrap();
+
+        // set_admin
+        let set_admin = |name: &str, is_admin: bool, token: &str| {
+            authed(
+                SetAdminRequest {
+                    username: name.into(),
+                    is_admin,
+                },
+                token,
+            )
+        };
+        let before = audit_count(&pool).await;
+        assert!(client
+            .set_admin(set_admin("nobody", true, &admin))
+            .await
+            .is_err());
+        assert!(client
+            .set_admin(set_admin("bob", true, &bob))
+            .await
+            .is_err());
+        assert!(client
+            .set_admin(set_admin("admin", false, &admin))
+            .await
+            .is_err());
+        assert_eq!(audit_count(&pool).await, before);
+        client
+            .set_admin(set_admin("bob", true, &admin))
+            .await
+            .unwrap();
+        let rows = audit_of(&pool, "set_admin").await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (rows[0].0.as_str(), rows[0].1, rows[0].3.as_str()),
+            ("admin", None, "bob")
+        );
+        assert_eq!(rows[0].4, json!({ "is_admin": true }));
+
+        // change_password
+        let change = |current: &str, new: &str| {
+            authed(
+                ChangePasswordRequest {
+                    current_password: current.into(),
+                    new_password: new.into(),
+                },
+                &bob,
+            )
+        };
+        let before = audit_count(&pool).await;
+        assert!(client
+            .change_password(change("not the password", "bobs second password"))
+            .await
+            .is_err());
+        assert!(client
+            .change_password(change("bobs first password", "short"))
+            .await
+            .is_err());
+        assert_eq!(audit_count(&pool).await, before);
+        client
+            .change_password(change("bobs first password", "bobs second password"))
+            .await
+            .unwrap();
+        let rows = audit_of(&pool, "change_password").await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (rows[0].0.as_str(), rows[0].1, rows[0].3.as_str()),
+            ("bob", None, "bob")
+        );
+
+        // reset_password
+        let reset = |name: &str, token: &str| {
+            authed(
+                ResetPasswordRequest {
+                    username: name.into(),
+                    new_password: "bobs reset password".into(),
+                },
+                token,
+            )
+        };
+        add_user(&mut client, &admin, "carol").await;
+        let carol = login(&mut client, "carol", PASSWORD).await.unwrap();
+        let before = audit_count(&pool).await;
+        assert!(client
+            .reset_password(reset("nobody", &admin))
+            .await
+            .is_err());
+        assert!(client.reset_password(reset("bob", &carol)).await.is_err());
+        assert_eq!(audit_count(&pool).await, before);
+        client.reset_password(reset("bob", &admin)).await.unwrap();
+        let rows = audit_of(&pool, "reset_password").await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (rows[0].0.as_str(), rows[0].1, rows[0].3.as_str()),
+            ("admin", None, "bob")
+        );
+
+        // No entry holds a password, a hash or a session token.
+        let token = login(&mut client, "bob", "bobs reset password")
+            .await
+            .unwrap();
+        let all: String = sqlx::query_scalar(
+            "SELECT coalesce(string_agg(target_name || detail::text, ' '), '') FROM audit_log",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let hashes: Vec<String> = sqlx::query_scalar("SELECT password_hash FROM operators")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        let secrets = [
+            PASSWORD,
+            "bobs first password",
+            "bobs second password",
+            "bobs reset password",
+            &token,
+            &admin,
+            &bob,
+        ];
+        for secret in secrets.into_iter().chain(hashes.iter().map(String::as_str)) {
+            assert!(!all.contains(secret), "{secret} leaked into the audit log");
+        }
+    }
+
+    #[sqlx::test]
+    async fn entries_without_an_environment_are_admin_only_in_the_audit_log(pool: PgPool) {
+        let (mut client, pool) = start(pool).await;
+        let admin = login(&mut client, "admin", PASSWORD).await.unwrap();
+        add_user(&mut client, &admin, "bob").await;
+        let bob = login(&mut client, "bob", PASSWORD).await.unwrap();
+        client
+            .change_password(authed(
+                ChangePasswordRequest {
+                    current_password: PASSWORD.into(),
+                    new_password: "bobs second password".into(),
+                },
+                &bob,
+            ))
+            .await
+            .unwrap();
+        assert!(audit_of(&pool, "login").await.len() >= 2);
+        let seen = |r: Response<ListAuditLogResponse>| {
+            r.into_inner()
+                .entries
+                .into_iter()
+                .map(|e| e.action)
+                .collect::<Vec<_>>()
+        };
+        let admin_sees = seen(
+            client
+                .list_audit_log(audit_page(None, 0, "", &admin))
+                .await
+                .unwrap(),
+        );
+        assert!(admin_sees.contains(&"login".to_string()));
+        assert!(admin_sees.contains(&"change_password".to_string()));
+        assert!(seen(
+            client
+                .list_audit_log(audit_page(None, 0, "", &bob))
+                .await
+                .unwrap()
+        )
+        .is_empty());
+    }
+
+    #[sqlx::test]
+    async fn migration_0033_folds_update_policy_audit_into_audit_log(pool: PgPool) {
+        sqlx::query(
+            "CREATE TABLE update_policy_audit (
+                 id bigserial PRIMARY KEY, environment_id uuid NOT NULL, operator_username text NOT NULL,
+                 changed_at timestamptz NOT NULL DEFAULT now(), old_policy jsonb NOT NULL, new_policy jsonb NOT NULL)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let (kept, gone) = (Uuid::now_v7(), Uuid::now_v7());
+        sqlx::query("INSERT INTO environments (id, name) VALUES ($1, 'kept')")
+            .bind(kept)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let at = DateTime::parse_from_rfc3339("2026-01-02T03:04:05.678Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        for (env, who, n) in [(kept, "bob", 1), (gone, "carol", 2)] {
+            sqlx::query(
+                "INSERT INTO update_policy_audit (environment_id, operator_username, changed_at, old_policy, new_policy)
+                 VALUES ($1, $2, $3, $4, $5)",
+            )
+            .bind(env)
+            .bind(who)
+            .bind(at)
+            .bind(json!({ "n": n }))
+            .bind(json!({ "n": n + 10 }))
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        sqlx::raw_sql(include_str!(
+            "../migrations/0033_fold_update_policy_audit.sql"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        type Row = (
+            Uuid,
+            DateTime<Utc>,
+            String,
+            Option<Uuid>,
+            Option<Uuid>,
+            String,
+            serde_json::Value,
+        );
+        let rows: Vec<Row> = sqlx::query_as(
+            "SELECT id, at, actor, environment_id, target_id, target_name, detail
+                 FROM audit_log WHERE action = 'set_update_policy' ORDER BY id",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].0.get_version_num(), 7);
+        assert_eq!(
+            (
+                rows[0].1,
+                rows[0].2.as_str(),
+                rows[0].3,
+                rows[0].4,
+                rows[0].5.as_str()
+            ),
+            (at, "bob", Some(kept), Some(kept), "kept")
+        );
+        assert_eq!(rows[0].6, json!({ "old": { "n": 1 }, "new": { "n": 11 } }));
+        assert_eq!(
+            (rows[1].2.as_str(), rows[1].3, rows[1].5.as_str()),
+            ("carol", Some(gone), "")
+        );
+        let present: bool =
+            sqlx::query_scalar("SELECT to_regclass('update_policy_audit') IS NOT NULL")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(!present);
     }
 
     #[sqlx::test]
