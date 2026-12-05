@@ -1,6 +1,7 @@
 //! Tables for people, the same rows as JSON for scripts (`--json`).
 use rustyrmm_proto::operator::v1::{
-    Alert, Environment, ListInstalledSoftwareResponse, ListPendingUpdatesResponse, Notification,
+    Alert, Environment, InstalledSoftwareMatch, ListInstalledSoftwareResponse,
+    ListPendingUpdatesResponse, Notification,
 };
 use serde_json::{Map, Value};
 
@@ -263,6 +264,29 @@ pub fn render_notifications(
             }
             .into(),
             safe(&n.detail),
+        ]);
+    }
+    t.render(json)
+}
+
+/// Software search results, one row per package on an Endpoint.
+pub fn render_software_matches(matches: &[InstalledSoftwareMatch], json: bool) -> String {
+    let mut t = Table::new(&[
+        "hostname",
+        "endpoint id",
+        "environment",
+        "name",
+        "version",
+        "publisher",
+    ]);
+    for m in matches {
+        t.row(vec![
+            safe(&m.hostname),
+            m.endpoint_id.clone(),
+            safe(&m.environment),
+            safe(&m.name),
+            safe(&m.version),
+            m.publisher.as_ref().map_or("-".into(), |p| safe(p)),
         ]);
     }
     t.render(json)
