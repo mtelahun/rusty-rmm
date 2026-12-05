@@ -7,6 +7,7 @@ import { Audit } from "./audit";
 import { AlertBell, AlertsOverview } from "./alerts";
 import { EndpointDetail } from "./detail";
 import { Notifications } from "./notifications";
+import { Software } from "./software";
 import "./style.css";
 
 function App() {
@@ -93,6 +94,7 @@ function App() {
           {nav("#", "Endpoints", hash === "" || hash === "#" || detailId !== undefined)}
           {nav("#/environments", "Environments", hash === "#/environments")}
           {nav("#/operators", "Operators", hash === "#/operators")}
+          {nav("#/software", "Software", hash === "#/software")}
           {isAdmin && nav("#/audit", "Audit", hash === "#/audit")}
         </nav>
         <div class="header-actions">
@@ -118,6 +120,8 @@ function App() {
         <Operators isAdmin={isAdmin} onSessionEnded={endSession} />
       ) : isAdmin && hash === "#/audit" ? (
         <Audit onSessionEnded={endSession} />
+      ) : hash === "#/software" ? (
+        <Software onSessionEnded={endSession} />
       ) : noAccess ? (
         <main>
           <p class="muted">You do not have access to any Environments. Ask an Administrator to add you.</p>

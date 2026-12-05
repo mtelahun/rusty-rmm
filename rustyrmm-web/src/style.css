@@ -261,7 +261,8 @@ form.inline label.check {
   align-items: center;
 }
 
-form.inline input:not([type="checkbox"]) {
+form.inline input:not([type="checkbox"]),
+form.inline select {
   max-width: 100%;
   box-sizing: border-box;
 }
