@@ -744,12 +744,16 @@ enum OperatorCmd {
     },
     /// Set an Operator's email address (your own, or anyone's as an Admin).
     Email { username: String, email: String },
-    /// List Operators with their Admin flag, email and Environments (Admins only).
+    /// List Operators with their Admin flag, disabled state, email and Environments (Admins only).
     List,
     /// Change your own password.
     Password,
     /// Set another Operator's password (Admins only).
     ResetPassword { username: String },
+    /// Disable an Operator: sign-in is refused and their sessions end (Admins only).
+    Disable { username: String },
+    /// Enable a disabled Operator (Admins only).
+    Enable { username: String },
     /// Add or remove an Operator from the Admin group.
     Admin {
         #[command(subcommand)]
@@ -2069,7 +2073,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 .into_iter()
                 .map(|e| (e.id, e.name))
                 .collect();
-            let mut t = Table::new(&["username", "email", "admin", "environments"]);
+            let mut t = Table::new(&["username", "email", "admin", "disabled", "environments"]);
             for o in r.operators {
                 let envs: Vec<_> = o
                     .environment_ids
@@ -2080,6 +2084,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     o.username,
                     o.email.unwrap_or_default(),
                     o.is_admin.to_string(),
+                    o.disabled.to_string(),
                     envs.join(", "),
                 ]);
             }
@@ -2111,6 +2116,26 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             println!(
                 "Reset the password of {username}; their sign-in sessions have ended. If that was you, run rustyrmm login again."
             );
+        }
+        Cmd::Operator {
+            command: OperatorCmd::Disable { username },
+        } => {
+            let mut api = Api::from_saved().await?;
+            let req = api.req(DisableOperatorRequest {
+                username: username.clone(),
+            });
+            api.client.disable_operator(req).await.map_err(status)?;
+            println!("Disabled {username}; their sign-in sessions have ended.");
+        }
+        Cmd::Operator {
+            command: OperatorCmd::Enable { username },
+        } => {
+            let mut api = Api::from_saved().await?;
+            let req = api.req(EnableOperatorRequest {
+                username: username.clone(),
+            });
+            api.client.enable_operator(req).await.map_err(status)?;
+            println!("Enabled {username}.");
         }
         Cmd::Operator {
             command: OperatorCmd::Admin { command },

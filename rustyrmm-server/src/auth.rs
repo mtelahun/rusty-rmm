@@ -65,15 +65,16 @@ pub async fn login(
     };
     // The share lock makes a concurrent password update wait for this login, then end its session.
     let mut tx = pool.begin().await.map_err(internal)?;
-    let row: Option<(Uuid, String)> =
-        sqlx::query_as("SELECT id, password_hash FROM operators WHERE username = $1 FOR SHARE")
+    let row: Option<(Uuid, String, bool)> = sqlx::query_as(
+        "SELECT id, password_hash, disabled_at IS NOT NULL FROM operators WHERE username = $1 FOR SHARE",
+    )
             .bind(username)
             .fetch_optional(&mut *tx)
             .await
             .map_err(internal)?;
     // Verify against a dummy hash for unknown users, so the work done is the same.
-    let (id, hash) = row.unwrap_or_else(|| (Uuid::nil(), DUMMY_HASH.clone()));
-    if !verify(&hash, password) || id.is_nil() {
+    let (id, hash, disabled) = row.unwrap_or_else(|| (Uuid::nil(), DUMMY_HASH.clone(), false));
+    if !verify(&hash, password) || id.is_nil() || disabled {
         attempt.failed(Instant::now());
         eprintln!("warn: login failed: username {logged:?}, ip {ip_text}");
         return Err(Status::unauthenticated("wrong username or password"));
@@ -127,7 +128,8 @@ pub async fn authenticate<T>(pool: &PgPool, req: &Request<T>) -> Result<Operator
     let token_hash = hash_secret(&token);
     let row: Option<(Uuid, String, bool, Option<String>)> = sqlx::query_as(
         "SELECT o.id, o.username, o.is_admin, o.email FROM operator_sessions s JOIN operators o ON o.id = s.operator_id
-         WHERE s.token_hash = $1 AND s.revoked_at IS NULL AND s.expires_at > now()",
+         WHERE s.token_hash = $1 AND s.revoked_at IS NULL AND s.expires_at > now()
+           AND o.disabled_at IS NULL",
     )
     .bind(&token_hash)
     .fetch_optional(pool)
@@ -281,5 +283,57 @@ mod tests {
         assert_eq!(err.code(), tonic::Code::Unauthenticated);
         assert_eq!(err.message(), "wrong username or password");
         assert_eq!(l.tracked_usernames(), 0);
+    }
+
+    #[sqlx::test]
+    async fn disabling_ends_sessions_and_refuses_login_until_enabled(pool: PgPool) {
+        crate::operators::add_operator(&pool, "admin", "right password", "a@example.com")
+            .await
+            .unwrap();
+        crate::operators::add_operator(&pool, "bob", "right password", "b@example.com")
+            .await
+            .unwrap();
+        let l = LoginLimiter::default();
+        let mut tokens = Vec::new();
+        for _ in 0..2 {
+            tokens.push(
+                login(&pool, &l, None, "bob", "right password")
+                    .await
+                    .unwrap()
+                    .0,
+            );
+        }
+        let bearer_req = |t: &str| with(&[("authorization", &format!("Bearer {t}"))], false);
+
+        crate::operators::set_disabled(&pool, "bob", true)
+            .await
+            .unwrap();
+        let live: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM operator_sessions WHERE revoked_at IS NULL AND operator_id =
+             (SELECT id FROM operators WHERE username = 'bob')",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(live, 0);
+        for t in &tokens {
+            assert!(authenticate(&pool, &bearer_req(t)).await.is_err());
+        }
+        // A session forced live still doesn't authenticate.
+        sqlx::query("UPDATE operator_sessions SET revoked_at = NULL")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(authenticate(&pool, &bearer_req(&tokens[0])).await.is_err());
+        let err = try_login(&pool, &l, "bob", "right password")
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+        assert_eq!(err.message(), "wrong username or password");
+
+        crate::operators::set_disabled(&pool, "bob", false)
+            .await
+            .unwrap();
+        try_login(&pool, &l, "bob", "right password").await.unwrap();
     }
 }
