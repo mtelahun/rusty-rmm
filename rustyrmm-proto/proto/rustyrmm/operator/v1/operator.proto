@@ -70,6 +70,9 @@ service OperatorService {
   rpc RevokeEndpoint(RevokeEndpointRequest) returns (RevokeEndpointResponse);
   rpc DeleteEndpoint(DeleteEndpointRequest) returns (DeleteEndpointResponse);
   rpc SetEndpointAlertSettings(SetEndpointAlertSettingsRequest) returns (Endpoint);
+  // Tags are labels; adding an existing Tag or removing an absent one succeeds.
+  rpc AddEndpointTag(AddEndpointTagRequest) returns (Endpoint);
+  rpc RemoveEndpointTag(RemoveEndpointTagRequest) returns (Endpoint);
 
   // The calling Operator's own Notifications, newest first.
   rpc ListNotifications(ListNotificationsRequest) returns (ListNotificationsResponse);
@@ -439,6 +442,18 @@ message Endpoint {
   optional AgentUpdateRecord latest_agent_update = 19;
   // The latest reported state of each watched service; only on GetEndpoint.
   repeated rustyrmm.common.v1.ServiceState services = 20;
+  // The Endpoint's Tags, sorted.
+  repeated string tags = 21;
+}
+
+message AddEndpointTagRequest {
+  string endpoint_id = 1;
+  string tag = 2;
+}
+
+message RemoveEndpointTagRequest {
+  string endpoint_id = 1;
+  string tag = 2;
 }
 
 enum ScheduledRunState {
@@ -644,6 +659,12 @@ message ListEndpointsRequest {
   optional string environment_id = 1;
   uint32 page_size = 2;
   string page_token = 3;
+  // Filters, ANDed: case-insensitive hostname substring, live Session or not, OS family
+  // (case-insensitive, from the latest Inventory), exact Tag.
+  optional string hostname_contains = 4;
+  optional bool online = 5;
+  optional string os_family = 6;
+  optional string tag = 7;
 }
 
 message ListEndpointsResponse {

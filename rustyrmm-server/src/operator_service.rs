@@ -626,21 +626,63 @@ impl OperatorService for OperatorApi {
             self.require_environment(&operator, id).await?;
         }
         let page = Page::new(req.page_size, &req.page_token)?;
-        let rows: Vec<EndpointRow> = sqlx::query_as(&format!(
-            "{ENDPOINT_SELECT}
-             WHERE ($1::uuid IS NULL OR e.environment_id = $1) AND ($2::uuid IS NULL OR e.id > $2)
-               AND ($4 OR e.environment_id IN
-                    (SELECT environment_id FROM environment_members WHERE operator_id = $5))
-             ORDER BY e.id LIMIT $3"
-        ))
-        .bind(environment_id)
-        .bind(page.after)
-        .bind(page.fetch())
-        .bind(operator.is_admin)
-        .bind(operator.id)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(internal)?;
+        let hostname = req.hostname_contains.filter(|h| !h.is_empty()).map(|h| {
+            format!(
+                "%{}%",
+                h.replace('\\', "\\\\")
+                    .replace('%', "\\%")
+                    .replace('_', "\\_")
+            )
+        });
+        let live = self.sessions.online_ids();
+        // shortcut: OS filter scans in Rust, move to a column if lists get large
+        let os_family = req.os_family.filter(|f| !f.is_empty());
+        let batch = if os_family.is_some() {
+            200
+        } else {
+            page.fetch()
+        };
+        let mut after = page.after;
+        let mut rows: Vec<EndpointRow> = Vec::new();
+        loop {
+            let scanned: Vec<EndpointRow> = sqlx::query_as(&format!(
+                "{ENDPOINT_SELECT}
+                 WHERE ($1::uuid IS NULL OR e.environment_id = $1)
+                   AND ($2::uuid IS NULL OR e.id > $2)
+                   AND ($4 OR e.environment_id IN
+                        (SELECT environment_id FROM environment_members WHERE operator_id = $5))
+                   AND ($6::text IS NULL OR e.hostname ILIKE $6 ESCAPE '\\')
+                   AND ($7::text IS NULL OR EXISTS
+                        (SELECT 1 FROM endpoint_tags t WHERE t.endpoint_id = e.id AND t.tag = $7))
+                   AND ($8::bool IS NULL OR (e.id = ANY($9)) = $8)
+                 ORDER BY e.id LIMIT $3"
+            ))
+            .bind(environment_id)
+            .bind(after)
+            .bind(batch)
+            .bind(operator.is_admin)
+            .bind(operator.id)
+            .bind(&hostname)
+            .bind(&req.tag)
+            .bind(req.online)
+            .bind(&live)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(internal)?;
+            let done = (scanned.len() as i64) < batch;
+            after = scanned.last().map(|r| r.0);
+            rows.extend(scanned.into_iter().filter(|r| {
+                os_family.as_deref().is_none_or(|f| {
+                    r.6.as_deref()
+                        .and_then(|b| Inventory::decode(b).ok())
+                        .and_then(|i| i.os)
+                        .is_some_and(|o| o.family.eq_ignore_ascii_case(f))
+                })
+            }));
+            if done || rows.len() as i64 >= page.fetch() {
+                break;
+            }
+        }
         let (rows, next_page_token) = page.split(rows, |r| r.0);
         let mut endpoints: Vec<Endpoint> = rows.into_iter().map(|r| self.endpoint(r)).collect();
         self.fill_compliance(&mut endpoints).await?;
@@ -750,6 +792,65 @@ impl OperatorService for OperatorApi {
         self.fill_compliance(&mut endpoint).await?;
         let [endpoint] = endpoint;
         Ok(Response::new(endpoint))
+    }
+
+    async fn add_endpoint_tag(
+        &self,
+        req: Request<AddEndpointTagRequest>,
+    ) -> Result<Response<Endpoint>, Status> {
+        let operator = authenticate(&self.pool, &req).await?;
+        let req = req.into_inner();
+        let id = parse_id(&req.endpoint_id, "endpoint_id")?;
+        self.require_endpoint(&operator, id).await?;
+        let tag = holds::validate_tag(&req.tag).map_err(Status::invalid_argument)?;
+        let mut tx = self.pool.begin().await.map_err(internal)?;
+        // Locks the Endpoint row, so concurrent adds can't pass the limit together.
+        sqlx::query("SELECT 1 FROM endpoints WHERE id = $1 FOR UPDATE")
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(internal)?;
+        let (known, count): (bool, i64) = sqlx::query_as(
+            "SELECT coalesce(bool_or(tag = $2), false), count(*) FROM endpoint_tags
+             WHERE endpoint_id = $1",
+        )
+        .bind(id)
+        .bind(&tag)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(internal)?;
+        if !known {
+            if count >= MAX_TAGS {
+                return Err(Status::invalid_argument(format!(
+                    "an Endpoint has at most {MAX_TAGS} tags"
+                )));
+            }
+            sqlx::query("INSERT INTO endpoint_tags (endpoint_id, tag) VALUES ($1, $2)")
+                .bind(id)
+                .bind(&tag)
+                .execute(&mut *tx)
+                .await
+                .map_err(internal)?;
+        }
+        tx.commit().await.map_err(internal)?;
+        self.endpoint_response(id).await
+    }
+
+    async fn remove_endpoint_tag(
+        &self,
+        req: Request<RemoveEndpointTagRequest>,
+    ) -> Result<Response<Endpoint>, Status> {
+        let operator = authenticate(&self.pool, &req).await?;
+        let req = req.into_inner();
+        let id = parse_id(&req.endpoint_id, "endpoint_id")?;
+        self.require_endpoint(&operator, id).await?;
+        sqlx::query("DELETE FROM endpoint_tags WHERE endpoint_id = $1 AND tag = $2")
+            .bind(id)
+            .bind(req.tag.trim())
+            .execute(&self.pool)
+            .await
+            .map_err(internal)?;
+        self.endpoint_response(id).await
     }
 
     async fn list_notifications(
@@ -2481,6 +2582,9 @@ type NotificationRow = (
     String,
 );
 
+/// Most Tags an Endpoint can have.
+const MAX_TAGS: i64 = 20;
+
 /// Endpoint columns, its alert settings and latest Inventory (encoded), if any.
 const ENDPOINT_SELECT: &str =
     "SELECT e.id, e.environment_id, e.hostname, e.paired_at, e.last_seen_at,
@@ -2831,8 +2935,35 @@ impl OperatorApi {
         .ok_or_else(|| Status::not_found("no such Hold"))
     }
 
-    /// Sets `compliance` on every tracked (not Revoked, not macOS) Endpoint, from stored data.
+    /// One Endpoint with compliance and Tags filled, as the mutating Endpoint calls return it.
+    async fn endpoint_response(&self, id: Uuid) -> Result<Response<Endpoint>, Status> {
+        let row: EndpointRow = sqlx::query_as(&format!("{ENDPOINT_SELECT} WHERE e.id = $1"))
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(internal)?
+            .ok_or_else(no_endpoint)?;
+        let mut endpoint = [self.endpoint(row)];
+        self.fill_compliance(&mut endpoint).await?;
+        let [endpoint] = endpoint;
+        Ok(Response::new(endpoint))
+    }
+
+    /// Fills Tags (one query) and sets `compliance` on every tracked (not Revoked, not macOS) Endpoint, from stored data.
     async fn fill_compliance(&self, endpoints: &mut [Endpoint]) -> Result<(), Status> {
+        let ids: Vec<Uuid> = endpoints.iter().filter_map(|e| e.id.parse().ok()).collect();
+        let tags: Vec<(Uuid, String)> = sqlx::query_as(
+            "SELECT endpoint_id, tag FROM endpoint_tags WHERE endpoint_id = ANY($1) ORDER BY tag",
+        )
+        .bind(&ids)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(internal)?;
+        for (id, tag) in tags {
+            if let Some(e) = endpoints.iter_mut().find(|e| e.id == id.to_string()) {
+                e.tags.push(tag);
+            }
+        }
         let tracked = |e: &Endpoint| {
             !e.revoked
                 && e.inventory
@@ -3083,6 +3214,7 @@ impl OperatorApi {
             agent_version,
             agent_target,
             latest_agent_update: None,
+            tags: Vec::new(),
             services: Vec::new(),
         }
     }
@@ -3955,6 +4087,7 @@ mod tests {
                     environment_id: None,
                     page_size: 2,
                     page_token: String::new(),
+                    ..Default::default()
                 },
                 &token,
             ))
@@ -5409,6 +5542,7 @@ mod tests {
                                 environment_id: Some(env.clone()),
                                 page_size: 0,
                                 page_token: String::new(),
+                                ..Default::default()
                             },
                             token,
                         ))
@@ -5751,6 +5885,7 @@ mod tests {
                     environment_id: None,
                     page_size: 0,
                     page_token: String::new(),
+                    ..Default::default()
                 },
                 t,
             )
@@ -8008,6 +8143,291 @@ mod tests {
                 .await
                 .unwrap()
         )
+        .is_empty());
+    }
+
+    #[sqlx::test]
+    async fn endpoint_tags_add_remove_limit_access_and_cascade(pool: PgPool) {
+        let (mut client, pool) = start(pool).await;
+        let admin = login(&mut client, "admin", PASSWORD).await.unwrap();
+        add_user(&mut client, &admin, "bob").await;
+        let bob = login(&mut client, "bob", PASSWORD).await.unwrap();
+        let ep = env_and_endpoints(&pool, &["a"]).await[0];
+        let add = |token: &str, tag: &str| {
+            authed(
+                AddEndpointTagRequest {
+                    endpoint_id: ep.to_string(),
+                    tag: tag.into(),
+                },
+                token,
+            )
+        };
+
+        // Bob is not a member of the Environment.
+        let e = client.add_endpoint_tag(add(&bob, "db")).await.unwrap_err();
+        assert_eq!(e.code(), tonic::Code::PermissionDenied);
+
+        client.add_endpoint_tag(add(&admin, " db ")).await.unwrap();
+        let e = client
+            .add_endpoint_tag(add(&admin, "db"))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(e.tags, ["db"]);
+        let e = client
+            .add_endpoint_tag(add(&admin, "a\nb"))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), tonic::Code::InvalidArgument);
+
+        for i in 1..20 {
+            client
+                .add_endpoint_tag(add(&admin, &format!("t{i:02}")))
+                .await
+                .unwrap();
+        }
+        let e = client
+            .add_endpoint_tag(add(&admin, "t20"))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), tonic::Code::InvalidArgument);
+        // An existing tag still succeeds at the limit.
+        let e = client
+            .add_endpoint_tag(add(&admin, "db"))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(e.tags.len(), 20);
+        assert_eq!(e.tags[0], "db");
+
+        let remove = |tag: &str| {
+            authed(
+                RemoveEndpointTagRequest {
+                    endpoint_id: ep.to_string(),
+                    tag: tag.into(),
+                },
+                &admin,
+            )
+        };
+        client.remove_endpoint_tag(remove("absent")).await.unwrap();
+        let e = client
+            .remove_endpoint_tag(remove(" t01 "))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(e.tags.len(), 19);
+        let listed = client
+            .list_endpoints(authed(ListEndpointsRequest::default(), &admin))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(listed.endpoints[0].tags.len(), 19);
+
+        sqlx::query("DELETE FROM endpoints WHERE id = $1")
+            .bind(ep)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let left: i64 = sqlx::query_scalar("SELECT count(*) FROM endpoint_tags")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(left, 0);
+    }
+
+    #[sqlx::test]
+    async fn list_endpoints_filters_and_paging(pool: PgPool) {
+        let (mut client, pool, sessions) = start_with_sessions(pool).await;
+        let admin = login(&mut client, "admin", PASSWORD).await.unwrap();
+        add_user(&mut client, &admin, "bob").await;
+        let bob = login(&mut client, "bob", PASSWORD).await.unwrap();
+        // Hostnames sort in creation order; linux and windows interleave.
+        let names = [
+            "web-01", "web-02", "db_1", "web-03", "50%-off", "web-04", "web-05", "web-06",
+        ];
+        let eps = env_and_endpoints(&pool, &names).await;
+        for (i, ep) in eps.iter().enumerate() {
+            let family = if i % 2 == 0 { "Linux" } else { "windows" };
+            let inv = Inventory {
+                os: Some(rustyrmm_proto::common::v1::OsInfo {
+                    family: family.into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            // The newest Inventory counts: the first one is the other family.
+            for inv in [Inventory::default(), inv] {
+                sqlx::query("INSERT INTO inventories (endpoint_id, collected_at, received_at, inventory) VALUES ($1, now(), now(), $2)")
+                    .bind(ep)
+                    .bind(inv.encode_to_vec())
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+            if i % 3 == 0 {
+                sqlx::query("INSERT INTO endpoint_tags (endpoint_id, tag) VALUES ($1, 'db')")
+                    .bind(ep)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+        }
+        // Inventory-less Endpoint in another Environment.
+        let other = Uuid::now_v7();
+        sqlx::query("INSERT INTO environments (id, name) VALUES ($1, 'other')")
+            .bind(other)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO endpoints (id, environment_id, hostname) VALUES ($1, $2, 'web-x')",
+        )
+        .bind(Uuid::now_v7())
+        .bind(other)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let _online = [0, 1, 5].map(|i| online(&sessions, eps[i]));
+
+        // Every page of a filter, with page_size 2.
+        let list = |token: &str, req: ListEndpointsRequest| {
+            let mut client = client.clone();
+            let token = token.to_owned();
+            async move {
+                let mut hosts = Vec::new();
+                let mut req = ListEndpointsRequest {
+                    page_size: 2,
+                    ..req
+                };
+                loop {
+                    let r = client
+                        .list_endpoints(authed(req.clone(), &token))
+                        .await
+                        .unwrap()
+                        .into_inner();
+                    hosts.extend(r.endpoints.into_iter().map(|e| e.hostname));
+                    if r.next_page_token.is_empty() {
+                        return hosts;
+                    }
+                    req.page_token = r.next_page_token;
+                }
+            }
+        };
+        let f = ListEndpointsRequest::default;
+        assert_eq!(
+            list(
+                &admin,
+                ListEndpointsRequest {
+                    hostname_contains: Some("WEB".into()),
+                    ..f()
+                }
+            )
+            .await,
+            ["web-01", "web-02", "web-03", "web-04", "web-05", "web-06", "web-x"]
+        );
+        assert_eq!(
+            list(
+                &admin,
+                ListEndpointsRequest {
+                    hostname_contains: Some("%".into()),
+                    ..f()
+                }
+            )
+            .await,
+            ["50%-off"]
+        );
+        assert_eq!(
+            list(
+                &admin,
+                ListEndpointsRequest {
+                    hostname_contains: Some("_".into()),
+                    ..f()
+                }
+            )
+            .await,
+            ["db_1"]
+        );
+        assert_eq!(
+            list(
+                &admin,
+                ListEndpointsRequest {
+                    tag: Some("db".into()),
+                    ..f()
+                }
+            )
+            .await,
+            ["web-01", "web-03", "web-05"]
+        );
+        assert_eq!(
+            list(
+                &admin,
+                ListEndpointsRequest {
+                    online: Some(true),
+                    ..f()
+                }
+            )
+            .await,
+            ["web-01", "web-02", "web-04"]
+        );
+        assert_eq!(
+            list(
+                &admin,
+                ListEndpointsRequest {
+                    online: Some(false),
+                    ..f()
+                }
+            )
+            .await
+            .len(),
+            6
+        );
+        // Linux: even indexes; paged with Windows rows between them.
+        assert_eq!(
+            list(
+                &admin,
+                ListEndpointsRequest {
+                    os_family: Some("linux".into()),
+                    ..f()
+                }
+            )
+            .await,
+            ["web-01", "db_1", "50%-off", "web-05"]
+        );
+        // AND of filters, and with the Environment.
+        assert_eq!(
+            list(
+                &admin,
+                ListEndpointsRequest {
+                    hostname_contains: Some("web".into()),
+                    os_family: Some("windows".into()),
+                    tag: Some("db".into()),
+                    ..f()
+                }
+            )
+            .await,
+            ["web-03"]
+        );
+        assert_eq!(
+            list(
+                &admin,
+                ListEndpointsRequest {
+                    environment_id: Some(other.to_string()),
+                    hostname_contains: Some("web".into()),
+                    ..f()
+                }
+            )
+            .await,
+            ["web-x"]
+        );
+        // A non-member sees nothing, whatever the filter.
+        assert!(list(
+            &bob,
+            ListEndpointsRequest {
+                hostname_contains: Some("web".into()),
+                ..f()
+            }
+        )
+        .await
         .is_empty());
     }
 
