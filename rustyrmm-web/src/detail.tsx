@@ -12,7 +12,7 @@ const RANGES: [number, string][] = [
   [30 * 86400, "30 days"],
 ];
 
-const INTERPRETERS: [Interpreter, string][] = [
+export const INTERPRETERS: [Interpreter, string][] = [
   [Interpreter.SH, "sh"],
   [Interpreter.BASH, "bash"],
   [Interpreter.POWERSHELL, "PowerShell"],
@@ -958,9 +958,9 @@ function Processes({ id, failed }: { id: string; failed: (e: unknown) => void })
   );
 }
 
-const decoder = new TextDecoder(); // Output may not be UTF-8; invalid bytes show as U+FFFD.
+export const decoder = new TextDecoder(); // Output may not be UTF-8; invalid bytes show as U+FFFD.
 
-function outcome(c: CommandRecord): string {
+export function outcome(c: CommandRecord): string {
   if (c.status === CommandStatus.DISPATCHED) return "Running…";
   if (c.status === CommandStatus.OUTCOME_UNKNOWN) return "Outcome unknown";
   const r = c.result;
