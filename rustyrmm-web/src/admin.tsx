@@ -1,6 +1,7 @@
 import { useEffect, useState } from "preact/hooks";
 import { timestampDate } from "@bufbuild/protobuf/wkt";
 import type { CreatePairingTokenResponse, Environment, OperatorInfo, PairingToken } from "./gen/rustyrmm/operator/v1/operator_pb";
+import { AuditLog } from "./audit";
 import { all, api, message, needsLogin, PERCENT_ERROR, POLICY_DAYS_ERROR, policyDays, policyStatusLines, THRESHOLD_ERROR, thresholdMinutes, thresholdPercent, when } from "./api";
 
 // Same one-liners as `rustyrmm pairing-token create` (rustyrmm-cli/src/main.rs).
@@ -135,6 +136,12 @@ export function Environments({ isAdmin, onSessionEnded }: { isAdmin: boolean; on
           }}
           onSessionEnded={onSessionEnded}
         />
+      )}
+      {current && (
+        <section>
+          <h3>Audit</h3>
+          <AuditLog key={current.id} environmentId={current.id} onSessionEnded={onSessionEnded} />
+        </section>
       )}
     </main>
   );
