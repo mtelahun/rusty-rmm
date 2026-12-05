@@ -5,7 +5,9 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use rustyrmm_proto::agent::v1::agent_service_server::AgentServiceServer;
-use rustyrmm_server::{agent_service, ca, db, email, jobs, operator_service, operators, sessions};
+use rustyrmm_server::{
+    agent_service, agent_updates, ca, db, email, jobs, operator_service, operators, sessions,
+};
 
 #[derive(Parser)]
 #[command(version, about = "RustyRMM Server")]
@@ -18,6 +20,8 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+// Parsed once at startup: the size of the Serve variant doesn't matter.
+#[allow(clippy::large_enum_variant)]
 enum Command {
     /// Run the Server.
     Serve {
@@ -40,6 +44,10 @@ enum Command {
         /// Directory for the CA certificate and its root-only key.
         #[arg(long, default_value = "/var/lib/rustyrmm")]
         state_dir: PathBuf,
+        /// The Agent releases folder for Agent updates: `<version>/<target>/rustyrmm-agent`
+        /// (`.exe` on Windows). Defaults to `agent-releases` in the state directory.
+        #[arg(long)]
+        agent_releases_dir: Option<PathBuf>,
         /// Seconds between Agent heartbeats.
         #[arg(long, default_value_t = 30)]
         heartbeat_secs: u64,
@@ -92,6 +100,7 @@ async fn main() -> anyhow::Result<()> {
             operator_cert,
             operator_key,
             state_dir,
+            agent_releases_dir,
             heartbeat_secs,
             offline_after_secs,
             sample_secs,
@@ -120,6 +129,9 @@ async fn main() -> anyhow::Result<()> {
                 tokio::spawn(email::run(pool.clone(), smtp));
             }
             let ca = Arc::new(ca::Ca::load_or_create(&state_dir)?);
+            let releases = agent_updates::Releases::new(
+                agent_releases_dir.unwrap_or_else(|| state_dir.join("agent-releases")),
+            );
             let sessions = Arc::new(sessions::Sessions::default());
             tokio::spawn(jobs::run(
                 pool.clone(),
@@ -138,6 +150,7 @@ async fn main() -> anyhow::Result<()> {
                 agent_address: format!("{}:{}", agent_names[0], agent_listen.port()),
                 ca_fingerprint: ca.fingerprint_sha256(),
                 email_enabled,
+                releases: releases.clone(),
             };
             let operator_tls = operator_service::tls_config(
                 &std::fs::read_to_string(&operator_cert)?,
@@ -150,6 +163,7 @@ async fn main() -> anyhow::Result<()> {
                     ca,
                     sessions,
                     settings,
+                    releases,
                 }))
                 .serve(agent_listen);
             let operator_listener = tokio::net::TcpListener::bind(operator_listen).await?;

@@ -18,12 +18,14 @@ use tonic::transport::{Certificate, Channel, ClientTlsConfig, Identity};
 
 use crate::commands::{self, Outbox};
 use crate::pairing::host;
+use crate::self_update::{self, Updater};
 use crate::state::Paired;
 use crate::telemetry;
 use crate::update_install::{self, Installer};
 
 /// Sent in Hello; the Server refuses Agents below its minimum.
-pub const PROTOCOL_VERSION: u32 = 2;
+/// 3: says its target in Hello and can update itself.
+pub const PROTOCOL_VERSION: u32 = 3;
 /// Renew the certificate when it expires within this window.
 pub const RENEW_WITHIN: Duration = Duration::from_secs(30 * 86_400);
 const RENEW_CHECK_EVERY: Duration = Duration::from_secs(86_400);
@@ -41,12 +43,13 @@ pub async fn run(dir: &Path) -> anyhow::Result<()> {
     // Sessions.
     let installer = Installer::new(dir, update_install::System);
     tokio::spawn(installer.clone().reattach());
+    let updater = Arc::new(Updater::default());
     let mut backoff = BACKOFF_MIN;
     loop {
         let started = Instant::now();
         // Reload each time: the certificate may have been renewed.
         let result = match Paired::load(dir) {
-            Ok(paired) => session_once(&paired, &outbox, &installer).await,
+            Ok(paired) => session_once(&paired, &outbox, &installer, &updater).await,
             Err(e) => Err(e),
         };
         match result {
@@ -85,12 +88,14 @@ pub async fn session_once(
     paired: &Paired,
     outbox: &Arc<Outbox>,
     installer: &Arc<Installer<update_install::System>>,
+    updater: &Arc<Updater>,
 ) -> anyhow::Result<()> {
     let mut client = AgentServiceClient::new(connect(paired).await?);
     let (tx, rx) = mpsc::channel(16);
     tx.send(message(agent_message::Message::Hello(Hello {
         agent_version: env!("CARGO_PKG_VERSION").into(),
         protocol_version: PROTOCOL_VERSION,
+        target: self_update::TARGET.into(),
         // An error or 0 means the boot time is unreadable.
         boot_time: match sysinfo::System::boot_time().unwrap_or(0) {
             0 => None,
@@ -176,6 +181,10 @@ pub async fn session_once(
                         tokio::spawn(installer.clone().request(req, tx.clone()));
                     }
                     Some(server_message::Message::UpdateInstallAck(ack)) => installer.acknowledge(&ack.id, ack.reboot_deferred, &tx).await,
+                    // Restarts the Agent on success; an error goes back on this Session.
+                    Some(server_message::Message::AgentUpdate(req)) => {
+                        tokio::spawn(updater.clone().request(client.clone(), req, tx.clone()));
+                    }
                     Some(server_message::Message::HelloAck(_)) | None => {}
                 },
             },

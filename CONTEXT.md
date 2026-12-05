@@ -98,6 +98,10 @@ One span of time allowed by an Update policy. It opens at the policy's start tim
 **Window rollup**:
 The final counts, per Environment, of what happened in the scheduled runs of one Update window key: the local date the windows opened on and the policy's start time, so Endpoints in different timezones share one. It is stored once every run with that key has ended and none is pending, then never changes: succeeded, failed, interrupted, missed, missed (busy) and still in progress. Rollups and scheduled runs older than a year are deleted.
 
+**Agent update**:
+An Operator's request that an Online Endpoint's Agent replace itself with a release the Server hosts in its Agent releases folder (one binary per version and target). The Agent downloads it from the Server, checks it, swaps it in and restarts. Pending until the Endpoint says hello on the new version (succeeded), or failed when the Agent reports an error or 30 minutes pass. Never queued: Offline Endpoints, and Agents too old to update themselves, are skipped.
+_Avoid_: Upgrade, self-update (as the general term)
+
 **Hold**:
 A rule that stops RustyRMM installing matching Updates on an Environment's Endpoints or on one Endpoint, until it is removed or expires. An Update Install the Server requests skips the held Updates (each ends _held_) and the Updates that would pull in a held package (each ends _blocked by hold_); neither is a failure. An Endpoint whose Agent is too old to honour Holds is refused an Update Install while a Hold matches. An Operator can still install a held Update by name.
 _Avoid_: Exclusion, deferral, pin

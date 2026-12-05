@@ -4,8 +4,9 @@ use std::sync::Arc;
 
 use rustyrmm_proto::agent::v1::agent_service_server::AgentService;
 use rustyrmm_proto::agent::v1::{
-    agent_message, server_message, AgentMessage, HelloAck, PairRequest, PairResponse,
-    RenewCertificateRequest, RenewCertificateResponse, ServerMessage,
+    agent_message, server_message, AgentMessage, DownloadAgentChunk, DownloadAgentRequest,
+    HelloAck, PairRequest, PairResponse, RenewCertificateRequest, RenewCertificateResponse,
+    ServerMessage,
 };
 use sqlx::PgPool;
 use tokio::sync::mpsc;
@@ -17,7 +18,7 @@ use uuid::Uuid;
 
 use crate::ca::{Ca, IssuedCert};
 use crate::sessions::{Registration, Sessions, Settings};
-use crate::{commands, ingest, pairing, update_installs};
+use crate::{agent_updates, commands, ingest, pairing, update_installs};
 
 /// Agents older than this protocol version are refused at Hello.
 pub const MIN_PROTOCOL_VERSION: u32 = 1;
@@ -27,6 +28,8 @@ pub struct AgentApi {
     pub ca: Arc<Ca>,
     pub sessions: Arc<Sessions>,
     pub settings: Settings,
+    /// The Agent releases folder, for Agent updates.
+    pub releases: agent_updates::Releases,
 }
 
 #[tonic::async_trait]
@@ -126,6 +129,10 @@ impl AgentService for AgentApi {
                 .map_err(internal)?;
         }
 
+        agent_updates::hello(&self.pool, endpoint_id, &hello.agent_version, &hello.target)
+            .await
+            .map_err(internal)?;
+
         // The registry holds the only sender: when the Session is removed or replaced, the
         // outbound stream ends and the Agent sees its Session close.
         let registration = self
@@ -139,6 +146,41 @@ impl AgentService for AgentApi {
             registration,
             inbound,
         ));
+        Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+    }
+
+    type DownloadAgentStream = BoxStream<DownloadAgentChunk>;
+
+    async fn download_agent(
+        &self,
+        req: Request<DownloadAgentRequest>,
+    ) -> Result<Response<Self::DownloadAgentStream>, Status> {
+        use tokio::io::AsyncReadExt;
+        let endpoint_id = authenticated_endpoint(&self.pool, &req).await?;
+        let not_found = || Status::not_found("no pending Agent update with that id");
+        let id: Uuid = req.into_inner().id.parse().map_err(|_| not_found())?;
+        let path = agent_updates::download_path(&self.pool, &self.releases, endpoint_id, id)
+            .await
+            .map_err(internal)?
+            .ok_or_else(not_found)?;
+        let mut file = tokio::fs::File::open(&path).await.map_err(internal)?;
+        let (tx, rx) = mpsc::channel(4);
+        tokio::spawn(async move {
+            let mut buf = vec![0; 256 * 1024];
+            loop {
+                let chunk = match file.read(&mut buf).await {
+                    Ok(0) => return,
+                    Ok(n) => Ok(DownloadAgentChunk {
+                        data: buf[..n].to_vec(),
+                    }),
+                    Err(e) => Err(internal(e)),
+                };
+                let end = chunk.is_err();
+                if tx.send(chunk).await.is_err() || end {
+                    return;
+                }
+            }
+        });
         Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
     }
 }
@@ -217,6 +259,11 @@ async fn run_session(
                 )
                 .await,
             ),
+            Some(agent_message::Message::AgentUpdateFailed(failed)) => {
+                if let Ok(id) = failed.id.parse() {
+                    log_err(agent_updates::fail(&pool, endpoint_id, id, &failed.error).await)
+                }
+            }
             // Heartbeats only keep the Session alive; a repeated Hello is ignored.
             Some(agent_message::Message::Heartbeat(_))
             | Some(agent_message::Message::Hello(_))
@@ -360,6 +407,7 @@ mod tests {
             ca,
             sessions: sessions.clone(),
             settings,
+            releases: crate::agent_updates::Releases::new(dir.path().join("agent-releases")),
         };
         tokio::spawn(
             tonic::transport::Server::builder()
@@ -568,6 +616,7 @@ mod tests {
         msg(agent_message::Message::Hello(Hello {
             agent_version: "test".into(),
             protocol_version,
+            target: String::new(),
             boot_time: boot_secs.map(|seconds| prost_types::Timestamp { seconds, nanos: 0 }),
         }))
     }
