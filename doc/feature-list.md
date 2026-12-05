@@ -21,6 +21,7 @@ Get information about the Endpoint:
 - Holds are enforced by Update Install - the Server sends the pending Updates an active Hold matches as `held`; the Agent leaves them out (result *held*), also leaves out Updates that would pull in a held package (result *blocked by hold*, found with a dry run), and a request to an Agent older than protocol 2 is refused while a Hold matches
 - Update policy per Environment - days, start time, length, selection, reboot policy and compliance thresholds (`behind_days` 14, `behind_windows` 2, the missed scheduled windows in a row that make an Endpoint Behind, `stale_days` 7); set with `rustyrmm env policy show|set` (a one-minute sweep starts one Update Install per Online Endpoint in each open window, as requester `policy`; busy Endpoints are retried every 15 minutes)
 - Compliance - each Linux and Windows Endpoint is Compliant, Behind or Unknown, computed by the Server from stored Update data: Behind when a non-held security Update has been pending longer than `behind_days`, or the Update list is older than `stale_days`; Unknown when never reported or the last check failed with no reason. Shown as a column with a filter in the Endpoints list and a section on the Endpoint page
+- Scheduled patching on the Endpoint - the next update window (and the open one, if any) in the Endpoint's own timezone, and the last scheduled run with its Update Install result; a section on the Endpoint page and `next window` / `last scheduled result` in `rustyrmm endpoint show`
 - client version
 
 ## Installed Software

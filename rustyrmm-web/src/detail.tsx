@@ -2,8 +2,8 @@ import { Fragment } from "preact";
 import { useEffect, useState } from "preact/hooks";
 import { timestampDate, timestampFromDate, type Timestamp } from "@bufbuild/protobuf/wkt";
 import { Interpreter, RebootPolicy, RebootRequired, UpdateResultStatus, UpdateSelection, type ProcessInfo, type Sample, type SoftwareItem } from "./gen/rustyrmm/common/v1/common_pb";
-import { BehindReason, CommandStatus, ComplianceState, UpdateInstallRebootState, UpdateInstallStatus, type CommandRecord, type Endpoint, type Environment, type ListPendingUpdatesResponse, type UpdateInstallRecord } from "./gen/rustyrmm/operator/v1/operator_pb";
-import { all, api, COMPLIANCE_LABELS, message, needsLogin, THRESHOLD_ERROR, thresholdMinutes, when } from "./api";
+import { BehindReason, CommandStatus, ComplianceState, ScheduledRunState, UpdateInstallRebootState, UpdateInstallStatus, type CommandRecord, type Endpoint, type Environment, type ScheduledWindow, type ListPendingUpdatesResponse, type UpdateInstallRecord } from "./gen/rustyrmm/operator/v1/operator_pb";
+import { all, api, COMPLIANCE_LABELS, message, needsLogin, SCHEDULED_RUN_LABELS, THRESHOLD_ERROR, thresholdMinutes, when } from "./api";
 
 const RANGES: [number, string][] = [
   [3600, "1 hour"],
@@ -100,6 +100,7 @@ export function EndpointDetail({ id, onSessionEnded }: { id: string; onSessionEn
       </div>
       {error && <p class="error" role="alert">{error}</p>}
       <Compliance endpoint={endpoint} />
+      <ScheduledPatching endpoint={endpoint} />
       <Updates endpoint={endpoint} failed={failed} />
       <AlertSettings key={endpoint.id} endpoint={endpoint} saved={load} failed={failed} />
       <Inventory endpoint={endpoint} />
@@ -146,6 +147,30 @@ function Compliance({ endpoint }: { endpoint: Endpoint }) {
           {c.state === ComplianceState.BEHIND && c.reasons.includes(BehindReason.PENDING_SECURITY_TOO_LONG) && (
             <p class="muted">No security Update pending since: {when(c.behindSince)}</p>
           )}
+        </>
+      )}
+    </section>
+  );
+}
+
+function ScheduledPatching({ endpoint }: { endpoint: Endpoint }) {
+  const sp = endpoint.scheduledPatching;
+  const at = (ts: Timestamp | undefined) =>
+    ts ? new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short", timeZone: sp?.timezone }).format(timestampDate(ts)) : "never";
+  const range = (w: ScheduledWindow) => `${at(w.start)} to ${at(w.end)} (${sp?.timezone})`;
+  const run = sp?.lastRun;
+  const result = run && (run.state === ScheduledRunState.STARTED ? (run.installStatus && INSTALL_STATE[run.installStatus]) || "Started" : SCHEDULED_RUN_LABELS.find(([s]) => s === run.state)?.[1]);
+  return (
+    <section>
+      <h3>Scheduled patching</h3>
+      {!sp ? (
+        <p class="muted">Not tracked</p>
+      ) : (
+        <>
+          {!sp.policyEnabled && <p>Update policy is off</p>}
+          {sp.currentWindow && <p>Window open now until {at(sp.currentWindow.end)} ({sp.timezone})</p>}
+          {sp.nextWindow && <p>{sp.currentWindow ? "Then" : "Next window"}: {range(sp.nextWindow)}</p>}
+          <p class="muted">Last scheduled result: {run ? `${result}, window ${at(run.windowStart)}` : "None yet"}</p>
         </>
       )}
     </section>

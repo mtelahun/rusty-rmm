@@ -1579,9 +1579,52 @@ fn compliance_reasons(c: &Compliance) -> String {
         .join(", ")
 }
 
+/// The instant as local time in the IANA timezone `tz` (UTC when it isn't one), `-` when absent.
+fn local_time(ts: Option<&prost_types::Timestamp>, tz: &str) -> String {
+    let tz: chrono_tz::Tz = tz.parse().unwrap_or(chrono_tz::UTC);
+    ts.and_then(|t| chrono::DateTime::from_timestamp(t.seconds, t.nanos.max(0) as u32))
+        .map(|t| t.with_timezone(&tz).format("%Y-%m-%d %H:%M").to_string())
+        .unwrap_or_else(|| "-".into())
+}
+
+/// The "next window" and "last scheduled result" fields.
+fn scheduled_fields(sp: &ScheduledPatching) -> [(&'static str, String); 2] {
+    let tz = sp.timezone.as_str();
+    let next = match (&sp.next_window, sp.policy_enabled) {
+        (Some(w), _) => format!(
+            "{} to {} ({tz})",
+            local_time(w.start.as_ref(), tz),
+            local_time(w.end.as_ref(), tz)
+        ),
+        (None, false) => "none (update policy off)".into(),
+        (None, true) => "none".into(),
+    };
+    let last = match &sp.last_run {
+        None => "none yet".into(),
+        Some(r) => {
+            let state = match ScheduledRunState::try_from(r.state) {
+                Ok(ScheduledRunState::Pending) => "pending".into(),
+                Ok(ScheduledRunState::Started) => r
+                    .install_status
+                    .map(update_install_status_text)
+                    .unwrap_or_else(|| "started".into()),
+                Ok(ScheduledRunState::Missed) => "missed".into(),
+                Ok(ScheduledRunState::MissedBusy) => "missed (busy)".into(),
+                _ => "unknown".to_string(),
+            };
+            format!(
+                "{state}, window {}",
+                local_time(r.window_start.as_ref(), tz)
+            )
+        }
+    };
+    [("next window", next), ("last scheduled result", last)]
+}
+
 fn endpoint_fields(e: Endpoint) -> Vec<(&'static str, String)> {
     let state = compliance_state(&e);
     let compliance = e.compliance;
+    let scheduled = e.scheduled_patching;
     let inv = e.inventory.unwrap_or_default();
     let os = inv.os.unwrap_or_default();
     let cpu = inv.cpu.unwrap_or_default();
@@ -1653,6 +1696,9 @@ fn endpoint_fields(e: Endpoint) -> Vec<(&'static str, String)> {
         }
         fields.push(("held updates", c.held_count.to_string()));
         fields.push(("last check failed", yes_no(c.last_check_failed)));
+    }
+    if let Some(sp) = &scheduled {
+        fields.extend(scheduled_fields(sp));
     }
     fields
 }
@@ -1872,6 +1918,65 @@ mod tests {
         assert!(get("behind since").is_some());
         assert_eq!(get("held updates"), Some("2"));
         assert_eq!(get("last check failed"), Some("yes"));
+    }
+
+    #[test]
+    fn scheduled_patching_in_endpoint_fields() {
+        let get = |sp: Option<ScheduledPatching>| {
+            endpoint_fields(Endpoint {
+                scheduled_patching: sp,
+                ..Default::default()
+            })
+        };
+        let value =
+            |f: &[(&str, String)], k: &str| f.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone());
+        assert_eq!(value(&get(None), "next window"), None);
+        let ts = |seconds| Some(prost_types::Timestamp { seconds, nanos: 0 });
+        let mut sp = ScheduledPatching {
+            timezone: "Pacific/Auckland".into(),
+            policy_enabled: false,
+            ..Default::default()
+        };
+        let f = get(Some(sp.clone()));
+        assert_eq!(
+            value(&f, "next window").as_deref(),
+            Some("none (update policy off)")
+        );
+        assert_eq!(
+            value(&f, "last scheduled result").as_deref(),
+            Some("none yet")
+        );
+        // 2023-11-14 22:13:20 UTC is 2023-11-15 11:13 in Auckland (UTC+13).
+        sp.policy_enabled = true;
+        sp.next_window = Some(ScheduledWindow {
+            start: ts(1_700_000_000),
+            end: ts(1_700_007_200),
+        });
+        sp.last_run = Some(LastScheduledRun {
+            window_start: ts(1_700_000_000),
+            state: ScheduledRunState::Started as i32,
+            install_status: Some(UpdateInstallStatus::Failed as i32),
+        });
+        let f = get(Some(sp.clone()));
+        assert_eq!(
+            value(&f, "next window").as_deref(),
+            Some("2023-11-15 11:13 to 2023-11-15 13:13 (Pacific/Auckland)")
+        );
+        assert_eq!(
+            value(&f, "last scheduled result").as_deref(),
+            Some("failed, window 2023-11-15 11:13")
+        );
+        for (state, want) in [
+            (ScheduledRunState::Pending, "pending"),
+            (ScheduledRunState::Missed, "missed"),
+            (ScheduledRunState::MissedBusy, "missed (busy)"),
+        ] {
+            let run = sp.last_run.as_mut().unwrap();
+            run.state = state as i32;
+            run.install_status = None;
+            let got = value(&get(Some(sp.clone())), "last scheduled result").unwrap();
+            assert!(got.starts_with(want), "{got}");
+        }
     }
 
     #[test]

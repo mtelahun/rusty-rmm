@@ -3,7 +3,7 @@
 import { Code, ConnectError, createClient } from "@connectrpc/connect";
 import { createGrpcWebTransport } from "@connectrpc/connect-web";
 import { timestampDate, type Timestamp } from "@bufbuild/protobuf/wkt";
-import { ComplianceState, OperatorService } from "./gen/rustyrmm/operator/v1/operator_pb";
+import { ComplianceState, OperatorService, ScheduledRunState } from "./gen/rustyrmm/operator/v1/operator_pb";
 
 export const api = createClient(
   OperatorService,
@@ -28,6 +28,12 @@ export const COMPLIANCE_LABELS: [ComplianceState, string][] = [
   [ComplianceState.COMPLIANT, "Compliant"],
   [ComplianceState.BEHIND, "Behind"],
   [ComplianceState.UNKNOWN, "Unknown"],
+];
+
+export const SCHEDULED_RUN_LABELS: [ScheduledRunState, string][] = [
+  [ScheduledRunState.PENDING, "Pending"],
+  [ScheduledRunState.MISSED, "Missed"],
+  [ScheduledRunState.MISSED_BUSY, "Missed (busy)"],
 ];
 
 /** Every page of a paged list call. */

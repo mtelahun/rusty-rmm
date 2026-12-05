@@ -2226,6 +2226,7 @@ version = "0.3.0"
 dependencies = [
  "anyhow",
  "chrono",
+ "chrono-tz",
  "clap",
  "dirs",
  "prost-types",
