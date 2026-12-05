@@ -56,14 +56,18 @@ pub struct OperatorApi {
     pub email_enabled: bool,
     /// The Agent releases folder, for Agent updates.
     pub releases: agent_updates::Releases,
+    pub login_limiter: crate::login_limit::LoginLimiter,
 }
 
 #[tonic::async_trait]
 impl OperatorService for OperatorApi {
     async fn login(&self, req: Request<LoginRequest>) -> Result<Response<LoginResponse>, Status> {
         let web = auth::is_grpc_web(&req);
+        // The peer address only: no proxy headers, a client could forge those.
+        let ip = req.remote_addr().map(|a| a.ip());
         let LoginRequest { username, password } = req.into_inner();
-        let (token, expires_at) = auth::login(&self.pool, &username, &password).await?;
+        let (token, expires_at) =
+            auth::login(&self.pool, &self.login_limiter, ip, &username, &password).await?;
         let mut resp = Response::new(LoginResponse {
             session_token: token.clone(),
             expires_at: Some(ts(expires_at)),
@@ -2878,6 +2882,7 @@ mod tests {
             ca_fingerprint: "ab".repeat(32),
             email_enabled: true,
             releases: agent_updates::Releases::new("/nonexistent"),
+            login_limiter: Default::default(),
         };
         tokio::spawn(serve(
             api,
@@ -2920,6 +2925,29 @@ mod tests {
             })
             .await
             .map(|r| r.into_inner().session_token)
+    }
+
+    #[sqlx::test]
+    async fn five_wrong_logins_lock_the_username(pool: PgPool) {
+        let (mut client, _pool) = start(pool).await;
+        for _ in 0..5 {
+            login(&mut client, "admin", "wrong").await.unwrap_err();
+        }
+        let err = login(&mut client, "admin", PASSWORD).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+    }
+
+    /// The only check that the client address reaches the limiter through TLS and gRPC-web.
+    #[sqlx::test]
+    async fn twenty_failures_from_one_client_lock_every_username(pool: PgPool) {
+        let (mut client, _pool) = start(pool).await;
+        for user in ["a", "b", "c", "d", "e"] {
+            for _ in 0..4 {
+                login(&mut client, user, "wrong").await.unwrap_err();
+            }
+        }
+        let err = login(&mut client, "admin", PASSWORD).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
     }
 
     #[sqlx::test]
@@ -3242,7 +3270,9 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        let (token, _) = auth::login(&pool, "admin", PASSWORD).await.unwrap();
+        let (token, _) = auth::login(&pool, &Default::default(), None, "admin", PASSWORD)
+            .await
+            .unwrap();
         let set = |dashboard, email| {
             authed(
                 SetEnvironmentAlertSettingsRequest {
@@ -3265,6 +3295,7 @@ mod tests {
             ca_fingerprint: String::new(),
             email_enabled,
             releases: agent_updates::Releases::new("/nonexistent"),
+            login_limiter: Default::default(),
         };
 
         let off = api(false);
@@ -3313,6 +3344,7 @@ mod tests {
             ca_fingerprint: String::new(),
             email_enabled: false,
             releases: agent_updates::Releases::new("/nonexistent"),
+            login_limiter: Default::default(),
         };
         let marked = |web: bool, cookie: Option<&str>| {
             let mut req = Request::new(ListEnvironmentsRequest::default());
