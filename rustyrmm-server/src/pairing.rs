@@ -1,7 +1,7 @@
 //! Pairing Tokens: reusable, expiring secrets tied to one Environment. Stored only as hashes.
 
 use sha2::{Digest, Sha256};
-use sqlx::PgPool;
+use sqlx::{PgExecutor, PgPool};
 use uuid::Uuid;
 
 pub fn hash_secret(secret: &str) -> Vec<u8> {
@@ -10,7 +10,7 @@ pub fn hash_secret(secret: &str) -> Vec<u8> {
 
 /// Creates a Pairing Token and returns (id, secret). The secret is shown once and never stored.
 pub async fn create_token(
-    pool: &PgPool,
+    db: impl PgExecutor<'_>,
     environment_id: Uuid,
     ttl: chrono::Duration,
 ) -> sqlx::Result<(Uuid, String)> {
@@ -24,7 +24,7 @@ pub async fn create_token(
     .bind(environment_id)
     .bind(hash_secret(&secret))
     .bind(ttl)
-    .execute(pool)
+    .execute(db)
     .await?;
     Ok((id, secret))
 }

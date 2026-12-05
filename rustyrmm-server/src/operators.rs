@@ -1,4 +1,5 @@
-use argon2::password_hash::PasswordHasher;
+use argon2::password_hash::phc::PasswordHash;
+use argon2::password_hash::{PasswordHasher, PasswordVerifier};
 use argon2::Argon2;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -23,6 +24,25 @@ pub enum AddOperatorError {
     Hash(String),
     #[error(transparent)]
     Db(#[from] sqlx::Error),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum HashPasswordError {
+    #[error("password must be at least {MIN_PASSWORD_LEN} characters")]
+    TooShort,
+    #[error("could not hash password: {0}")]
+    Hash(String),
+}
+
+/// Checks the password rule and returns the argon2id PHC hash.
+fn hash_new_password(password: &str) -> Result<String, HashPasswordError> {
+    if password.chars().count() < MIN_PASSWORD_LEN {
+        return Err(HashPasswordError::TooShort);
+    }
+    Ok(Argon2::default()
+        .hash_password(password.as_bytes())
+        .map_err(|e| HashPasswordError::Hash(e.to_string()))?
+        .to_string())
 }
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -75,14 +95,12 @@ pub async fn add_operator(
     {
         return Err(AddOperatorError::InvalidUsername);
     }
-    if password.chars().count() < MIN_PASSWORD_LEN {
+    let hashed = hash_new_password(password);
+    if matches!(hashed, Err(HashPasswordError::TooShort)) {
         return Err(AddOperatorError::PasswordTooShort);
     }
     let email = validate_email(email)?;
-    let password_hash = Argon2::default()
-        .hash_password(password.as_bytes())
-        .map_err(|e| AddOperatorError::Hash(e.to_string()))?
-        .to_string();
+    let password_hash = hashed.map_err(|e| AddOperatorError::Hash(e.to_string()))?;
 
     let id = Uuid::now_v7();
     let mut tx = pool.begin().await?;
@@ -176,6 +194,97 @@ pub async fn set_admin(pool: &PgPool, username: &str, is_admin: bool) -> Result<
     if found == 0 {
         return Err(SetAdminError::NoSuchOperator(username.to_owned()));
     }
+    tx.commit().await?;
+    Ok(())
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ChangePasswordError {
+    #[error("current password is wrong")]
+    WrongPassword,
+    #[error(transparent)]
+    New(#[from] HashPasswordError),
+    #[error(transparent)]
+    Db(#[from] sqlx::Error),
+}
+
+/// Changes an Operator's own password and ends their other sign-in sessions; the caller's
+/// (`token_hash`) stays.
+pub async fn change_password(
+    pool: &PgPool,
+    id: Uuid,
+    current: &str,
+    new: &str,
+    token_hash: &[u8],
+) -> Result<(), ChangePasswordError> {
+    let new_hash = hash_new_password(new)?;
+    let mut tx = pool.begin().await?;
+    let stored: String =
+        sqlx::query_scalar("SELECT password_hash FROM operators WHERE id = $1 FOR UPDATE")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+    let verified = PasswordHash::new(&stored)
+        .map(|h| {
+            Argon2::default()
+                .verify_password(current.as_bytes(), &h)
+                .is_ok()
+        })
+        .unwrap_or(false);
+    if !verified {
+        return Err(ChangePasswordError::WrongPassword);
+    }
+    sqlx::query("UPDATE operators SET password_hash = $2 WHERE id = $1")
+        .bind(id)
+        .bind(new_hash)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "UPDATE operator_sessions SET revoked_at = now()
+         WHERE operator_id = $1 AND revoked_at IS NULL AND token_hash <> $2",
+    )
+    .bind(id)
+    .bind(token_hash)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ResetPasswordError {
+    #[error("no Operator named {0:?}")]
+    NoSuchOperator(String),
+    #[error(transparent)]
+    New(#[from] HashPasswordError),
+    #[error(transparent)]
+    Db(#[from] sqlx::Error),
+}
+
+/// Sets an Operator's password and ends all of their sign-in sessions.
+pub async fn reset_password(
+    pool: &PgPool,
+    username: &str,
+    new: &str,
+) -> Result<(), ResetPasswordError> {
+    let new_hash = hash_new_password(new)?;
+    let mut tx = pool.begin().await?;
+    let id: Option<Uuid> = sqlx::query_scalar(
+        "UPDATE operators SET password_hash = $2 WHERE username = $1 RETURNING id",
+    )
+    .bind(username)
+    .bind(new_hash)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(id) = id else {
+        return Err(ResetPasswordError::NoSuchOperator(username.to_owned()));
+    };
+    sqlx::query(
+        "UPDATE operator_sessions SET revoked_at = now() WHERE operator_id = $1 AND revoked_at IS NULL",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok(())
 }

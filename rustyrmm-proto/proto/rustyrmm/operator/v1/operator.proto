@@ -25,10 +25,16 @@ service OperatorService {
   // address, ALREADY_EXISTS when another Operator has it (compared ignoring case), NOT_FOUND for
   // an unknown username.
   rpc SetOperatorEmail(SetOperatorEmailRequest) returns (SetOperatorEmailResponse);
+  // The calling Operator. INVALID_ARGUMENT for a wrong current password or a short new one. Ends
+  // the Operator's other sign-in sessions; the calling one stays.
+  rpc ChangePassword(ChangePasswordRequest) returns (ChangePasswordResponse);
   // The rest of the Operator management RPCs are Admin only.
   rpc ListOperators(ListOperatorsRequest) returns (ListOperatorsResponse);
   // Idempotent. FAILED_PRECONDITION when removing the last Admin.
   rpc SetAdmin(SetAdminRequest) returns (SetAdminResponse);
+  // NOT_FOUND for an unknown username, INVALID_ARGUMENT for a short new password. Ends all of the
+  // Operator's sign-in sessions, the caller's too when it resets its own password.
+  rpc ResetPassword(ResetPasswordRequest) returns (ResetPasswordResponse);
   // Both idempotent.
   rpc AddEnvironmentMember(EnvironmentMemberRequest) returns (EnvironmentMemberResponse);
   rpc RemoveEnvironmentMember(EnvironmentMemberRequest) returns (EnvironmentMemberResponse);
@@ -121,6 +127,10 @@ service OperatorService {
   // for an unknown version).
   rpc UpdateAgent(UpdateAgentRequest) returns (UpdateAgentResponse);
   rpc ListAgentUpdates(ListAgentUpdatesRequest) returns (ListAgentUpdatesResponse);
+
+  // Operator actions, newest first. Admins see every entry; other Operators only those of
+  // their Environments (PERMISSION_DENIED for an Environment they are not a member of).
+  rpc ListAuditLog(ListAuditLogRequest) returns (ListAuditLogResponse);
 }
 
 // --- Operators ---
@@ -183,6 +193,18 @@ message SetAdminRequest {
   bool is_admin = 2;
 }
 message SetAdminResponse {}
+
+message ChangePasswordRequest {
+  string current_password = 1;
+  string new_password = 2;
+}
+message ChangePasswordResponse {}
+
+message ResetPasswordRequest {
+  string username = 1;
+  string new_password = 2;
+}
+message ResetPasswordResponse {}
 
 message EnvironmentMemberRequest {
   string environment_id = 1;
@@ -924,4 +946,29 @@ message ListAgentUpdatesRequest {
 
 message ListAgentUpdatesResponse {
   repeated AgentUpdateRecord updates = 1;
+}
+
+message AuditEntry {
+  string id = 1;
+  google.protobuf.Timestamp at = 2;
+  // An Operator's username, or "policy" for an Update Install the Update Policy started.
+  string actor = 3;
+  string action = 4;
+  // Unset for an entry that belongs to no Environment.
+  optional string environment_id = 5;
+  optional string target_id = 6;
+  string target_name = 7;
+  // A JSON object whose fields depend on the action.
+  string detail = 8;
+}
+
+message ListAuditLogRequest {
+  optional string environment_id = 1;
+  uint32 page_size = 2;
+  string page_token = 3;
+}
+
+message ListAuditLogResponse {
+  repeated AuditEntry entries = 1;
+  string next_page_token = 2;
 }

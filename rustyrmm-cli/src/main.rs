@@ -120,6 +120,21 @@ enum Cmd {
         #[command(subcommand)]
         command: NotificationCmd,
     },
+    /// The audit log of Operator actions.
+    Audit {
+        #[command(subcommand)]
+        command: AuditCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum AuditCmd {
+    /// The latest 50 audit entries, newest first.
+    List {
+        /// Only this Environment (name or id).
+        #[arg(long)]
+        env: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -622,6 +637,10 @@ enum OperatorCmd {
     Email { username: String, email: String },
     /// List Operators with their Admin flag, email and Environments (Admins only).
     List,
+    /// Change your own password.
+    Password,
+    /// Set another Operator's password (Admins only).
+    ResetPassword { username: String },
     /// Add or remove an Operator from the Admin group.
     Admin {
         #[command(subcommand)]
@@ -1080,6 +1099,48 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     println!("{}", alert_details(&a, now, json));
                 }
             }
+        }
+        Cmd::Audit {
+            command: AuditCmd::List { env },
+        } => {
+            let mut api = Api::from_saved().await?;
+            let environment_id = match env {
+                Some(e) => Some(environment_id(&mut api, &e).await?),
+                None => None,
+            };
+            let names = environments(&mut api).await?;
+            let req = api.req(ListAuditLogRequest {
+                environment_id,
+                page_size: 50,
+                page_token: String::new(),
+            });
+            let r = api
+                .client
+                .list_audit_log(req)
+                .await
+                .map_err(access)?
+                .into_inner();
+            let mut t = Table::new(&["time", "actor", "action", "environment", "target", "detail"]);
+            for e in r.entries {
+                let environment = e.environment_id.unwrap_or_default();
+                let environment = names
+                    .iter()
+                    .find(|n| n.id == environment)
+                    .map_or(environment, |n| n.name.clone());
+                t.row(vec![
+                    time(e.at.as_ref()),
+                    safe(&e.actor),
+                    e.action,
+                    safe(&environment),
+                    if e.target_name.is_empty() {
+                        e.target_id.unwrap_or_default()
+                    } else {
+                        safe(&e.target_name)
+                    },
+                    e.detail,
+                ]);
+            }
+            println!("{}", t.render(json));
         }
         Cmd::Notification { command } => {
             let mut api = Api::from_saved().await?;
@@ -1679,6 +1740,33 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 ]);
             }
             println!("{}", t.render(json));
+        }
+        Cmd::Operator {
+            command: OperatorCmd::Password,
+        } => {
+            let mut api = Api::from_saved().await?;
+            let current_password = password(false, "Current password: ")?;
+            let new_password = password(false, "New password: ")?;
+            let req = api.req(ChangePasswordRequest {
+                current_password,
+                new_password,
+            });
+            api.client.change_password(req).await.map_err(status)?;
+            println!("Changed your password; your other sign-in sessions have ended");
+        }
+        Cmd::Operator {
+            command: OperatorCmd::ResetPassword { username },
+        } => {
+            let mut api = Api::from_saved().await?;
+            let new_password = password(false, &format!("New password for {username}: "))?;
+            let req = api.req(ResetPasswordRequest {
+                username: username.clone(),
+                new_password,
+            });
+            api.client.reset_password(req).await.map_err(status)?;
+            println!(
+                "Reset the password of {username}; their sign-in sessions have ended. If that was you, run rustyrmm login again."
+            );
         }
         Cmd::Operator {
             command: OperatorCmd::Admin { command },
@@ -2612,6 +2700,13 @@ mod tests {
             let got = value(&get(Some(sp.clone())), "last scheduled result").unwrap();
             assert!(got.starts_with(want), "{got}");
         }
+    }
+
+    #[test]
+    fn password_commands_parse() {
+        assert!(Cli::try_parse_from(["rustyrmm", "operator", "password"]).is_ok());
+        assert!(Cli::try_parse_from(["rustyrmm", "operator", "reset-password", "bob"]).is_ok());
+        assert!(Cli::try_parse_from(["rustyrmm", "operator", "reset-password"]).is_err());
     }
 
     #[test]

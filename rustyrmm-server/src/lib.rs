@@ -2,6 +2,7 @@
 
 pub mod agent_service;
 pub mod agent_updates;
+pub mod audit;
 pub mod auth;
 pub mod ca;
 pub mod commands;
