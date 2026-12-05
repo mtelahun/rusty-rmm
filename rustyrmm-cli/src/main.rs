@@ -73,11 +73,20 @@ enum Cmd {
         /// Endpoint id or hostname.
         endpoint: String,
     },
-    /// Run a Command on an Endpoint and wait for its result. Exits with the remote exit code.
+    /// Run a Command on an Endpoint and wait for its result (exits with the remote exit code), or
+    /// with --environment on every Online Endpoint of an Environment without waiting.
     Run {
         /// Endpoint id or hostname.
-        endpoint: String,
-        /// Defaults to powershell on Windows Endpoints, sh elsewhere.
+        #[arg(required_unless_present = "environment")]
+        endpoint: Option<String>,
+        /// Run on the Online Endpoints of this Environment (name or id). Offline and Revoked
+        /// Endpoints are skipped, never queued.
+        #[arg(long, conflicts_with = "endpoint", requires = "interpreter")]
+        environment: Option<String>,
+        /// With --environment, only these Endpoints (id or hostname); repeatable.
+        #[arg(long = "endpoint", requires = "environment")]
+        endpoints: Vec<String>,
+        /// Defaults to powershell on Windows Endpoints, sh elsewhere; required with --environment.
         #[arg(long, value_enum)]
         interpreter: Option<Shell>,
         /// The script to run.
@@ -517,6 +526,9 @@ enum CommandCmd {
         /// Only this Endpoint (id or hostname).
         #[arg(long)]
         ep: Option<String>,
+        /// Only the Commands of this batch (id from `run --environment`).
+        #[arg(long)]
+        batch: Option<String>,
     },
     Show {
         id: String,
@@ -1254,18 +1266,69 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         }
         Cmd::Run {
             endpoint,
+            environment,
+            endpoints,
             interpreter,
             script,
             file,
             timeout,
         } => {
             let mut api = Api::from_saved().await?;
-            let ep = endpoint_by_ref(&mut api, &endpoint).await?;
             let script = match (script, file) {
                 (Some(s), _) => s,
                 (None, Some(f)) => std::fs::read_to_string(f)?,
                 (None, None) => unreachable!("clap requires -c or -f"),
             };
+            if let Some(environment) = environment {
+                let environment_id = environment_id(&mut api, &environment).await?;
+                let mut endpoint_ids = Vec::new();
+                for e in &endpoints {
+                    endpoint_ids.push(endpoint_by_ref(&mut api, e).await?.id);
+                }
+                let interpreter = match interpreter {
+                    Some(Shell::Sh) => Interpreter::Sh,
+                    Some(Shell::Bash) => Interpreter::Bash,
+                    Some(Shell::Powershell) => Interpreter::Powershell,
+                    Some(Shell::Cmd) => Interpreter::Cmd,
+                    None => unreachable!("clap requires --interpreter with --environment"),
+                };
+                let r = api
+                    .client
+                    .run_command_batch(api.req(RunCommandBatchRequest {
+                        environment_id,
+                        endpoint_ids,
+                        interpreter: interpreter as i32,
+                        script,
+                        timeout_seconds: timeout,
+                    }))
+                    .await
+                    .map_err(status)?
+                    .into_inner();
+                let mut created = Table::new(&["command", "endpoint"]);
+                for c in r.commands {
+                    created.row(vec![c.command_id, c.endpoint_hostname]);
+                }
+                let mut skipped = Table::new(&["skipped", "reason"]);
+                for s in r.skipped {
+                    skipped.row(vec![s.endpoint_hostname, s.reason]);
+                }
+                if json {
+                    println!(
+                        "{{\"batch_id\": \"{}\", \"commands\": {}, \"skipped\": {}}}",
+                        r.batch_id,
+                        created.render(true),
+                        skipped.render(true)
+                    );
+                } else {
+                    println!("batch {}\n\n{}", r.batch_id, created.render(false));
+                    if !skipped.rows.is_empty() {
+                        println!("\n{}", skipped.render(false));
+                    }
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
+            let endpoint = endpoint.expect("clap requires an endpoint without --environment");
+            let ep = endpoint_by_ref(&mut api, &endpoint).await?;
             let windows = ep
                 .inventory
                 .as_ref()
@@ -1297,7 +1360,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Cmd::Command { command } => {
             let mut api = Api::from_saved().await?;
             match command {
-                CommandCmd::List { ep } => {
+                CommandCmd::List { ep, batch } => {
                     let endpoint_id = match ep {
                         Some(e) => Some(endpoint_by_ref(&mut api, &e).await?.id),
                         None => None,
@@ -1306,6 +1369,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                         endpoint_id,
                         page_size: 50,
                         page_token: String::new(),
+                        batch_id: batch,
                     });
                     let r = api
                         .client

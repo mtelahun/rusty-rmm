@@ -41,7 +41,7 @@ The state of an Endpoint whose Agent has a live Session with recent heartbeats.
 _Avoid_: Connected, up
 
 **Command**:
-An Operator's request to run something on an Endpoint, ending in a result.
+An Operator's request to run something on an Endpoint, ending in a result. Commands started together on an Environment share a batch id; Offline and Revoked Endpoints are skipped, never queued.
 _Avoid_: Job, task, action
 
 **Sample**:

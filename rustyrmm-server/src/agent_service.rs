@@ -865,6 +865,7 @@ mod tests {
             interpreter: Interpreter::Sh,
             script: "echo hi".into(),
             timeout_seconds: 30,
+            batch_id: None,
         }
     }
 
