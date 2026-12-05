@@ -75,6 +75,9 @@ service OperatorService {
   rpc RevokeEndpoint(RevokeEndpointRequest) returns (RevokeEndpointResponse);
   rpc DeleteEndpoint(DeleteEndpointRequest) returns (DeleteEndpointResponse);
   rpc SetEndpointAlertSettings(SetEndpointAlertSettingsRequest) returns (Endpoint);
+  // Replaces the Endpoint's watched-service additions and exclusions; takes effect when the
+  // Agent reconnects.
+  rpc SetEndpointWatchedServices(SetEndpointWatchedServicesRequest) returns (Endpoint);
   // Tags are labels; adding an existing Tag or removing an absent one succeeds.
   rpc AddEndpointTag(AddEndpointTagRequest) returns (Endpoint);
   rpc RemoveEndpointTag(RemoveEndpointTagRequest) returns (Endpoint);
@@ -459,6 +462,12 @@ message Endpoint {
   repeated rustyrmm.common.v1.ServiceState services = 20;
   // The Endpoint's Tags, sorted.
   repeated string tags = 21;
+  // The Endpoint's own additions to and exclusions from the Environment's watched services, and
+  // the resulting list (sorted; an exclusion wins). Only on GetEndpoint and
+  // SetEndpointWatchedServices, empty in ListEndpoints.
+  repeated string watched_services_add = 22;
+  repeated string watched_services_exclude = 23;
+  repeated string watched_services = 24;
 }
 
 message AddEndpointTagRequest {
@@ -540,6 +549,13 @@ message SetEndpointAlertSettingsRequest {
   bool alerts_enabled = 2;
   // 5..=43200 minutes; absent clears the override.
   optional uint32 offline_threshold_minutes = 3;
+}
+
+// Both lists are replaced; empty lists clear them. Names are validated like the Environment's.
+message SetEndpointWatchedServicesRequest {
+  string endpoint_id = 1;
+  repeated string add = 2;
+  repeated string exclude = 3;
 }
 
 // --- Notifications ---

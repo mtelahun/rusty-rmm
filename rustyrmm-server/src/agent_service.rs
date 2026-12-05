@@ -109,14 +109,11 @@ impl AgentService for AgentApi {
             inventory_interval: Some(proto_duration(s.inventory_interval)),
             sample_interval: Some(proto_duration(s.sample_interval)),
             heartbeat_interval: Some(proto_duration(s.heartbeat_interval)),
-            watched_services: sqlx::query_scalar(
-                "SELECT env.watched_services FROM endpoints e
-                 JOIN environments env ON env.id = e.environment_id WHERE e.id = $1",
-            )
-            .bind(endpoint_id)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(internal)?,
+            watched_services: sqlx::query_scalar("SELECT endpoint_watched_services($1)")
+                .bind(endpoint_id)
+                .fetch_one(&self.pool)
+                .await
+                .map_err(internal)?,
         };
         outbound
             .send(Ok(ServerMessage {
@@ -677,6 +674,20 @@ mod tests {
             };
             assert_eq!(ack.watched_services, ["nginx", "sshd.service"]);
         }
+        sqlx::query(
+            "UPDATE endpoints SET watched_services_add = '{redis}',
+             watched_services_exclude = '{sshd.service}' WHERE id = $1",
+        )
+        .bind(ep)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+        let (_tx, resp) = open(&h, identity, hello(4)).await;
+        let ack = resp.unwrap().message().await.unwrap().unwrap();
+        let Some(server_message::Message::HelloAck(ack)) = ack.message else {
+            panic!("expected HelloAck, got {ack:?}");
+        };
+        assert_eq!(ack.watched_services, ["nginx", "redis"]);
     }
 
     /// Opens a Session whose first message is `first`. Returns the Agent's sender and the
