@@ -637,7 +637,15 @@ impl OperatorService for OperatorApi {
         let live = self.sessions.online_ids();
         // shortcut: OS filter scans in Rust, move to a column if lists get large
         let os_family = req.os_family.filter(|f| !f.is_empty());
-        let batch = if os_family.is_some() {
+        // shortcut: Compliance filter computes per scanned batch in Rust, move to SQL or a column if lists get large
+        let compliance = match req.compliance_state.map(ComplianceState::try_from) {
+            None | Some(Ok(ComplianceState::Unspecified)) => None,
+            Some(Ok(state)) => Some(state),
+            Some(Err(_)) => {
+                return Err(Status::invalid_argument("unknown compliance_state"));
+            }
+        };
+        let batch = if os_family.is_some() || compliance.is_some() {
             200
         } else {
             page.fetch()
@@ -671,14 +679,29 @@ impl OperatorService for OperatorApi {
             .map_err(internal)?;
             let done = (scanned.len() as i64) < batch;
             after = scanned.last().map(|r| r.0);
-            rows.extend(scanned.into_iter().filter(|r| {
-                os_family.as_deref().is_none_or(|f| {
-                    r.6.as_deref()
-                        .and_then(|b| Inventory::decode(b).ok())
-                        .and_then(|i| i.os)
-                        .is_some_and(|o| o.family.eq_ignore_ascii_case(f))
+            let mut scanned: Vec<EndpointRow> = scanned
+                .into_iter()
+                .filter(|r| {
+                    os_family.as_deref().is_none_or(|f| {
+                        r.6.as_deref()
+                            .and_then(|b| Inventory::decode(b).ok())
+                            .and_then(|i| i.os)
+                            .is_some_and(|o| o.family.eq_ignore_ascii_case(f))
+                    })
                 })
-            }));
+                .collect();
+            if let Some(state) = compliance {
+                let ids: Vec<Uuid> = scanned
+                    .iter()
+                    .filter(|r| tracked(&self.endpoint((*r).clone())))
+                    .map(|r| r.0)
+                    .collect();
+                let computed = compliance::load(&self.pool, &ids, Utc::now())
+                    .await
+                    .map_err(internal)?;
+                scanned.retain(|r| computed.get(&r.0).is_some_and(|c| c.state == state as i32));
+            }
+            rows.extend(scanned);
             if done || rows.len() as i64 >= page.fetch() {
                 break;
             }
@@ -2626,6 +2649,16 @@ const ENDPOINT_SELECT: &str =
         EXISTS (SELECT 1 FROM alerts a WHERE a.endpoint_id = e.id AND a.resolved_at IS NULL),
         e.boot_time, e.reboot_required, e.reboot_required_since, e.agent_version, e.agent_target
      FROM endpoints e";
+/// Whether the Endpoint has a Compliance: not Revoked and not macOS.
+fn tracked(e: &Endpoint) -> bool {
+    !e.revoked
+        && e.inventory
+            .as_ref()
+            .and_then(|i| i.os.as_ref())
+            .map(|o| o.family.as_str())
+            != Some("macos")
+}
+
 type EndpointRow = (
     Uuid,
     Uuid,
@@ -2995,14 +3028,6 @@ impl OperatorApi {
                 e.tags.push(tag);
             }
         }
-        let tracked = |e: &Endpoint| {
-            !e.revoked
-                && e.inventory
-                    .as_ref()
-                    .and_then(|i| i.os.as_ref())
-                    .map(|o| o.family.as_str())
-                    != Some("macos")
-        };
         let ids: Vec<Uuid> = endpoints
             .iter()
             .filter(|e| tracked(e))
@@ -7512,6 +7537,137 @@ mod tests {
             .into_iter()
             .map(|e| (e.hostname, e.compliance.map(|c| c.state)))
             .collect()
+    }
+
+    #[sqlx::test]
+    async fn list_endpoints_filters_by_compliance_state(pool: PgPool) {
+        let (mut client, pool, _sessions) = start_with_sessions(pool).await;
+        let token = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let names: Vec<String> = (0..11).map(|i| format!("h{i:02}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let eps = env_and_endpoints(&pool, &names).await;
+        // Behind: 0, 2, 4, 6, 8, 9 (revoked), 10 (macOS). Compliant: 1, 3, 5. Unknown: 7.
+        for (i, ep) in eps.iter().enumerate() {
+            set_os_family(&pool, *ep, if i == 10 { "macos" } else { "linux" }).await;
+            let behind = i % 2 == 0 || i >= 9;
+            if i != 7 {
+                sqlx::query(
+                    "UPDATE endpoints SET update_metadata_refreshed_at = now(),
+                         behind_since = CASE WHEN $2 THEN now() - interval '15 days' END
+                     WHERE id = $1",
+                )
+                .bind(ep)
+                .bind(behind)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+            if behind {
+                sqlx::query(
+                    "INSERT INTO pending_updates (endpoint_id, install_key, title, security, new_version)
+                     VALUES ($1, 'curl', 'curl', true, '2')",
+                )
+                .bind(ep)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+            if i < 3 {
+                sqlx::query("INSERT INTO endpoint_tags (endpoint_id, tag) VALUES ($1, 'db')")
+                    .bind(ep)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+        }
+        sqlx::query("UPDATE endpoints SET revoked_at = now() WHERE id = $1")
+            .bind(eps[9])
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let list = |req: ListEndpointsRequest| {
+            let mut client = client.clone();
+            let token = token.clone();
+            async move {
+                let mut all = Vec::new();
+                let mut req = req;
+                loop {
+                    let r = client
+                        .list_endpoints(authed(req.clone(), &token))
+                        .await?
+                        .into_inner();
+                    if !r.next_page_token.is_empty() {
+                        assert_eq!(r.endpoints.len() as u32, req.page_size);
+                    }
+                    all.extend(r.endpoints);
+                    if r.next_page_token.is_empty() {
+                        return Ok::<_, Status>(all);
+                    }
+                    req.page_token = r.next_page_token;
+                }
+            }
+        };
+        let unfiltered = list(ListEndpointsRequest::default()).await.unwrap();
+        let by_state = |state: ComplianceState| -> Vec<Endpoint> {
+            unfiltered
+                .iter()
+                .filter(|e| e.compliance.as_ref().map(|c| c.state) == Some(state as i32))
+                .cloned()
+                .collect()
+        };
+        for (state, count) in [
+            (ComplianceState::Compliant, 3),
+            (ComplianceState::Behind, 5),
+            (ComplianceState::Unknown, 1),
+        ] {
+            let want = by_state(state);
+            assert_eq!(want.len(), count);
+            // Whole-message equality covers the Compliance state and reasons.
+            let got = list(ListEndpointsRequest {
+                compliance_state: Some(state as i32),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            assert_eq!(got, want);
+            // Walking pages of 2 gives the same set, in order.
+            let paged = list(ListEndpointsRequest {
+                page_size: 2,
+                compliance_state: Some(state as i32),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            assert_eq!(paged, want);
+        }
+
+        // Combined with a Tag: only the intersection.
+        let got = list(ListEndpointsRequest {
+            tag: Some("db".into()),
+            compliance_state: Some(ComplianceState::Behind as i32),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let hosts: Vec<_> = got.iter().map(|e| e.hostname.as_str()).collect();
+        assert_eq!(hosts, ["h00", "h02"]);
+
+        // UNSPECIFIED is no filter; an unknown number is rejected.
+        let got = list(ListEndpointsRequest {
+            compliance_state: Some(ComplianceState::Unspecified as i32),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(got, unfiltered);
+        let err = list(ListEndpointsRequest {
+            compliance_state: Some(99),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
     }
 
     #[sqlx::test]
