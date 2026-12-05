@@ -11,12 +11,14 @@ use rustyrmm_proto::common::v1::{
 };
 use rustyrmm_proto::operator::v1::operator_service_server::OperatorService;
 use rustyrmm_proto::operator::v1::*;
+use serde_json::json;
 use sqlx::PgPool;
 use tonic::metadata::MetadataValue;
 use tonic::{Request, Response, Status};
 use uuid::Uuid;
 
 use crate::agent_updates;
+use crate::audit;
 use crate::auth::{self, authenticate, internal, Operator};
 use crate::commands::{self, DispatchError, NewCommand};
 use crate::compliance;
@@ -431,9 +433,30 @@ impl OperatorService for OperatorApi {
         if !exists {
             return Err(Status::not_found("no such Environment"));
         }
-        let (id, secret) = pairing::create_token(&self.pool, environment_id, ttl)
+        let mut tx = self.pool.begin().await.map_err(internal)?;
+        let (id, secret) = pairing::create_token(&mut *tx, environment_id, ttl)
             .await
             .map_err(internal)?;
+        let expires_at: DateTime<Utc> =
+            sqlx::query_scalar("SELECT expires_at FROM pairing_tokens WHERE id = $1")
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(internal)?;
+        audit::record(
+            &mut *tx,
+            audit::Entry {
+                actor: &operator.username,
+                action: audit::CREATE_PAIRING_TOKEN,
+                environment_id: Some(environment_id),
+                target_id: Some(id),
+                target_name: "",
+                detail: json!({ "expires_at": expires_at.to_rfc3339() }),
+            },
+        )
+        .await
+        .map_err(internal)?;
+        tx.commit().await.map_err(internal)?;
         let token = self.pairing_token(id).await?;
         Ok(Response::new(CreatePairingTokenResponse {
             pairing_token: Some(token),
@@ -487,17 +510,30 @@ impl OperatorService for OperatorApi {
                 environment_id.ok_or_else(|| Status::not_found("no such Pairing Token"))?;
             self.require_environment(&operator, environment_id).await?;
         }
-        let found = sqlx::query(
-            "UPDATE pairing_tokens SET revoked_at = coalesce(revoked_at, now()) WHERE id = $1",
+        let mut tx = self.pool.begin().await.map_err(internal)?;
+        let environment_id: Uuid = sqlx::query_scalar(
+            "UPDATE pairing_tokens SET revoked_at = coalesce(revoked_at, now()) WHERE id = $1
+             RETURNING environment_id",
         )
         .bind(id)
-        .execute(&self.pool)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(internal)?
-        .rows_affected();
-        if found == 0 {
-            return Err(Status::not_found("no such Pairing Token"));
-        }
+        .ok_or_else(|| Status::not_found("no such Pairing Token"))?;
+        audit::record(
+            &mut *tx,
+            audit::Entry {
+                actor: &operator.username,
+                action: audit::REVOKE_PAIRING_TOKEN,
+                environment_id: Some(environment_id),
+                target_id: Some(id),
+                target_name: "",
+                detail: json!({}),
+            },
+        )
+        .await
+        .map_err(internal)?;
+        tx.commit().await.map_err(internal)?;
         Ok(Response::new(RevokePairingTokenResponse {}))
     }
 
@@ -571,17 +607,30 @@ impl OperatorService for OperatorApi {
         let operator = authenticate(&self.pool, &req).await?;
         let id = parse_id(&req.into_inner().id, "id")?;
         self.require_endpoint(&operator, id).await?;
-        let found = sqlx::query(
-            "UPDATE endpoints SET revoked_at = coalesce(revoked_at, now()) WHERE id = $1",
+        let mut tx = self.pool.begin().await.map_err(internal)?;
+        let (environment_id, hostname): (Uuid, String) = sqlx::query_as(
+            "UPDATE endpoints SET revoked_at = coalesce(revoked_at, now()) WHERE id = $1
+             RETURNING environment_id, hostname",
         )
         .bind(id)
-        .execute(&self.pool)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(internal)?
-        .rows_affected();
-        if found == 0 {
-            return Err(no_endpoint());
-        }
+        .ok_or_else(no_endpoint)?;
+        audit::record(
+            &mut *tx,
+            audit::Entry {
+                actor: &operator.username,
+                action: audit::REVOKE_ENDPOINT,
+                environment_id: Some(environment_id),
+                target_id: Some(id),
+                target_name: &hostname,
+                detail: json!({}),
+            },
+        )
+        .await
+        .map_err(internal)?;
+        tx.commit().await.map_err(internal)?;
         self.sessions.disconnect(id); // Marked Revoked first, so it can't reconnect.
         Ok(Response::new(RevokeEndpointResponse {}))
     }
@@ -847,15 +896,29 @@ impl OperatorService for OperatorApi {
         let id = parse_id(&req.into_inner().id, "id")?;
         self.require_endpoint(&operator, id).await?;
         // Samples, Inventory and certificates cascade; Commands are kept (no foreign key).
-        let found = sqlx::query("DELETE FROM endpoints WHERE id = $1")
-            .bind(id)
-            .execute(&self.pool)
-            .await
-            .map_err(internal)?
-            .rows_affected();
-        if found == 0 {
-            return Err(no_endpoint());
-        }
+        let mut tx = self.pool.begin().await.map_err(internal)?;
+        let (environment_id, hostname): (Uuid, String) = sqlx::query_as(
+            "DELETE FROM endpoints WHERE id = $1 RETURNING environment_id, hostname",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(internal)?
+        .ok_or_else(no_endpoint)?;
+        audit::record(
+            &mut *tx,
+            audit::Entry {
+                actor: &operator.username,
+                action: audit::DELETE_ENDPOINT,
+                environment_id: Some(environment_id),
+                target_id: Some(id),
+                target_name: &hostname,
+                detail: json!({}),
+            },
+        )
+        .await
+        .map_err(internal)?;
+        tx.commit().await.map_err(internal)?;
         self.sessions.disconnect(id); // Its certificate is no longer on record.
         Ok(Response::new(DeleteEndpointResponse {}))
     }
@@ -1268,6 +1331,68 @@ impl OperatorService for OperatorApi {
         }))
     }
 
+    async fn list_audit_log(
+        &self,
+        req: Request<ListAuditLogRequest>,
+    ) -> Result<Response<ListAuditLogResponse>, Status> {
+        let operator = authenticate(&self.pool, &req).await?;
+        let req = req.into_inner();
+        let environment_id = req
+            .environment_id
+            .as_deref()
+            .map(|id| parse_id(id, "environment_id"))
+            .transpose()?;
+        if let Some(id) = environment_id {
+            self.require_environment(&operator, id).await?;
+        }
+        let page = Page::new(req.page_size, &req.page_token)?;
+        // Newest first: page backwards through the time-ordered ids. Entries of no
+        // Environment, or of a deleted one, are for Admins only.
+        type Row = (
+            Uuid,
+            DateTime<Utc>,
+            String,
+            String,
+            Option<Uuid>,
+            Option<Uuid>,
+            String,
+            serde_json::Value,
+        );
+        let rows: Vec<Row> = sqlx::query_as(
+            "SELECT id, at, actor, action, environment_id, target_id, target_name, detail
+             FROM audit_log
+             WHERE ($1::uuid IS NULL OR environment_id = $1) AND ($2::uuid IS NULL OR id < $2)
+               AND ($4 OR environment_id IN
+                    (SELECT environment_id FROM environment_members WHERE operator_id = $5))
+             ORDER BY id DESC LIMIT $3",
+        )
+        .bind(environment_id)
+        .bind(page.after)
+        .bind(page.fetch())
+        .bind(operator.is_admin)
+        .bind(operator.id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(internal)?;
+        let (rows, next_page_token) = page.split(rows, |r| r.0);
+        Ok(Response::new(ListAuditLogResponse {
+            entries: rows
+                .into_iter()
+                .map(|r| AuditEntry {
+                    id: r.0.to_string(),
+                    at: Some(ts(r.1)),
+                    actor: r.2,
+                    action: r.3,
+                    environment_id: r.4.map(|id| id.to_string()),
+                    target_id: r.5.map(|id| id.to_string()),
+                    target_name: r.6,
+                    detail: r.7.to_string(),
+                })
+                .collect(),
+            next_page_token,
+        }))
+    }
+
     async fn list_agent_releases(
         &self,
         req: Request<ListAgentReleasesRequest>,
@@ -1386,6 +1511,7 @@ impl OperatorService for OperatorApi {
         let (pattern, note) = holds::validate(os, &r.r#match, &r.note, expires_at, now)
             .map_err(Status::invalid_argument)?;
         let id = Uuid::now_v7();
+        let mut tx = self.pool.begin().await.map_err(internal)?;
         sqlx::query(
             "INSERT INTO holds (id, environment_id, endpoint_id, os, match_pattern, note, expires_at, created_by)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
@@ -1394,13 +1520,30 @@ impl OperatorService for OperatorApi {
         .bind(environment_id)
         .bind(endpoint_id)
         .bind(os as i32 as i16)
-        .bind(pattern)
+        .bind(&pattern)
         .bind(note)
         .bind(expires_at)
         .bind(&operator.username)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(internal)?;
+        audit::record(
+            &mut *tx,
+            audit::Entry {
+                actor: &operator.username,
+                action: audit::CREATE_HOLD,
+                environment_id: Some(environment_id),
+                target_id: Some(id),
+                target_name: &pattern,
+                detail: match endpoint_id {
+                    Some(ep) => json!({ "endpoint_id": ep.to_string() }),
+                    None => json!({}),
+                },
+            },
+        )
+        .await
+        .map_err(internal)?;
+        tx.commit().await.map_err(internal)?;
         Ok(Response::new(self.hold(&operator, id).await?))
     }
 
@@ -1423,12 +1566,27 @@ impl OperatorService for OperatorApi {
     async fn remove_hold(&self, req: Request<RemoveHoldRequest>) -> Result<Response<Hold>, Status> {
         let operator = authenticate(&self.pool, &req).await?;
         let id = parse_id(&req.into_inner().id, "id")?;
-        self.hold(&operator, id).await?;
+        let hold = self.hold(&operator, id).await?;
+        let mut tx = self.pool.begin().await.map_err(internal)?;
         sqlx::query("UPDATE holds SET ended_at = now() WHERE id = $1 AND ended_at IS NULL")
             .bind(id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(internal)?;
+        audit::record(
+            &mut *tx,
+            audit::Entry {
+                actor: &operator.username,
+                action: audit::REMOVE_HOLD,
+                environment_id: Some(parse_id(&hold.environment_id, "environment_id")?),
+                target_id: Some(id),
+                target_name: &hold.r#match,
+                detail: json!({}),
+            },
+        )
+        .await
+        .map_err(internal)?;
+        tx.commit().await.map_err(internal)?;
         Ok(Response::new(self.hold(&operator, id).await?))
     }
 
@@ -6523,5 +6681,340 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::NotFound);
+    }
+
+    async fn audit_rows(
+        pool: &PgPool,
+    ) -> Vec<(String, String, Option<Uuid>, String, serde_json::Value)> {
+        sqlx::query_as(
+            "SELECT actor, action, environment_id, target_name, detail FROM audit_log ORDER BY id",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    fn audit_page(
+        env: Option<Uuid>,
+        page_size: u32,
+        page_token: &str,
+        token: &str,
+    ) -> Request<ListAuditLogRequest> {
+        authed(
+            ListAuditLogRequest {
+                environment_id: env.map(|e| e.to_string()),
+                page_size,
+                page_token: page_token.into(),
+            },
+            token,
+        )
+    }
+
+    #[sqlx::test]
+    async fn audit_entries_follow_each_successful_action_and_never_a_failed_one(pool: PgPool) {
+        let (mut client, pool, sessions) = start_with_sessions(pool).await;
+        let token = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let eps = env_and_endpoints(&pool, &["a", "b"]).await;
+        let (a, b) = (eps[0], eps[1]);
+        let env: Uuid = sqlx::query_scalar("SELECT environment_id FROM endpoints WHERE id = $1")
+            .bind(a)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let run = |ep: Uuid| {
+            authed(
+                RunCommandRequest {
+                    endpoint_id: ep.to_string(),
+                    interpreter: Interpreter::Sh as i32,
+                    script: "echo \u{e9}".repeat(300),
+                    timeout_seconds: 0,
+                },
+                &token,
+            )
+        };
+        let pairing = |ttl: i64| {
+            authed(
+                CreatePairingTokenRequest {
+                    environment_id: env.to_string(),
+                    ttl: Some(prost_types::Duration {
+                        seconds: ttl,
+                        nanos: 0,
+                    }),
+                },
+                &token,
+            )
+        };
+        let unknown = Uuid::now_v7().to_string();
+
+        // Failures: Offline Endpoint, bad ttl, unknown Endpoint, Hold, Pairing Token.
+        assert_eq!(
+            code(client.run_command(run(a)).await),
+            tonic::Code::Unavailable
+        );
+        assert!(client.create_pairing_token(pairing(-1)).await.is_err());
+        assert!(client
+            .revoke_endpoint(authed(
+                RevokeEndpointRequest {
+                    id: unknown.clone()
+                },
+                &token
+            ))
+            .await
+            .is_err());
+        assert!(client
+            .delete_endpoint(authed(
+                DeleteEndpointRequest {
+                    id: unknown.clone()
+                },
+                &token
+            ))
+            .await
+            .is_err());
+        assert!(add_hold(
+            &mut client,
+            &token,
+            Some(env),
+            None,
+            HoldOs::Apt,
+            " ",
+            "n",
+            None
+        )
+        .await
+        .is_err());
+        assert!(client
+            .remove_hold(authed(
+                RemoveHoldRequest {
+                    id: unknown.clone()
+                },
+                &token
+            ))
+            .await
+            .is_err());
+        assert!(client
+            .revoke_pairing_token(authed(
+                RevokePairingTokenRequest {
+                    id: unknown.clone()
+                },
+                &token
+            ))
+            .await
+            .is_err());
+        assert!(audit_rows(&pool).await.is_empty());
+
+        // Successes: one entry each.
+        let (_rx, _reg) = online(&sessions, a);
+        let command_id = client
+            .run_command(run(a))
+            .await
+            .unwrap()
+            .into_inner()
+            .command_id;
+        let hold = add_hold(
+            &mut client,
+            &token,
+            None,
+            Some(a),
+            HoldOs::Apt,
+            "curl",
+            "n",
+            None,
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        let created = client
+            .create_pairing_token(pairing(3600))
+            .await
+            .unwrap()
+            .into_inner();
+        let token_id = created.pairing_token.unwrap().id;
+        for _ in 0..2 {
+            // Revoking again is a no-op that still succeeds, so it still counts.
+            client
+                .remove_hold(authed(
+                    RemoveHoldRequest {
+                        id: hold.id.clone(),
+                    },
+                    &token,
+                ))
+                .await
+                .unwrap();
+        }
+        client
+            .revoke_pairing_token(authed(
+                RevokePairingTokenRequest {
+                    id: token_id.clone(),
+                },
+                &token,
+            ))
+            .await
+            .unwrap();
+        client
+            .revoke_endpoint(authed(RevokeEndpointRequest { id: a.to_string() }, &token))
+            .await
+            .unwrap();
+        client
+            .delete_endpoint(authed(DeleteEndpointRequest { id: b.to_string() }, &token))
+            .await
+            .unwrap();
+
+        let rows = audit_rows(&pool).await;
+        let actions: Vec<&str> = rows.iter().map(|r| r.1.as_str()).collect();
+        assert_eq!(
+            actions,
+            [
+                "run_command",
+                "create_hold",
+                "create_pairing_token",
+                "remove_hold",
+                "remove_hold",
+                "revoke_pairing_token",
+                "revoke_endpoint",
+                "delete_endpoint"
+            ]
+        );
+        assert!(rows.iter().all(|r| r.0 == "admin" && r.2 == Some(env)));
+        assert_eq!(rows[0].3, "a");
+        assert_eq!(rows[0].4["command_id"], command_id);
+        assert_eq!(rows[0].4["script"].as_str().unwrap().chars().count(), 1024);
+        assert_eq!(rows[1].3, "curl");
+        assert_eq!(rows[1].4["endpoint_id"], a.to_string());
+        assert_eq!(rows[2].3, "");
+        assert!(rows[2].4["expires_at"].is_string());
+        assert!(!rows[2].4.to_string().contains(&created.secret));
+        assert!(rows[2].4.get("secret").is_none());
+        assert_eq!(rows[7].3, "b");
+
+        // A failed Command send leaves neither Command nor entry.
+        let before = audit_rows(&pool).await.len();
+        drop(_rx);
+        assert!(client.run_command(run(a)).await.is_err());
+        assert_eq!(audit_rows(&pool).await.len(), before);
+    }
+
+    #[sqlx::test]
+    async fn audit_log_is_newest_first_paged_and_access_controlled(pool: PgPool) {
+        let (mut client, pool) = start(pool).await;
+        let admin = login(&mut client, "admin", PASSWORD).await.unwrap();
+        for u in ["bob", "carol"] {
+            add_user(&mut client, &admin, u).await;
+        }
+        let bob = login(&mut client, "bob", PASSWORD).await.unwrap();
+        let carol = login(&mut client, "carol", PASSWORD).await.unwrap();
+        let ep = env_and_endpoints(&pool, &["a"]).await[0];
+        let env_a: Uuid = sqlx::query_scalar("SELECT environment_id FROM endpoints WHERE id = $1")
+            .bind(ep)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let env_b = Uuid::now_v7();
+        sqlx::query("INSERT INTO environments (id, name) VALUES ($1, 'other')")
+            .bind(env_b)
+            .execute(&pool)
+            .await
+            .unwrap();
+        client
+            .add_environment_member(authed(
+                EnvironmentMemberRequest {
+                    environment_id: env_a.to_string(),
+                    username: "bob".into(),
+                },
+                &admin,
+            ))
+            .await
+            .unwrap();
+        let entry = |env: Option<Uuid>, name: &'static str| {
+            let pool = pool.clone();
+            async move {
+                crate::audit::record(
+                    &pool,
+                    crate::audit::Entry {
+                        actor: "x",
+                        action: crate::audit::CREATE_HOLD,
+                        environment_id: env,
+                        target_id: None,
+                        target_name: name,
+                        detail: serde_json::json!({}),
+                    },
+                )
+                .await
+                .unwrap();
+            }
+        };
+        for (env, name) in [
+            (Some(env_a), "1"),
+            (Some(env_b), "2"),
+            (None, "3"),
+            (Some(env_a), "4"),
+        ] {
+            entry(env, name).await;
+        }
+        let names = |r: Response<ListAuditLogResponse>| -> Vec<String> {
+            r.into_inner()
+                .entries
+                .into_iter()
+                .map(|e| e.target_name)
+                .collect()
+        };
+
+        // Admins see everything, newest first, in pages.
+        let first = client
+            .list_audit_log(audit_page(None, 3, "", &admin))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            first
+                .entries
+                .iter()
+                .map(|e| e.target_name.as_str())
+                .collect::<Vec<_>>(),
+            ["4", "3", "2"]
+        );
+        assert!(!first.next_page_token.is_empty());
+        let second = client
+            .list_audit_log(audit_page(None, 3, &first.next_page_token, &admin))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(second.entries.len(), 1);
+        assert!(second.next_page_token.is_empty());
+        assert_eq!(
+            names(
+                client
+                    .list_audit_log(audit_page(Some(env_a), 0, "", &admin))
+                    .await
+                    .unwrap()
+            ),
+            ["4", "1"]
+        );
+
+        // A member sees only their Environment's entries, never the unscoped ones.
+        assert_eq!(
+            names(
+                client
+                    .list_audit_log(audit_page(None, 0, "", &bob))
+                    .await
+                    .unwrap()
+            ),
+            ["4", "1"]
+        );
+        assert_eq!(
+            code(
+                client
+                    .list_audit_log(audit_page(Some(env_b), 0, "", &bob))
+                    .await
+            ),
+            tonic::Code::PermissionDenied
+        );
+        // A non-member sees nothing.
+        assert!(names(
+            client
+                .list_audit_log(audit_page(None, 0, "", &carol))
+                .await
+                .unwrap()
+        )
+        .is_empty());
     }
 }
