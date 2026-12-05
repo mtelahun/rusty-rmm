@@ -322,6 +322,7 @@ function AlertSettings({ environment, saved, failed }: { environment: Environmen
     disk: environment.diskThresholdPercent.toString(),
   });
   const [badPercent, setBadPercent] = useState(false);
+  const [services, setServices] = useState(environment.watchedServices.join("\n"));
   const [recipients, setRecipients] = useState(
     environment.alertRecipients.map(({ username, dashboard, email }) => ({ username, dashboard, email })),
   );
@@ -366,6 +367,7 @@ function AlertSettings({ environment, saved, failed }: { environment: Environmen
         cpuThresholdPercent,
         memoryThresholdPercent,
         diskThresholdPercent,
+        watchedServices: { names: services.split(/[\s,]+/).filter(Boolean) },
         alertRecipients: recipients,
       })
       .then(saved)
@@ -409,6 +411,16 @@ function AlertSettings({ environment, saved, failed }: { environment: Environmen
             </label>
           ))}
         </fieldset>
+        <label>
+          Watched services (systemd units on Linux, separated by commas or new lines)
+          <textarea
+            rows={3}
+            value={services}
+            onInput={(e) => {
+              setServices(e.currentTarget.value);
+            }}
+          />
+        </label>
         {badPercent && (
           <p class="error" role="alert">
             {PERCENT_ERROR}
