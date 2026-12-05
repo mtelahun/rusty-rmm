@@ -1,7 +1,7 @@
 //! Tables for people, the same rows as JSON for scripts (`--json`).
 use rustyrmm_proto::operator::v1::{
-    Alert, InstalledSoftwareMatch, ListInstalledSoftwareResponse, ListPendingUpdatesResponse,
-    Notification,
+    Alert, Environment, InstalledSoftwareMatch, ListInstalledSoftwareResponse,
+    ListPendingUpdatesResponse, Notification,
 };
 use serde_json::{Map, Value};
 
@@ -72,6 +72,17 @@ pub fn details(fields: &[(&'static str, String)], json: bool) -> String {
         .map(|(k, v)| format!("{k:<width$}  {v}"))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// An Environment's watched services as details.
+pub fn watched_services_details(e: &Environment, json: bool) -> String {
+    details(
+        &[
+            ("name", e.name.clone()),
+            ("watched services", e.watched_services.join(", ")),
+        ],
+        json,
+    )
 }
 
 fn object(keys: &[&str], values: &[String]) -> Value {
@@ -457,6 +468,21 @@ mod tests {
 
     fn ts(seconds: i64) -> Option<prost_types::Timestamp> {
         Some(prost_types::Timestamp { seconds, nanos: 0 })
+    }
+
+    #[test]
+    fn the_environment_output_shows_the_watch_list() {
+        let e = Environment {
+            name: "Home".into(),
+            watched_services: vec!["nginx".into(), "sshd.service".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            watched_services_details(&e, false),
+            "name              Home\nwatched services  nginx, sshd.service"
+        );
+        let j: Value = serde_json::from_str(&watched_services_details(&e, true)).unwrap();
+        assert_eq!(j["watched_services"], "nginx, sshd.service");
     }
 
     #[test]

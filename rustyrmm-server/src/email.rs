@@ -96,16 +96,16 @@ pub struct Change {
     /// What changed.
     pub kind: NotificationKind,
     /// When the Endpoint was last seen; when the Update Install finished, for the reboot kinds;
-    /// when the Alert opened or resolved, for the resource kinds.
+    /// when the Alert opened or resolved, for the resource and service kinds.
     pub last_seen_at: DateTime<Utc>,
     /// Some for "back online".
     pub offline_seconds: Option<i64>,
-    /// What was measured, for the resource kinds.
+    /// What was measured, for the resource kinds; the service and its state, for the service kinds.
     pub detail: Option<String>,
 }
 
 /// Every kind in digest order, with its title (capitalised in the body).
-pub(crate) const KINDS: [(NotificationKind, &str); 13] = [
+pub(crate) const KINDS: [(NotificationKind, &str); 15] = [
     (NotificationKind::WentOffline, "went offline"),
     (NotificationKind::BackOnline, "back online"),
     (NotificationKind::WentBehind, "went behind"),
@@ -128,6 +128,8 @@ pub(crate) const KINDS: [(NotificationKind, &str); 13] = [
     ),
     (NotificationKind::DiskAlmostFull, "disk almost full"),
     (NotificationKind::DiskBackToNormal, "disk back to normal"),
+    (NotificationKind::ServiceDown, "service down"),
+    (NotificationKind::ServiceBackUp, "service back up"),
 ];
 
 /// Replaces control characters (CR and LF included) so a name cannot add lines or headers.

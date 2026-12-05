@@ -13,6 +13,7 @@ use uuid::Uuid;
 
 use crate::email;
 use crate::resource_alerts;
+use crate::service_alerts;
 use crate::sessions::Sessions;
 use crate::update_policy_runs;
 use crate::webhooks;
@@ -87,6 +88,10 @@ pub async fn run(
         report(
             "resource alerts",
             resource_alerts::check_resource_alerts(&pool, Utc::now(), links).await,
+        );
+        report(
+            "service alerts",
+            service_alerts::check_service_alerts(&pool, Utc::now(), links).await,
         );
         if n % 5 == 0 {
             report("sample rollup", rollup_samples(&pool).await);
