@@ -25,7 +25,8 @@ use crate::update_install::{self, Installer};
 
 /// Sent in Hello; the Server refuses Agents below its minimum.
 /// 3: says its target in Hello and can update itself.
-pub const PROTOCOL_VERSION: u32 = 3;
+/// 4: reports the Environment's watched services in Samples.
+pub const PROTOCOL_VERSION: u32 = 4;
 /// Renew the certificate when it expires within this window.
 pub const RENEW_WITHIN: Duration = Duration::from_secs(30 * 86_400);
 const RENEW_CHECK_EVERY: Duration = Duration::from_secs(86_400);
@@ -126,6 +127,7 @@ pub async fn session_once(
     let _samples = AbortOnDrop(tokio::spawn(telemetry::send_samples(
         tx.clone(),
         interval_or(ack.sample_interval, 30),
+        ack.watched_services,
     )));
     let _inventory = AbortOnDrop(tokio::spawn(telemetry::send_inventory(
         tx.clone(),

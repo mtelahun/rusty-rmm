@@ -110,6 +110,20 @@ message Sample {
   uint64 memory_total_bytes = 4;
   repeated DiskSample disks = 5;
   repeated InterfaceSample interfaces = 6;
+  // The state of each watched service the Agent could ask about.
+  repeated ServiceState services = 7;
+}
+
+enum ServiceStatus {
+  SERVICE_STATUS_UNSPECIFIED = 0;
+  SERVICE_STATUS_RUNNING = 1;
+  SERVICE_STATUS_STOPPED = 2;
+  SERVICE_STATUS_NOT_FOUND = 3;
+}
+
+message ServiceState {
+  string name = 1;
+  ServiceStatus status = 2;
 }
 
 message DiskSample {

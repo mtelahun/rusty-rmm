@@ -14,7 +14,8 @@ use tonic::Status;
 
 use output::{
     alert_details, bytes, details, parse_duration, parse_until, render_alerts,
-    render_notifications, render_software, render_updates, safe, time, Table,
+    render_notifications, render_software, render_updates, safe, time, watched_services_details,
+    Table,
 };
 use session::{connect, server_url, Api, Saved};
 
@@ -197,6 +198,7 @@ enum AlertKindArg {
     HighCpu,
     HighMemory,
     DiskAlmostFull,
+    ServiceDown,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -215,6 +217,7 @@ impl From<AlertKindArg> for AlertKind {
             AlertKindArg::HighCpu => AlertKind::HighCpu,
             AlertKindArg::HighMemory => AlertKind::HighMemory,
             AlertKindArg::DiskAlmostFull => AlertKind::DiskAlmostFull,
+            AlertKindArg::ServiceDown => AlertKind::ServiceDown,
         }
     }
 }
@@ -283,6 +286,18 @@ enum EnvCmd {
     Member {
         #[command(subcommand)]
         command: MemberCmd,
+    },
+    /// Show an Environment's watched services, or replace them (Admins only). Linux Agents
+    /// report each one; one that stays not running opens a service down Alert.
+    WatchServices {
+        /// Environment name or id.
+        environment: String,
+        /// A systemd unit to watch, e.g. nginx or nginx.service; repeat for more. Replaces the list.
+        #[arg(long = "watch-service")]
+        services: Vec<String>,
+        /// Watch nothing.
+        #[arg(long = "clear-watch-services", conflicts_with = "services")]
+        clear: bool,
     },
     /// The Environment's Update policy: when Updates may be installed.
     Policy {
@@ -728,9 +743,15 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             let mut api = Api::from_saved().await?;
             match command {
                 EnvCmd::List => {
-                    let mut t = Table::new(&["name", "owner", "id", "created"]);
+                    let mut t = Table::new(&["name", "owner", "watched services", "id", "created"]);
                     for e in environments(&mut api).await? {
-                        t.row(vec![e.name, e.owner, e.id, time(e.created_at.as_ref())]);
+                        t.row(vec![
+                            e.name,
+                            e.owner,
+                            e.watched_services.join(", "),
+                            e.id,
+                            time(e.created_at.as_ref()),
+                        ]);
                     }
                     println!("{}", t.render(json));
                 }
@@ -779,6 +800,34 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     });
                     api.client.delete_environment(req).await.map_err(status)?;
                     println!("Deleted Environment {environment}.");
+                }
+                EnvCmd::WatchServices {
+                    environment,
+                    services,
+                    clear,
+                } => {
+                    let mut e = environments(&mut api)
+                        .await?
+                        .into_iter()
+                        .find(|e| e.id == environment || e.name == environment)
+                        .ok_or_else(|| anyhow::anyhow!("no Environment named {environment:?}"))?;
+                    if clear || !services.is_empty() {
+                        // The request replaces the offline threshold and recipients too.
+                        let req = api.req(SetEnvironmentAlertSettingsRequest {
+                            environment_id: e.id.clone(),
+                            offline_threshold_minutes: e.offline_threshold_minutes,
+                            alert_recipients: e.alert_recipients.clone(),
+                            watched_services: Some(WatchedServices { names: services }),
+                            ..Default::default()
+                        });
+                        e = api
+                            .client
+                            .set_environment_alert_settings(req)
+                            .await
+                            .map_err(status)?
+                            .into_inner();
+                    }
+                    println!("{}", watched_services_details(&e, json));
                 }
                 EnvCmd::Policy { command } => match command {
                     PolicyCmd::Show { environment } => {
@@ -2421,6 +2470,32 @@ mod tests {
 
     fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
         Cli::try_parse_from(std::iter::once("rustyrmm").chain(args.iter().copied()))
+    }
+
+    #[test]
+    fn watch_service_flags_parse() {
+        assert!(parse(&["env", "watch-services", "Home"]).is_ok());
+        assert!(parse(&[
+            "env",
+            "watch-services",
+            "Home",
+            "--watch-service",
+            "nginx",
+            "--watch-service",
+            "sshd.service"
+        ])
+        .is_ok());
+        assert!(parse(&["env", "watch-services", "Home", "--clear-watch-services"]).is_ok());
+        assert!(parse(&[
+            "env",
+            "watch-services",
+            "Home",
+            "--clear-watch-services",
+            "--watch-service",
+            "nginx"
+        ])
+        .is_err());
+        assert!(parse(&["alert", "list", "--kind", "service-down"]).is_ok());
     }
 
     #[test]
