@@ -2715,7 +2715,6 @@ impl OperatorApi {
         .ok_or_else(|| Status::not_found("no such Hold"))
     }
 
-    /// Sets `compliance` on every tracked (not Revoked, not macOS) Endpoint, from stored data.
     /// One Endpoint with compliance and Tags filled, as the mutating Endpoint calls return it.
     async fn endpoint_response(&self, id: Uuid) -> Result<Response<Endpoint>, Status> {
         let row: EndpointRow = sqlx::query_as(&format!("{ENDPOINT_SELECT} WHERE e.id = $1"))
@@ -2730,7 +2729,7 @@ impl OperatorApi {
         Ok(Response::new(endpoint))
     }
 
-    /// Fills Tags (one query) and compliance.
+    /// Fills Tags (one query) and sets `compliance` on every tracked (not Revoked, not macOS) Endpoint, from stored data.
     async fn fill_compliance(&self, endpoints: &mut [Endpoint]) -> Result<(), Status> {
         let ids: Vec<Uuid> = endpoints.iter().filter_map(|e| e.id.parse().ok()).collect();
         let tags: Vec<(Uuid, String)> = sqlx::query_as(
