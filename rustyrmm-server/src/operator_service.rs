@@ -21,7 +21,10 @@ use crate::auth::{self, authenticate, internal, Operator};
 use crate::commands::{self, DispatchError, NewCommand};
 use crate::compliance;
 use crate::holds::{self, matching_hold};
-use crate::operators::{self, AddOperatorError, SetAdminError, SetEmailError};
+use crate::operators::{
+    self, AddOperatorError, ChangePasswordError, HashPasswordError, ResetPasswordError,
+    SetAdminError, SetEmailError,
+};
 use crate::pairing;
 use crate::sessions::{LiveError, Sessions};
 use crate::update_installs::{self, NewUpdateInstall, RequestError};
@@ -1509,6 +1512,54 @@ impl OperatorService for OperatorApi {
         Ok(Response::new(SetAdminResponse {}))
     }
 
+    async fn change_password(
+        &self,
+        req: Request<ChangePasswordRequest>,
+    ) -> Result<Response<ChangePasswordResponse>, Status> {
+        let operator = authenticate(&self.pool, &req).await?;
+        let ChangePasswordRequest {
+            current_password,
+            new_password,
+        } = req.into_inner();
+        operators::change_password(
+            &self.pool,
+            operator.id,
+            &current_password,
+            &new_password,
+            &operator.token_hash,
+        )
+        .await
+        .map_err(|e| match e {
+            ChangePasswordError::WrongPassword
+            | ChangePasswordError::New(HashPasswordError::TooShort) => {
+                Status::invalid_argument(e.to_string())
+            }
+            e => internal(e),
+        })?;
+        Ok(Response::new(ChangePasswordResponse {}))
+    }
+
+    async fn reset_password(
+        &self,
+        req: Request<ResetPasswordRequest>,
+    ) -> Result<Response<ResetPasswordResponse>, Status> {
+        require_admin(&authenticate(&self.pool, &req).await?)?;
+        let ResetPasswordRequest {
+            username,
+            new_password,
+        } = req.into_inner();
+        operators::reset_password(&self.pool, &username, &new_password)
+            .await
+            .map_err(|e| match e {
+                ResetPasswordError::NoSuchOperator(_) => Status::not_found(e.to_string()),
+                ResetPasswordError::New(HashPasswordError::TooShort) => {
+                    Status::invalid_argument(e.to_string())
+                }
+                e => internal(e),
+            })?;
+        Ok(Response::new(ResetPasswordResponse {}))
+    }
+
     async fn add_environment_member(
         &self,
         req: Request<EnvironmentMemberRequest>,
@@ -2600,6 +2651,8 @@ pub async fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use argon2::password_hash::{phc::PasswordHash, PasswordVerifier};
+    use argon2::Argon2;
     use rustyrmm_proto::operator::v1::operator_service_client::OperatorServiceClient;
     use tonic::transport::{Certificate, Channel, ClientTlsConfig};
 
@@ -4683,6 +4736,142 @@ mod tests {
                 .map(|o| (o.username.as_str(), o.is_admin))
                 .collect::<Vec<_>>(),
             [("admin", false), ("bob", true)]
+        );
+    }
+
+    #[sqlx::test]
+    async fn change_password_checks_current_and_keeps_calling_session(pool: PgPool) {
+        let (mut client, pool) = start(pool).await;
+        let t1 = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let t2 = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let change = |cur: &str, new: &str| ChangePasswordRequest {
+            current_password: cur.into(),
+            new_password: new.into(),
+        };
+        let stored = || async {
+            sqlx::query_scalar::<_, String>(
+                "SELECT password_hash FROM operators WHERE username = 'admin'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        };
+        let before = stored().await;
+
+        // Wrong current password, then a short new one: both refused, nothing changes.
+        for req in [
+            change("not the password", "a brand new password"),
+            change(PASSWORD, "short"),
+        ] {
+            assert_eq!(
+                code(client.change_password(authed(req, &t1)).await),
+                tonic::Code::InvalidArgument
+            );
+        }
+        assert_eq!(stored().await, before);
+        login(&mut client, "admin", PASSWORD).await.unwrap();
+        client
+            .who_am_i(authed(WhoAmIRequest {}, &t2))
+            .await
+            .unwrap();
+
+        client
+            .change_password(authed(change(PASSWORD, "a brand new password"), &t1))
+            .await
+            .unwrap();
+        let after = stored().await;
+        assert!(after.starts_with("$argon2id$"));
+        let parsed = PasswordHash::new(&after).unwrap();
+        assert!(Argon2::default()
+            .verify_password(b"a brand new password", &parsed)
+            .is_ok());
+        assert!(login(&mut client, "admin", PASSWORD).await.is_err());
+        login(&mut client, "admin", "a brand new password")
+            .await
+            .unwrap();
+        client
+            .who_am_i(authed(WhoAmIRequest {}, &t1))
+            .await
+            .unwrap();
+        assert_eq!(
+            code(client.who_am_i(authed(WhoAmIRequest {}, &t2)).await),
+            tonic::Code::Unauthenticated
+        );
+    }
+
+    #[sqlx::test]
+    async fn reset_password_is_admin_only_and_ends_sign_in_sessions(pool: PgPool) {
+        let (mut client, pool) = start(pool).await;
+        operators::add_operator(&pool, "bob", PASSWORD, "bob@example.com")
+            .await
+            .unwrap();
+        let admin = login(&mut client, "admin", PASSWORD).await.unwrap();
+        let bob1 = login(&mut client, "bob", PASSWORD).await.unwrap();
+        let bob2 = login(&mut client, "bob", PASSWORD).await.unwrap();
+        let reset = |name: &str, new: &str| ResetPasswordRequest {
+            username: name.into(),
+            new_password: new.into(),
+        };
+
+        for name in ["admin", "nobody"] {
+            assert_eq!(
+                code(
+                    client
+                        .reset_password(authed(reset(name, "a brand new password"), &bob1))
+                        .await
+                ),
+                tonic::Code::PermissionDenied
+            );
+        }
+        assert_eq!(
+            code(
+                client
+                    .reset_password(authed(reset("nobody", "a brand new password"), &admin))
+                    .await
+            ),
+            tonic::Code::NotFound
+        );
+        assert_eq!(
+            code(
+                client
+                    .reset_password(authed(reset("bob", "short"), &admin))
+                    .await
+            ),
+            tonic::Code::InvalidArgument
+        );
+        login(&mut client, "bob", PASSWORD).await.unwrap();
+        client
+            .who_am_i(authed(WhoAmIRequest {}, &bob1))
+            .await
+            .unwrap();
+
+        client
+            .reset_password(authed(reset("bob", "a brand new password"), &admin))
+            .await
+            .unwrap();
+        for t in [&bob1, &bob2] {
+            assert_eq!(
+                code(client.who_am_i(authed(WhoAmIRequest {}, t)).await),
+                tonic::Code::Unauthenticated
+            );
+        }
+        assert!(login(&mut client, "bob", PASSWORD).await.is_err());
+        login(&mut client, "bob", "a brand new password")
+            .await
+            .unwrap();
+        client
+            .who_am_i(authed(WhoAmIRequest {}, &admin))
+            .await
+            .unwrap();
+
+        // An Admin resetting their own password ends the calling sign-in session too.
+        client
+            .reset_password(authed(reset("admin", "another new password"), &admin))
+            .await
+            .unwrap();
+        assert_eq!(
+            code(client.who_am_i(authed(WhoAmIRequest {}, &admin)).await),
+            tonic::Code::Unauthenticated
         );
     }
 
