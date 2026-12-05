@@ -120,4 +120,7 @@ message UpdateInstallRebootFailed {
 // The Server stored the UpdateInstallOutcome with this id; the Agent stops resending it.
 message UpdateInstallAck {
   string id = 1;
+  // The Agent must not reboot: a scheduled install's result arrived after its Update window
+  // closed. Old Agents ignore it and still reboot.
+  bool reboot_deferred = 2;
 }
