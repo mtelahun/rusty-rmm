@@ -9,6 +9,8 @@ use std::time::Duration;
 use rustyrmm_proto::common::v1::{PendingUpdate, PendingUpdates, UpdateStatus};
 use tokio::process::Command;
 
+use crate::system_tool::system_tool;
+
 /// Update checks can be slow (metadata refreshes); give up after this long.
 const TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -39,7 +41,10 @@ fn known(updates: Vec<PendingUpdate>, refreshed: Option<std::time::SystemTime>) 
 
 /// Runs a command and returns (exit code, stdout), or None if it can't run or times out.
 pub(crate) async fn output(program: &str, args: &[&str]) -> Option<(i32, String)> {
-    let run = Command::new(program).args(args).kill_on_drop(true).output();
+    let run = Command::new(system_tool(program))
+        .args(args)
+        .kill_on_drop(true)
+        .output();
     let out = tokio::time::timeout(TIMEOUT, run).await.ok()?.ok()?;
     Some((
         out.status.code().unwrap_or(-1),

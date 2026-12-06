@@ -246,11 +246,13 @@ fn restart() -> anyhow::Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
+
+        use crate::system_tool::system_tool;
         const DETACHED_PROCESS: u32 = 0x0000_0008;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         // The Service Control Manager leaves child processes running when the service stops,
         // so a detached PowerShell can stop this service and start it again.
-        std::process::Command::new("powershell.exe")
+        std::process::Command::new(system_tool("powershell"))
             .args([
                 "-NoProfile",
                 "-NonInteractive",
@@ -347,7 +349,8 @@ mod tests {
                 let stop = stop.clone();
                 std::thread::spawn(move || {
                     while !stop.load(Ordering::Relaxed) {
-                        let _ = std::process::Command::new("true").status();
+                        let _ = std::process::Command::new(crate::system_tool::system_tool("true"))
+                            .status();
                     }
                 })
             })

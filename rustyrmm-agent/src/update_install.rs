@@ -20,6 +20,7 @@ use rustyrmm_proto::common::v1::{
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, Notify};
 
+use crate::system_tool::system_tool;
 #[cfg(not(windows))]
 use crate::updates;
 
@@ -555,17 +556,15 @@ pub fn systemd_run_args(
         format!("--property=StandardOutput=file:{}", log.display()),
         "--setenv=DEBIAN_FRONTEND=noninteractive".into(),
     ];
-    let command: &[&str] = match manager {
-        Manager::Apt => &[
+    let (program, command): (&str, &[&str]) = match manager {
+        Manager::Apt => (
             "apt-get",
-            "-y",
-            "-o",
-            "Dpkg::Options::=--force-confold",
-            "install",
-        ],
-        Manager::Dnf => &["dnf", "-y", "upgrade"],
+            &["-y", "-o", "Dpkg::Options::=--force-confold", "install"],
+        ),
+        Manager::Dnf => ("dnf", &["-y", "upgrade"]),
         Manager::Windows => unreachable!("Windows installs run through a scheduled task"),
     };
+    args.push(system_tool(program).to_string_lossy().into_owned());
     args.extend(command.iter().map(|s| s.to_string()));
     args.extend(packages.iter().cloned());
     args
@@ -809,7 +808,7 @@ impl Host for System {
     }
 
     async fn reboot(&self) -> anyhow::Result<()> {
-        let out = tokio::process::Command::new("shutdown")
+        let out = tokio::process::Command::new(system_tool("shutdown"))
             .args(["-r", "+1"])
             .output()
             .await?;
@@ -1052,7 +1051,8 @@ mod tests {
             assert!(args.contains(&"--unit=rustyrmm-update-x".to_string()));
             assert!(args.contains(&"--collect".to_string()));
             let first_command = args.iter().find(|a| !a.starts_with("--")).unwrap();
-            assert_eq!(first_command, program);
+            assert_eq!(first_command, &system_tool(program).to_string_lossy());
+            assert!(Path::new(first_command).is_absolute(), "{first_command}");
             assert_eq!(args.last().unwrap(), "openssl");
             for banned in ["--pipe", "--wait", "-P"] {
                 assert!(!args.iter().any(|a| a == banned), "{banned} in {args:?}");
