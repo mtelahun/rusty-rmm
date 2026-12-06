@@ -117,6 +117,16 @@ service OperatorService {
   rpc GetCommand(GetCommandRequest) returns (CommandRecord);
   rpc ListCommands(ListCommandsRequest) returns (ListCommandsResponse);
 
+  // Scripts are global and readable by every Operator, so they must not hold secrets. Create,
+  // update and delete are Admin only (PERMISSION_DENIED). ALREADY_EXISTS for a taken name;
+  // NOT_FOUND for an unknown one. Deleting a Script leaves the Commands run from it alone.
+  rpc CreateScript(ScriptRequest) returns (Script);
+  // Replaces interpreter, body and timeout; the name never changes.
+  rpc UpdateScript(ScriptRequest) returns (Script);
+  rpc DeleteScript(GetScriptRequest) returns (DeleteScriptResponse);
+  rpc ListScripts(ListScriptsRequest) returns (ListScriptsResponse);
+  rpc GetScript(GetScriptRequest) returns (Script);
+
   // Linux (apt, dnf) and Windows only: FAILED_PRECONDITION for other Endpoints. An Offline or
   // busy Endpoint is not an error: the returned record is Skipped (Offline) or Rejected (busy).
   rpc InstallUpdates(InstallUpdatesRequest) returns (UpdateInstallRecord);
@@ -807,7 +817,11 @@ message RunCommandRequest {
   string endpoint_id = 1;
   rustyrmm.common.v1.Interpreter interpreter = 2;
   string script = 3;
+  // 0 uses the Script's timeout when script_name is set.
   uint32 timeout_seconds = 4;
+  // Alternative to interpreter and script: run the saved Script of that name. INVALID_ARGUMENT
+  // unless exactly one of the two is given; NOT_FOUND for an unknown name.
+  string script_name = 5;
 }
 
 message RunCommandResponse {
@@ -821,6 +835,8 @@ message RunCommandBatchRequest {
   rustyrmm.common.v1.Interpreter interpreter = 3;
   string script = 4;
   uint32 timeout_seconds = 5;
+  // As in RunCommandRequest.
+  string script_name = 6;
 }
 
 message BatchCommand {
@@ -864,6 +880,8 @@ message CommandRecord {
   optional rustyrmm.common.v1.CommandResult result = 10;
   // Empty unless the Command was started by RunCommandBatch.
   string batch_id = 11;
+  // Empty unless the Command ran a saved Script (which may have been deleted since).
+  string script_name = 12;
 }
 
 message GetCommandRequest {
@@ -1129,3 +1147,35 @@ message EnvironmentWebhookRequest {
 message RemoveEnvironmentWebhookResponse {}
 
 message TestEnvironmentWebhookResponse {}
+
+// --- Scripts ---
+
+message Script {
+  string name = 1;
+  rustyrmm.common.v1.Interpreter interpreter = 2;
+  string body = 3;
+  uint32 timeout_seconds = 4;
+  string created_by = 5;
+  google.protobuf.Timestamp created_at = 6;
+  google.protobuf.Timestamp updated_at = 7;
+}
+
+// For CreateScript and UpdateScript; timeout_seconds 0 means the 300 s default.
+message ScriptRequest {
+  string name = 1;
+  rustyrmm.common.v1.Interpreter interpreter = 2;
+  string body = 3;
+  uint32 timeout_seconds = 4;
+}
+
+message GetScriptRequest {
+  string name = 1;
+}
+
+message DeleteScriptResponse {}
+
+message ListScriptsRequest {}
+
+message ListScriptsResponse {
+  repeated Script scripts = 1;
+}

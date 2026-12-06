@@ -27,6 +27,8 @@ pub struct NewCommand {
     pub script: String,
     pub timeout_seconds: u32,
     pub batch_id: Option<Uuid>,
+    /// The saved Script this ran, if any.
+    pub script_name: Option<String>,
 }
 
 /// Records the Command and its audit entry, then sends it to the Endpoint's live Session.
@@ -43,8 +45,8 @@ pub async fn dispatch(
     let mut tx = pool.begin().await?;
     sqlx::query(
         "INSERT INTO commands (id, endpoint_id, endpoint_hostname, operator_username,
-                               interpreter, script, timeout_seconds, status, batch_id)
-         SELECT $1, id, hostname, $2, $3, $4, $5, $6, $8 FROM endpoints WHERE id = $7",
+                               interpreter, script, timeout_seconds, status, batch_id, script_name)
+         SELECT $1, id, hostname, $2, $3, $4, $5, $6, $8, $9 FROM endpoints WHERE id = $7",
     )
     .bind(id)
     .bind(&cmd.operator_username)
@@ -54,6 +56,7 @@ pub async fn dispatch(
     .bind(CommandStatus::Dispatched as i16)
     .bind(cmd.endpoint_id)
     .bind(cmd.batch_id)
+    .bind(&cmd.script_name)
     .execute(&mut *tx)
     .await?;
     let (environment_id, hostname): (Uuid, String) =
@@ -61,6 +64,14 @@ pub async fn dispatch(
             .bind(cmd.endpoint_id)
             .fetch_one(&mut *tx)
             .await?;
+    let mut detail = json!({
+        "command_id": id.to_string(),
+        "interpreter": cmd.interpreter.as_str_name(),
+        "script": audit::truncate_script(&cmd.script),
+    });
+    if let Some(name) = &cmd.script_name {
+        detail["script_name"] = json!(name);
+    }
     audit::record(
         &mut *tx,
         audit::Entry {
@@ -69,11 +80,7 @@ pub async fn dispatch(
             environment_id: Some(environment_id),
             target_id: Some(cmd.endpoint_id),
             target_name: &hostname,
-            detail: json!({
-                "command_id": id.to_string(),
-                "interpreter": cmd.interpreter.as_str_name(),
-                "script": audit::truncate_script(&cmd.script),
-            }),
+            detail,
         },
     )
     .await?;

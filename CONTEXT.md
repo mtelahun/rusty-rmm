@@ -44,6 +44,10 @@ _Avoid_: Connected, up
 An Operator's request to run something on an Endpoint, ending in a result. Commands started together on an Environment share a batch id; Offline and Revoked Endpoints are skipped, never queued.
 _Avoid_: Job, task, action
 
+**Script**:
+A named interpreter, body and timeout saved on the Server, global to all Environments, that an Operator can run as a Command by name. Only Admins write Scripts; every Operator can read them, so they must not hold secrets. Commands record the Script's name, not a link, so deleting a Script keeps them.
+_Avoid_: Snippet, macro, playbook, template
+
 **Sample**:
 One point-in-time Monitoring measurement from an Endpoint.
 _Avoid_: Metric, datapoint, reading

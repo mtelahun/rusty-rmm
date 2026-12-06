@@ -260,6 +260,7 @@ fn sh(endpoint_id: Uuid, script: &str) -> NewCommand {
         script: script.into(),
         timeout_seconds: 30,
         batch_id: None,
+        script_name: None,
     }
 }
 
