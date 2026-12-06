@@ -1,7 +1,7 @@
 //! Tables for people, the same rows as JSON for scripts (`--json`).
 use rustyrmm_proto::operator::v1::{
     Alert, Environment, InstalledSoftwareMatch, ListInstalledSoftwareResponse,
-    ListPendingUpdatesResponse, Notification,
+    ListPendingUpdatesResponse, Notification, VersionCount,
 };
 use serde_json::{Map, Value};
 
@@ -292,6 +292,15 @@ pub fn render_software_matches(matches: &[InstalledSoftwareMatch], json: bool) -
     t.render(json)
 }
 
+/// Software search results counted per version, in API order.
+pub fn render_software_versions(versions: &[VersionCount], json: bool) -> String {
+    let mut t = Table::new(&["version", "endpoint count"]);
+    for v in versions {
+        t.row(vec![safe(&v.version), v.endpoint_count.to_string()]);
+    }
+    t.render(json)
+}
+
 /// The installed software whose name contains `name` (any case); a never-reported list says so.
 pub fn render_software(
     r: &ListInstalledSoftwareResponse,
@@ -546,6 +555,22 @@ mod tests {
         assert_eq!(ids(render_notifications(&all, true, true)), ["u1", "u2"]);
         let t = render_notifications(&all[..1], false, false);
         assert!(t.contains("Home") && t.contains("high cpu") && t.contains("read"));
+    }
+
+    #[test]
+    fn software_versions_table_and_json() {
+        let v = [("3.0", 2), ("3.1", 1)].map(|(version, n)| VersionCount {
+            version: version.into(),
+            endpoint_count: n,
+        });
+        let t = render_software_versions(&v, false);
+        let mut lines = t.lines();
+        let head: Vec<_> = lines.next().unwrap().split_whitespace().collect();
+        assert_eq!(head, ["version", "endpoint", "count"]);
+        assert!(lines.next().unwrap().starts_with("3.0"));
+        let j: Value = serde_json::from_str(&render_software_versions(&v, true)).unwrap();
+        assert_eq!(j[0]["version"], "3.0");
+        assert_eq!(j[1]["endpoint_count"], "1");
     }
 
     #[test]

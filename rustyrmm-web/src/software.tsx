@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "preact/hooks";
-import type { Environment, InstalledSoftwareMatch } from "./gen/rustyrmm/operator/v1/operator_pb";
+import type { Environment, InstalledSoftwareMatch, VersionCount } from "./gen/rustyrmm/operator/v1/operator_pb";
 import { all, api, message, needsLogin } from "./api";
 
 type Query = { name: string; version: string; environment: string };
@@ -12,6 +12,9 @@ export function Software({ onSessionEnded }: { onSessionEnded: () => void }) {
   const [hint, setHint] = useState("");
   const [query, setQuery] = useState<Query | undefined>(undefined);
   const [matches, setMatches] = useState<InstalledSoftwareMatch[] | undefined>(undefined);
+  const [grouped, setGrouped] = useState(false);
+  const [groupedResult, setGroupedResult] = useState(false);
+  const [versions, setVersions] = useState<VersionCount[] | undefined>(undefined);
   const [next, setNext] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
@@ -52,6 +55,37 @@ export function Software({ onSessionEnded }: { onSessionEnded: () => void }) {
       });
   };
 
+  const runGrouped = (q: Query) => {
+    const id = ++latest.current;
+    setLoading(true);
+    setError("");
+    api
+      .groupInstalledSoftwareByVersion({ name: q.name, environment: q.environment })
+      .then((r) => {
+        if (id === latest.current) setVersions(r.versions);
+      })
+      .catch((e) => {
+        if (id !== latest.current) return;
+        setVersions(undefined);
+        failed(e);
+      })
+      .finally(() => {
+        if (id === latest.current) setLoading(false);
+      });
+  };
+
+  const pick = (v: string) => {
+    const q = { ...query!, version: v };
+    setVersion(v);
+    setGrouped(false);
+    setGroupedResult(false);
+    setQuery(q);
+    setVersions(undefined);
+    setMatches(undefined);
+    setNext("");
+    run(q, "");
+  };
+
   const submit = (e: Event) => {
     e.preventDefault();
     const trimmed = name.trim();
@@ -63,8 +97,11 @@ export function Software({ onSessionEnded }: { onSessionEnded: () => void }) {
     const q = { name: trimmed, version: version.trim(), environment: environmentId };
     setQuery(q);
     setMatches(undefined);
+    setVersions(undefined);
     setNext("");
-    run(q, "");
+    setGroupedResult(grouped);
+    if (grouped) runGrouped(q);
+    else run(q, "");
   };
 
   return (
@@ -95,6 +132,14 @@ export function Software({ onSessionEnded }: { onSessionEnded: () => void }) {
             ))}
           </select>
         </label>
+        <label class="check">
+          <input
+            type="checkbox"
+            checked={grouped}
+            onChange={(e) => setGrouped(e.currentTarget.checked)}
+          />
+          Group by version
+        </label>
         <button type="submit" disabled={loading}>
           Search
         </button>
@@ -111,6 +156,35 @@ export function Software({ onSessionEnded }: { onSessionEnded: () => void }) {
       )}
       {!query ? (
         <p class="muted">Enter a package name to search installed software.</p>
+      ) : groupedResult ? (
+        versions === undefined ? (
+          loading && <p class="muted">Loading…</p>
+        ) : versions.length === 0 ? (
+          <p class="muted">No installed software matches.</p>
+        ) : (
+          <div class="scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th>Version</th>
+                  <th>Endpoints</th>
+                </tr>
+              </thead>
+              <tbody>
+                {versions.map((v) => (
+                  <tr key={v.version}>
+                    <td>
+                      <button type="button" onClick={() => pick(v.version)}>
+                        {v.version}
+                      </button>
+                    </td>
+                    <td>{v.endpointCount}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )
       ) : matches === undefined ? (
         loading && <p class="muted">Loading…</p>
       ) : matches.length === 0 ? (

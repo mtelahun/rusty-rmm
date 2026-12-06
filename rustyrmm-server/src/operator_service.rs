@@ -1537,31 +1537,9 @@ impl OperatorService for OperatorApi {
                 .into(),
         };
         let page = Page::new(req.page_size, "")?;
-        let environment = req.environment.trim();
-        // Same NOT_FOUND whether the Environment is missing or out of reach.
-        let environment_id: Option<Uuid> = if environment.is_empty() {
-            None
-        } else {
-            Some(
-                sqlx::query_scalar(
-                    "SELECT id FROM environments
-                     WHERE (id::text = lower($1) OR name = $1)
-                       AND ($2 OR id IN (SELECT environment_id FROM environment_members WHERE operator_id = $3))
-                     ORDER BY id::text = lower($1) DESC LIMIT 1",
-                )
-                .bind(environment)
-                .bind(operator.is_admin)
-                .bind(operator.id)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(internal)?
-                .ok_or_else(|| Status::not_found("no such Environment"))?,
-            )
-        };
-        let pattern = name
-            .replace('\\', "\\\\")
-            .replace('%', "\\%")
-            .replace('_', "\\_");
+        let (environment_id, pattern) = self
+            .software_filter(&operator, &req.environment, name)
+            .await?;
         let rows: Vec<(String, Uuid, String, String, String, Option<String>)> = sqlx::query_as(
             "SELECT e.hostname, e.id, v.name, s.name, s.version, s.publisher
              FROM installed_software s
@@ -1607,6 +1585,47 @@ impl OperatorService for OperatorApi {
             } else {
                 String::new()
             },
+        }))
+    }
+
+    async fn group_installed_software_by_version(
+        &self,
+        req: Request<GroupInstalledSoftwareByVersionRequest>,
+    ) -> Result<Response<GroupInstalledSoftwareByVersionResponse>, Status> {
+        let operator = authenticate(&self.pool, &req).await?;
+        let req = req.into_inner();
+        let name = req.name.trim();
+        if name.is_empty() {
+            return Err(Status::invalid_argument("name must not be empty"));
+        }
+        let (environment_id, pattern) = self
+            .software_filter(&operator, &req.environment, name)
+            .await?;
+        let rows: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT s.version, COUNT(DISTINCT s.endpoint_id)
+             FROM installed_software s
+             JOIN endpoints e ON e.id = s.endpoint_id
+             WHERE lower(s.name) LIKE '%' || lower($1) || '%' ESCAPE '\\'
+               AND ($2::uuid IS NULL OR e.environment_id = $2)
+               AND ($3 OR e.environment_id IN (SELECT environment_id FROM environment_members WHERE operator_id = $4))
+             GROUP BY s.version
+             ORDER BY s.version",
+        )
+        .bind(&pattern)
+        .bind(environment_id)
+        .bind(operator.is_admin)
+        .bind(operator.id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(internal)?;
+        Ok(Response::new(GroupInstalledSoftwareByVersionResponse {
+            versions: rows
+                .into_iter()
+                .map(|(version, n)| VersionCount {
+                    version,
+                    endpoint_count: n as u32,
+                })
+                .collect(),
         }))
     }
 
@@ -3150,6 +3169,41 @@ impl RunRequest for RunCommandBatchRequest {
 }
 
 impl OperatorApi {
+    /// The resolved Environment filter and the escaped LIKE pattern of a software search.
+    async fn software_filter(
+        &self,
+        operator: &Operator,
+        environment: &str,
+        name: &str,
+    ) -> Result<(Option<Uuid>, String), Status> {
+        let environment = environment.trim();
+        // Same NOT_FOUND whether the Environment is missing or out of reach.
+        let environment_id: Option<Uuid> = if environment.is_empty() {
+            None
+        } else {
+            Some(
+                sqlx::query_scalar(
+                    "SELECT id FROM environments
+                     WHERE (id::text = lower($1) OR name = $1)
+                       AND ($2 OR id IN (SELECT environment_id FROM environment_members WHERE operator_id = $3))
+                     ORDER BY id::text = lower($1) DESC LIMIT 1",
+                )
+                .bind(environment)
+                .bind(operator.is_admin)
+                .bind(operator.id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(internal)?
+                .ok_or_else(|| Status::not_found("no such Environment"))?,
+            )
+        };
+        let pattern = name
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        Ok((environment_id, pattern))
+    }
+
     /// Exactly one of an inline script or a Script name; a nonzero timeout overrides the Script's.
     async fn resolve_run(&self, req: &impl RunRequest) -> Result<ResolvedRun, Status> {
         let (interpreter, script, timeout, name) = req.fields();
@@ -5771,6 +5825,143 @@ mod tests {
             ),
             tonic::Code::NotFound
         );
+    }
+
+    #[sqlx::test]
+    async fn group_installed_software_counts_distinct_endpoints_per_version(pool: PgPool) {
+        let (mut client, pool) = start(pool).await;
+        let admin = login(&mut client, "admin", PASSWORD).await.unwrap();
+        add_user(&mut client, &admin, "eve").await;
+        let eve = login(&mut client, "eve", PASSWORD).await.unwrap();
+        let eve_id: Uuid = sqlx::query_scalar("SELECT id FROM operators WHERE username = 'eve'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let (lab, prod) = (Uuid::now_v7(), Uuid::now_v7());
+        for (id, name) in [(lab, "lab"), (prod, "prod")] {
+            sqlx::query("INSERT INTO environments (id, name) VALUES ($1, $2)")
+                .bind(id)
+                .bind(name)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO environment_members (environment_id, operator_id) VALUES ($1, $2)",
+        )
+        .bind(lab)
+        .bind(eve_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let seed =
+            |env: Uuid, host: &'static str, items: &'static [(&'static str, &'static str)]| {
+                let pool = pool.clone();
+                async move {
+                    let ep = Uuid::now_v7();
+                    sqlx::query(
+                        "INSERT INTO endpoints (id, environment_id, hostname) VALUES ($1, $2, $3)",
+                    )
+                    .bind(ep)
+                    .bind(env)
+                    .bind(host)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                    crate::ingest::installed_software(
+                        &pool,
+                        ep,
+                        &rustyrmm_proto::common::v1::InstalledSoftware {
+                            known: true,
+                            items: items
+                                .iter()
+                                .map(|(name, version)| SoftwareItem {
+                                    name: (*name).into(),
+                                    version: (*version).into(),
+                                    publisher: Some("pub".into()),
+                                    architecture: None,
+                                })
+                                .collect(),
+                            collected_at: None,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                    ep
+                }
+            };
+        // Listed twice at one version, and two packages at another: each counts the Endpoint once.
+        seed(
+            lab,
+            "a",
+            &[
+                ("openssl", "3.0"),
+                ("openssl", "3.0"),
+                ("libssl3", "3.1"),
+                ("curl", "8"),
+            ],
+        )
+        .await;
+        seed(lab, "a2", &[("openssl", "3.0"), ("libssl3", "3.0")]).await;
+        seed(prod, "b", &[("OpenSSL", "3.0"), ("OpenSSL", "2.9")]).await;
+        let gone = seed(prod, "gone", &[("openssl", "3.0")]).await;
+        sqlx::query("DELETE FROM endpoints WHERE id = $1")
+            .bind(gone)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let group = |token: &str, name: &str, environment: &str| {
+            let req = authed(
+                GroupInstalledSoftwareByVersionRequest {
+                    name: name.into(),
+                    environment: environment.into(),
+                },
+                token,
+            );
+            let mut c = client.clone();
+            async move {
+                c.group_installed_software_by_version(req).await.map(|r| {
+                    r.into_inner()
+                        .versions
+                        .into_iter()
+                        .map(|v| (v.version, v.endpoint_count))
+                        .collect::<Vec<_>>()
+                })
+            }
+        };
+        let owned = |v: &[(&str, u32)]| -> Vec<(String, u32)> {
+            v.iter().map(|(a, b)| ((*a).to_string(), *b)).collect()
+        };
+
+        assert_eq!(
+            group(&admin, "SSL", "").await.unwrap(),
+            owned(&[("2.9", 1), ("3.0", 3), ("3.1", 1)])
+        );
+        assert_eq!(
+            group(&admin, "ssl", "prod").await.unwrap(),
+            owned(&[("2.9", 1), ("3.0", 1)])
+        );
+        assert_eq!(
+            group(&admin, "ssl", &lab.to_string()).await.unwrap(),
+            owned(&[("3.0", 2), ("3.1", 1)])
+        );
+        assert_eq!(
+            group(&eve, "ssl", "").await.unwrap(),
+            owned(&[("3.0", 2), ("3.1", 1)]),
+            "only her Environment"
+        );
+        for name in ["", "  "] {
+            assert_eq!(
+                group(&admin, name, "").await.unwrap_err().code(),
+                tonic::Code::InvalidArgument
+            );
+        }
+        for (token, environment) in [(&admin, "nope"), (&eve, "prod")] {
+            assert_eq!(
+                group(token, "ssl", environment).await.unwrap_err().code(),
+                tonic::Code::NotFound
+            );
+        }
     }
 
     #[sqlx::test]
