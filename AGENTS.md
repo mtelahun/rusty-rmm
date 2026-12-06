@@ -29,6 +29,12 @@ It shows the sign-in page; anything past that needs a running Server
 (`rustyrmm-server serve`, which needs Postgres and a TLS certificate; see
 `doc/deploy.md`).
 
+## Conventions
+
+The Agent spawns system tools only by the absolute path from `system_tool`
+(`rustyrmm-agent/src/system_tool.rs`), never by a bare name;
+`rustyrmm-agent/tests/system_tool_scan.rs` enforces this.
+
 ## Validation
 
 `factory/checks.sh` runs all of these (and starts a throwaway Postgres if

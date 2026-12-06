@@ -9,6 +9,7 @@ use std::path::Path;
 use rustyrmm_proto::common::v1::{RebootRequired, UpdateResult, UpdateResultStatus};
 use serde::Deserialize;
 
+use crate::system_tool::system_tool;
 use crate::update_install::{result_path, valid_id, Record};
 
 /// `Security Updates` category GUID, as in `updates.rs`. Prints `<UpdateID> <0|1>` per Update.
@@ -165,14 +166,20 @@ pub fn is_task_name(unit: &str) -> bool {
     unit.strip_prefix("rustyrmm-update-").is_some_and(valid_id)
 }
 
+/// The `/TR` command line: PowerShell, by absolute path, runs the script with the id.
+fn task_run(powershell: &Path, id: &str, script: &Path) -> String {
+    format!(
+        "\"{}\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{}\" {id}",
+        powershell.display(),
+        script.display()
+    )
+}
+
 /// `schtasks /Create` arguments: a one-shot task that runs the script as SYSTEM with the
 /// highest privileges. The id is the script's only argument.
 pub fn create_args(id: &str, script: &Path) -> Option<Vec<String>> {
     let name = task_name(id)?;
-    let run = format!(
-        "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{}\" {id}",
-        script.display()
-    );
+    let run = task_run(&system_tool("powershell"), id, script);
     Some(
         ["/Create", "/TN", &name, "/TR", &run]
             .into_iter()
@@ -276,7 +283,7 @@ mod host {
         }
 
         async fn reboot(&self) -> anyhow::Result<()> {
-            let out = tokio::process::Command::new("shutdown")
+            let out = tokio::process::Command::new(system_tool("shutdown"))
                 .args(SHUTDOWN_ARGS)
                 .output()
                 .await?;
@@ -449,6 +456,23 @@ mod tests {
         assert!(create
             .iter()
             .any(|a| a.ends_with(ID) && a.contains("-File")));
+        let tr = &create[create.iter().position(|a| a == "/TR").unwrap() + 1];
+        let powershell = format!("\"{}\" ", system_tool("powershell").display());
+        assert!(tr.starts_with(&powershell), "{tr}");
+        // schtasks rejects a /TR longer than 261 characters.
+        let default = task_run(
+            Path::new(&crate::system_tool::windows_path(
+                r"C:\Windows\System32",
+                "powershell",
+            )),
+            ID,
+            Path::new(&format!(r"C:\ProgramData\RustyRMM\update-{ID}.ps1")),
+        );
+        assert!(
+            default.len() <= 261,
+            "{} characters: {default}",
+            default.len()
+        );
         assert_eq!(run_args(ID).unwrap()[0], "/Run");
         for banned in [
             "/End",

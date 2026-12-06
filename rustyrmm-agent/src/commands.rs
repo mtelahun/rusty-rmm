@@ -9,6 +9,8 @@ use rustyrmm_proto::common::v1::{Command, CommandResult, Interpreter};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::Notify;
 
+use crate::system_tool::system_tool;
+
 /// Output kept per stream; the rest is read and discarded so the script never blocks.
 pub const OUTPUT_CAP: usize = 1 << 20;
 /// How long finished results are kept for resending after a reconnect. Longer than the
@@ -48,7 +50,7 @@ async fn execute(state_dir: &Path, cmd: &Command) -> anyhow::Result<CommandResul
     write_private(&script, cmd.script.as_bytes())?;
     let _cleanup = RemoveOnDrop(script.clone());
 
-    let mut command = tokio::process::Command::new(program);
+    let mut command = tokio::process::Command::new(system_tool(program));
     command
         .args(args)
         .arg(&script)
@@ -144,7 +146,7 @@ async fn kill_tree(pid: u32) {
 #[cfg(windows)]
 async fn kill_tree(pid: u32) {
     // taskkill /T kills the process and every descendant.
-    let _ = tokio::process::Command::new("taskkill")
+    let _ = tokio::process::Command::new(system_tool("taskkill"))
         .args(["/T", "/F", "/PID", &pid.to_string()])
         .output()
         .await;

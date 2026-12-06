@@ -5,6 +5,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::state::Paired;
+use crate::system_tool::system_tool;
 
 pub const SERVICE_NAME: &str = "rustyrmm-agent";
 pub const LAUNCHD_LABEL: &str = "com.rustyrmm.agent";
@@ -131,7 +132,9 @@ fn xml_escape(s: &str) -> String {
 
 /// Runs a system command, failing with its output if it exits non-zero.
 pub(crate) fn run_cmd(program: &str, args: &[&str]) -> anyhow::Result<()> {
-    let out = std::process::Command::new(program).args(args).output()?;
+    let out = std::process::Command::new(system_tool(program))
+        .args(args)
+        .output()?;
     anyhow::ensure!(
         out.status.success(),
         "`{program} {}` failed: {}",

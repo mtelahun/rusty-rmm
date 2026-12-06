@@ -187,7 +187,8 @@ async fn virtualization() -> (Option<String>, Option<String>) {
     #[cfg(target_os = "linux")]
     {
         // Prints the technology ("kvm", "docker", …) or "none"; exits non-zero for "none".
-        let out = tokio::process::Command::new("systemd-detect-virt")
+        use crate::system_tool::system_tool;
+        let out = tokio::process::Command::new(system_tool("systemd-detect-virt"))
             .output()
             .await;
         if let Ok(out) = out {
@@ -200,7 +201,8 @@ async fn virtualization() -> (Option<String>, Option<String>) {
     }
     #[cfg(target_os = "macos")]
     {
-        let out = tokio::process::Command::new("sysctl")
+        use crate::system_tool::system_tool;
+        let out = tokio::process::Command::new(system_tool("sysctl"))
             .args(["-n", "kern.hv_vmm_present"])
             .output()
             .await;

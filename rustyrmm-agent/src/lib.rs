@@ -8,6 +8,7 @@ pub mod services;
 pub mod session;
 pub mod software;
 pub mod state;
+mod system_tool;
 pub mod telemetry;
 pub mod tls;
 pub mod update_install;

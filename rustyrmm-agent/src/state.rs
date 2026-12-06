@@ -307,12 +307,13 @@ mod tests {
 
     #[cfg(windows)]
     fn sddl(path: &Path) -> String {
+        use crate::system_tool::system_tool;
         let script = format!(
             "[System.IO.{}]::GetAccessControl('{}').Sddl",
             if path.is_dir() { "Directory" } else { "File" },
             path.display().to_string().replace('\'', "''")
         );
-        let out = std::process::Command::new("powershell")
+        let out = std::process::Command::new(system_tool("powershell"))
             .args(["-NoProfile", "-NonInteractive", "-Command", &script])
             .output()
             .unwrap();
