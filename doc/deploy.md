@@ -234,7 +234,7 @@ sudo ~/.cargo/bin/rustyrmm-agent install-service
 Windows (PowerShell as Administrator):
 
 ```powershell
-powershell -ExecutionPolicy Bypass -c "[Net.ServicePointManager]::SecurityProtocol = 'Tls12'; irm https://github.com/mtelahun/rusty-rmm/releases/download/v0.3.0/rustyrmm-agent-installer.ps1 | iex"
+[Net.ServicePointManager]::SecurityProtocol = 'Tls12'; irm https://github.com/mtelahun/rusty-rmm/releases/download/v0.3.0/rustyrmm-agent-installer.ps1 | iex
 & "$env:USERPROFILE\.cargo\bin\rustyrmm-agent.exe" uninstall-service
 & "$env:USERPROFILE\.cargo\bin\rustyrmm-agent.exe" install-service
 ```
