@@ -801,10 +801,11 @@ function InstallCommands({ created, onDismiss }: { created: CreatePairingTokenRe
   const commands: [string, string][] = [
     ["Linux / macOS", `curl --proto '=https' --tlsv1.2 -LsSf ${RELEASES}/rustyrmm-agent-installer.sh | sh && sudo ~/.cargo/bin/rustyrmm-agent ${pair}`],
     [
-      "Windows (admin PowerShell; the Agent runs from %ProgramFiles%\\RustyRMM, .cargo\\bin is only the installer's first run)",
+      "Windows (admin PowerShell)",
       `[Net.ServicePointManager]::SecurityProtocol = 'Tls12'; irm ${RELEASES}/rustyrmm-agent-installer.ps1 | iex; & "$env:USERPROFILE\\.cargo\\bin\\rustyrmm-agent.exe" ${pair}`,
     ],
   ];
+  const windowsNote = "The Agent is installed under %ProgramFiles%\\RustyRMM; the .cargo\\bin copy is only the installer's first run.";
   return (
     <div class="notice" role="status">
       <p>
@@ -813,6 +814,7 @@ function InstallCommands({ created, onDismiss }: { created: CreatePairingTokenRe
       {commands.map(([label, cmd]) => (
         <div key={label}>
           <h4>{label}</h4>
+          {label.startsWith("Windows") && <p class="muted">{windowsNote}</p>}
           <pre>{cmd}</pre>
           <button
             onClick={() => {
