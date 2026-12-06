@@ -177,16 +177,29 @@ pub fn verify(size: u64, sha256: &str, req: &AgentUpdateRequest) -> anyhow::Resu
 
 /// The new binary must run here and say it is `version`.
 async fn check_version(new: &Path, version: &str) -> anyhow::Result<()> {
-    let out = tokio::time::timeout(
-        std::time::Duration::from_secs(30),
-        tokio::process::Command::new(new)
-            .arg("--version")
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    .map_err(|_| anyhow::anyhow!("the new Agent did not answer --version within 30 seconds"))?
-    .map_err(|e| anyhow::anyhow!("cannot run the new Agent: {e}"))?;
+    let run = async {
+        // A child another thread forks before it execs can briefly hold the file we just wrote
+        // open for writing, and exec then fails with ETXTBSY; that clears in milliseconds.
+        let mut tries = 0;
+        loop {
+            match tokio::process::Command::new(new)
+                .arg("--version")
+                .kill_on_drop(true)
+                .output()
+                .await
+            {
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 20 => {
+                    tries += 1;
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+                r => break r,
+            }
+        }
+    };
+    let out = tokio::time::timeout(std::time::Duration::from_secs(30), run)
+        .await
+        .map_err(|_| anyhow::anyhow!("the new Agent did not answer --version within 30 seconds"))?
+        .map_err(|e| anyhow::anyhow!("cannot run the new Agent: {e}"))?;
     let said = String::from_utf8_lossy(&out.stdout).trim().to_owned();
     anyhow::ensure!(
         out.status.success() && said == format!("rustyrmm-agent {version}"),
@@ -320,5 +333,33 @@ mod tests {
         assert!(check_version(&dir.path().join("missing"), "1.0.0")
             .await
             .is_err());
+    }
+
+    /// Other threads forking while we exec a file we just wrote must not fail the check.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_version_check_survives_concurrent_forks() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let forkers: Vec<_> = (0..4)
+            .map(|_| {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        let _ = std::process::Command::new("true").status();
+                    }
+                })
+            })
+            .collect();
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..200 {
+            let bin = dir.path().join(format!("agent{i}"));
+            std::fs::write(&bin, "#!/bin/sh\necho rustyrmm-agent 1.0.0\n").unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            check_version(&bin, "1.0.0").await.unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+        forkers.into_iter().for_each(|f| f.join().unwrap());
     }
 }
