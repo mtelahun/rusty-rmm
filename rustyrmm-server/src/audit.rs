@@ -33,6 +33,15 @@ pub const LOGIN: &str = "login";
 pub const CREATE_SCRIPT: &str = "create_script";
 pub const UPDATE_SCRIPT: &str = "update_script";
 pub const DELETE_SCRIPT: &str = "delete_script";
+// Operator disable/enable and Endpoint tags/watched services. Every mutating RPC that changes
+// state is audited: a new one must be added to this list and write an entry in its transaction.
+// Audited RPCs: disable_operator, enable_operator, add_endpoint_tag, remove_endpoint_tag,
+// set_endpoint_watched_services (plus those named by the constants above).
+pub const DISABLE_OPERATOR: &str = "disable_operator";
+pub const ENABLE_OPERATOR: &str = "enable_operator";
+pub const ADD_ENDPOINT_TAG: &str = "add_endpoint_tag";
+pub const REMOVE_ENDPOINT_TAG: &str = "remove_endpoint_tag";
+pub const SET_ENDPOINT_WATCHED_SERVICES: &str = "set_endpoint_watched_services";
 
 /// The most script characters an entry keeps.
 const SCRIPT_LIMIT: usize = 1024;

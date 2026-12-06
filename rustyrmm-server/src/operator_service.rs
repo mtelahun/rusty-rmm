@@ -917,20 +917,32 @@ impl OperatorService for OperatorApi {
         let add = rustyrmm_proto::clean_service_names(req.add).map_err(Status::invalid_argument)?;
         let exclude =
             rustyrmm_proto::clean_service_names(req.exclude).map_err(Status::invalid_argument)?;
-        let found = sqlx::query(
+        let mut tx = self.pool.begin().await.map_err(internal)?;
+        let (environment_id, hostname): (Uuid, String) = sqlx::query_as(
             "UPDATE endpoints SET watched_services_add = $2, watched_services_exclude = $3
-             WHERE id = $1",
+             WHERE id = $1 RETURNING environment_id, hostname",
         )
         .bind(id)
-        .bind(add)
-        .bind(exclude)
-        .execute(&self.pool)
+        .bind(&add)
+        .bind(&exclude)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(internal)?
-        .rows_affected();
-        if found == 0 {
-            return Err(no_endpoint());
-        }
+        .ok_or_else(no_endpoint)?;
+        audit::record(
+            &mut *tx,
+            audit::Entry {
+                actor: &operator.username,
+                action: audit::SET_ENDPOINT_WATCHED_SERVICES,
+                environment_id: Some(environment_id),
+                target_id: Some(id),
+                target_name: &hostname,
+                detail: json!({ "add": add, "exclude": exclude }),
+            },
+        )
+        .await
+        .map_err(internal)?;
+        tx.commit().await.map_err(internal)?;
         let row: EndpointRow = sqlx::query_as(&format!("{ENDPOINT_SELECT} WHERE e.id = $1"))
             .bind(id)
             .fetch_one(&self.pool)
@@ -980,6 +992,14 @@ impl OperatorService for OperatorApi {
                 .execute(&mut *tx)
                 .await
                 .map_err(internal)?;
+            endpoint_tag_audit(
+                &mut tx,
+                audit::ADD_ENDPOINT_TAG,
+                &operator.username,
+                id,
+                &tag,
+            )
+            .await?;
         }
         tx.commit().await.map_err(internal)?;
         self.endpoint_response(id).await
@@ -993,12 +1013,26 @@ impl OperatorService for OperatorApi {
         let req = req.into_inner();
         let id = parse_id(&req.endpoint_id, "endpoint_id")?;
         self.require_endpoint(&operator, id).await?;
-        sqlx::query("DELETE FROM endpoint_tags WHERE endpoint_id = $1 AND tag = $2")
+        let tag = req.tag.trim();
+        let mut tx = self.pool.begin().await.map_err(internal)?;
+        let deleted = sqlx::query("DELETE FROM endpoint_tags WHERE endpoint_id = $1 AND tag = $2")
             .bind(id)
-            .bind(req.tag.trim())
-            .execute(&self.pool)
+            .bind(tag)
+            .execute(&mut *tx)
             .await
-            .map_err(internal)?;
+            .map_err(internal)?
+            .rows_affected();
+        if deleted > 0 {
+            endpoint_tag_audit(
+                &mut tx,
+                audit::REMOVE_ENDPOINT_TAG,
+                &operator.username,
+                id,
+                tag,
+            )
+            .await?;
+        }
+        tx.commit().await.map_err(internal)?;
         self.endpoint_response(id).await
     }
 
@@ -2526,9 +2560,10 @@ impl OperatorService for OperatorApi {
         &self,
         req: Request<DisableOperatorRequest>,
     ) -> Result<Response<DisableOperatorResponse>, Status> {
-        require_admin(&authenticate(&self.pool, &req).await?)?;
+        let operator = authenticate(&self.pool, &req).await?;
+        require_admin(&operator)?;
         let DisableOperatorRequest { username } = req.into_inner();
-        set_disabled(&self.pool, &username, true).await?;
+        set_disabled(&self.pool, &operator.username, &username, true).await?;
         Ok(Response::new(DisableOperatorResponse {}))
     }
 
@@ -2536,9 +2571,10 @@ impl OperatorService for OperatorApi {
         &self,
         req: Request<EnableOperatorRequest>,
     ) -> Result<Response<EnableOperatorResponse>, Status> {
-        require_admin(&authenticate(&self.pool, &req).await?)?;
+        let operator = authenticate(&self.pool, &req).await?;
+        require_admin(&operator)?;
         let EnableOperatorRequest { username } = req.into_inner();
-        set_disabled(&self.pool, &username, false).await?;
+        set_disabled(&self.pool, &operator.username, &username, false).await?;
         Ok(Response::new(EnableOperatorResponse {}))
     }
 
@@ -2674,8 +2710,41 @@ impl OperatorService for OperatorApi {
     }
 }
 
-async fn set_disabled(pool: &PgPool, username: &str, disabled: bool) -> Result<(), Status> {
-    operators::set_disabled(pool, username, disabled)
+async fn endpoint_tag_audit(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    action: &'static str,
+    actor: &str,
+    id: Uuid,
+    tag: &str,
+) -> Result<(), Status> {
+    let (environment_id, hostname): (Uuid, String) =
+        sqlx::query_as("SELECT environment_id, hostname FROM endpoints WHERE id = $1")
+            .bind(id)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(internal)?;
+    audit::record(
+        &mut **tx,
+        audit::Entry {
+            actor,
+            action,
+            environment_id: Some(environment_id),
+            target_id: Some(id),
+            target_name: &hostname,
+            detail: json!({ "tag": tag }),
+        },
+    )
+    .await
+    .map_err(internal)
+}
+
+async fn set_disabled(
+    pool: &PgPool,
+    actor: &str,
+    username: &str,
+    disabled: bool,
+) -> Result<(), Status> {
+    operators::set_disabled(pool, actor, username, disabled)
         .await
         .map_err(|e| match e {
             SetAdminError::NoSuchOperator(_) => Status::not_found(e.to_string()),
@@ -10924,5 +10993,246 @@ mod tests {
         };
         assert_eq!(seen(&admin).await, 3);
         assert_eq!(seen(&bob).await, 0);
+    }
+
+    #[sqlx::test]
+    async fn operator_disable_enable_are_audited_only_when_state_changes(pool: PgPool) {
+        let (mut client, pool) = start(pool).await;
+        let admin = login(&mut client, "admin", PASSWORD).await.unwrap();
+        add_user(&mut client, &admin, "bob").await;
+        let bob = login(&mut client, "bob", PASSWORD).await.unwrap();
+        let bob_id: Uuid = sqlx::query_scalar("SELECT id FROM operators WHERE username = 'bob'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let dis = |name: &str, t: &str| {
+            authed(
+                DisableOperatorRequest {
+                    username: name.into(),
+                },
+                t,
+            )
+        };
+        let en = |name: &str, t: &str| {
+            authed(
+                EnableOperatorRequest {
+                    username: name.into(),
+                },
+                t,
+            )
+        };
+        let before = audit_count(&pool).await;
+        // Refused: unknown username, last enabled Admin, non-Admin caller.
+        assert!(client
+            .disable_operator(dis("nobody", &admin))
+            .await
+            .is_err());
+        assert!(client.enable_operator(en("nobody", &admin)).await.is_err());
+        assert!(client.disable_operator(dis("admin", &admin)).await.is_err());
+        assert!(client.disable_operator(dis("bob", &bob)).await.is_err());
+        assert!(client.enable_operator(en("bob", &bob)).await.is_err());
+        // No-op: enabling an enabled Operator.
+        client.enable_operator(en("bob", &admin)).await.unwrap();
+        assert_eq!(audit_count(&pool).await, before);
+
+        client.disable_operator(dis("bob", &admin)).await.unwrap();
+        // No-op: disabling a disabled Operator.
+        client.disable_operator(dis("bob", &admin)).await.unwrap();
+        assert_eq!(
+            audit_of(&pool, audit::DISABLE_OPERATOR).await,
+            [(
+                "admin".to_string(),
+                None,
+                Some(bob_id),
+                "bob".to_string(),
+                serde_json::json!({})
+            )]
+        );
+        client.enable_operator(en("bob", &admin)).await.unwrap();
+        assert_eq!(
+            audit_of(&pool, audit::ENABLE_OPERATOR).await,
+            [(
+                "admin".to_string(),
+                None,
+                Some(bob_id),
+                "bob".to_string(),
+                serde_json::json!({})
+            )]
+        );
+        assert_eq!(audit_count(&pool).await, before + 2);
+
+        // Operator entries have no Environment: only Admins list them.
+        let listed = |entries: Vec<AuditEntry>| {
+            entries
+                .iter()
+                .filter(|e| e.action == audit::DISABLE_OPERATOR)
+                .count()
+        };
+        let all = client
+            .list_audit_log(audit_page(None, 50, "", &admin))
+            .await
+            .unwrap()
+            .into_inner()
+            .entries;
+        assert_eq!(listed(all), 1);
+        // Disabling ended bob's session.
+        let bob = login(&mut client, "bob", PASSWORD).await.unwrap();
+        let all = client
+            .list_audit_log(audit_page(None, 50, "", &bob))
+            .await
+            .unwrap()
+            .into_inner()
+            .entries;
+        assert_eq!(listed(all), 0);
+        let details: String = sqlx::query_scalar(
+            "SELECT string_agg(detail::text, '') FROM audit_log WHERE action IN ($1, $2)",
+        )
+        .bind(audit::DISABLE_OPERATOR)
+        .bind(audit::ENABLE_OPERATOR)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(!details.contains(PASSWORD) && !details.contains("password"));
+    }
+
+    #[sqlx::test]
+    async fn endpoint_tag_and_watched_services_changes_are_audited(pool: PgPool) {
+        let (mut client, pool) = start(pool).await;
+        let admin = login(&mut client, "admin", PASSWORD).await.unwrap();
+        for u in ["bob", "carol"] {
+            add_user(&mut client, &admin, u).await;
+        }
+        let bob = login(&mut client, "bob", PASSWORD).await.unwrap();
+        let carol = login(&mut client, "carol", PASSWORD).await.unwrap();
+        let ep = env_and_endpoints(&pool, &["a"]).await[0];
+        let env: Uuid = sqlx::query_scalar("SELECT environment_id FROM endpoints WHERE id = $1")
+            .bind(ep)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        client
+            .add_environment_member(authed(
+                EnvironmentMemberRequest {
+                    environment_id: env.to_string(),
+                    username: "bob".into(),
+                },
+                &admin,
+            ))
+            .await
+            .unwrap();
+        let add = |t: &str, tag: &str| {
+            authed(
+                AddEndpointTagRequest {
+                    endpoint_id: ep.to_string(),
+                    tag: tag.into(),
+                },
+                t,
+            )
+        };
+        let rem = |t: &str, tag: &str| {
+            authed(
+                RemoveEndpointTagRequest {
+                    endpoint_id: ep.to_string(),
+                    tag: tag.into(),
+                },
+                t,
+            )
+        };
+        let watch = |t: &str, add: &[&str], exclude: &[&str]| {
+            authed(
+                SetEndpointWatchedServicesRequest {
+                    endpoint_id: ep.to_string(),
+                    add: add.iter().map(|s| s.to_string()).collect(),
+                    exclude: exclude.iter().map(|s| s.to_string()).collect(),
+                },
+                t,
+            )
+        };
+        let entry = |detail: serde_json::Value| {
+            (
+                "bob".to_string(),
+                Some(env),
+                Some(ep),
+                "a".to_string(),
+                detail,
+            )
+        };
+
+        // Refused calls: no access, invalid tag/names, tag limit.
+        let before = audit_count(&pool).await;
+        assert!(client.add_endpoint_tag(add(&carol, "db")).await.is_err());
+        assert!(client.remove_endpoint_tag(rem(&carol, "db")).await.is_err());
+        assert!(client
+            .set_endpoint_watched_services(watch(&carol, &["redis"], &[]))
+            .await
+            .is_err());
+        assert!(client.add_endpoint_tag(add(&bob, "  ")).await.is_err());
+        assert!(client
+            .set_endpoint_watched_services(watch(&bob, &[""], &[]))
+            .await
+            .is_err());
+        // Removing an absent tag is a no-op.
+        client.remove_endpoint_tag(rem(&bob, "db")).await.unwrap();
+        assert_eq!(audit_count(&pool).await, before);
+
+        client.add_endpoint_tag(add(&bob, " db ")).await.unwrap();
+        // Adding an existing tag is a no-op.
+        client.add_endpoint_tag(add(&bob, "db")).await.unwrap();
+        assert_eq!(
+            audit_of(&pool, audit::ADD_ENDPOINT_TAG).await,
+            [entry(serde_json::json!({"tag": "db"}))]
+        );
+        client.remove_endpoint_tag(rem(&bob, " db ")).await.unwrap();
+        assert_eq!(
+            audit_of(&pool, audit::REMOVE_ENDPOINT_TAG).await,
+            [entry(serde_json::json!({"tag": "db"}))]
+        );
+
+        // The 20-tag limit writes nothing.
+        for i in 0..20 {
+            client
+                .add_endpoint_tag(add(&bob, &format!("t{i}")))
+                .await
+                .unwrap();
+        }
+        let before = audit_count(&pool).await;
+        assert!(client.add_endpoint_tag(add(&bob, "extra")).await.is_err());
+        assert_eq!(audit_count(&pool).await, before);
+
+        // Watched services: one entry per successful call, even when unchanged.
+        client
+            .set_endpoint_watched_services(watch(&bob, &["redis"], &["cron"]))
+            .await
+            .unwrap();
+        client
+            .set_endpoint_watched_services(watch(&bob, &["redis"], &["cron"]))
+            .await
+            .unwrap();
+        let calls = audit_of(&pool, audit::SET_ENDPOINT_WATCHED_SERVICES).await;
+        let want = entry(serde_json::json!({"add": ["redis"], "exclude": ["cron"]}));
+        assert_eq!(calls, [want.clone(), want]);
+
+        // Visibility: a member and an Admin see the Endpoint entries; a non-member does not.
+        let count = |entries: Vec<AuditEntry>| {
+            entries
+                .iter()
+                .filter(|e| e.action == audit::SET_ENDPOINT_WATCHED_SERVICES)
+                .count()
+        };
+        for (token, n) in [(&bob, 2), (&admin, 2), (&carol, 0)] {
+            let entries = client
+                .list_audit_log(audit_page(None, 100, "", token))
+                .await
+                .unwrap()
+                .into_inner()
+                .entries;
+            assert_eq!(count(entries), n);
+        }
+        let details: String =
+            sqlx::query_scalar("SELECT string_agg(detail::text, '') FROM audit_log")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(!details.contains(PASSWORD) && !details.contains("password"));
     }
 }
