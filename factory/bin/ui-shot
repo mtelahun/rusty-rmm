@@ -1,0 +1,85 @@
+#!/usr/bin/env node
+// Signs in to a `ui-server up` instance and screenshots pages at desktop and phone width.
+//
+// Usage:
+//   ui-shot <job-id> <port> <out-dir> <route>... [--user admin|viewer]
+//
+// A route is the part after `#`, e.g. `/`, `/environments`, `/operators`, `/software`,
+// `/audit`, `/endpoints/<id>`. Each route gives <out-dir>/<name>-desktop.png (1280 wide) and
+// <name>-phone.png (390 wide), full page. Console errors and failed requests are printed.
+// The browser trusts only the test Server's own certificate (pinned by key) and accepts
+// confirm() dialogs. It never clicks anything but the sign-in button.
+//
+// Needs playwright-core (any 1.x with a matching Chromium in ~/.cache/ms-playwright). It is
+// looked up in ~/.cache/rusty-rmm-factory/ui-tools, then in npx's cache.
+"use strict";
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+
+function die(msg) {
+  console.error(`ui-shot: ${msg}`);
+  process.exit(1);
+}
+
+function findPlaywright() {
+  const roots = [path.join(os.homedir(), ".cache/rusty-rmm-factory/ui-tools/node_modules")];
+  const npx = path.join(os.homedir(), ".npm/_npx");
+  if (fs.existsSync(npx)) {
+    for (const d of fs.readdirSync(npx)) roots.push(path.join(npx, d, "node_modules"));
+  }
+  for (const root of roots) {
+    const dir = path.join(root, "playwright-core");
+    if (fs.existsSync(path.join(dir, "package.json"))) return require(dir);
+  }
+  die("playwright-core not found; install it with " +
+    "`npm install --prefix ~/.cache/rusty-rmm-factory/ui-tools playwright-core` (ask the user first)");
+}
+
+async function main() {
+  const args = process.argv.slice(2);
+  let user = "admin";
+  const u = args.indexOf("--user");
+  if (u >= 0) user = args.splice(u, 2)[1];
+  const [job, port, outDir, ...routes] = args;
+  if (!routes.length) die("usage: ui-shot <job-id> <port> <out-dir> <route>... [--user admin|viewer]");
+  const state = path.join(os.homedir(), ".cache/rusty-rmm-factory/ui-server", `${job}-${port}`);
+  const infoFile = path.join(state, "info.json");
+  if (!fs.existsSync(infoFile)) die(`no running instance: run factory/bin/ui-server up ${job} ${port}`);
+  const info = JSON.parse(fs.readFileSync(infoFile, "utf8"));
+  if (!info.users) die("the instance did not finish starting; run ui-server up again");
+  const password = fs.readFileSync(info.users[user], "utf8").trim();
+  fs.mkdirSync(outDir, { recursive: true });
+
+  const { chromium } = findPlaywright();
+  const browser = await chromium.launch({
+    args: [`--ignore-certificate-errors-spki-list=${info.spki_sha256}`],
+  });
+  try {
+    for (const [width, height, label] of [[1280, 800, "desktop"], [390, 844, "phone"]]) {
+      const page = await browser.newPage({ viewport: { width, height } });
+      page.on("dialog", (d) => d.accept());
+      page.on("console", (m) => m.type() === "error" && console.log(`console error (${label}): ${m.text()}`));
+      page.on("requestfailed", (r) => console.log(`request failed (${label}): ${r.url()} ${r.failure()?.errorText}`));
+      await page.goto(info.url);
+      await page.getByLabel("Username").fill(user);
+      await page.getByLabel("Password").fill(password);
+      await page.getByRole("button", { name: "Log in" }).click();
+      await page.getByRole("button", { name: "Log out" }).waitFor({ timeout: 15000 });
+      for (const route of routes) {
+        await page.goto(`${info.url}/#${route}`);
+        await page.waitForLoadState("networkidle");
+        await page.waitForTimeout(500);
+        const name = route.replace(/^\/+|\/+$/g, "").replace(/[^A-Za-z0-9_-]+/g, "_") || "endpoints";
+        const file = path.join(outDir, `${name}-${label}.png`);
+        await page.screenshot({ path: file, fullPage: true });
+        console.log(file);
+      }
+      await page.close();
+    }
+  } finally {
+    await browser.close();
+  }
+}
+
+main().catch((e) => die(e.stack || String(e)));
