@@ -9552,7 +9552,7 @@ mod tests {
     }
 
     #[sqlx::test]
-    async fn migration_0033_folds_update_policy_audit_into_audit_log(pool: PgPool) {
+    async fn migration_0037_folds_update_policy_audit_into_audit_log(pool: PgPool) {
         sqlx::query(
             "CREATE TABLE update_policy_audit (
                  id bigserial PRIMARY KEY, environment_id uuid NOT NULL, operator_username text NOT NULL,
@@ -9585,7 +9585,7 @@ mod tests {
             .unwrap();
         }
         sqlx::raw_sql(include_str!(
-            "../migrations/0033_fold_update_policy_audit.sql"
+            "../migrations/0037_fold_update_policy_audit.sql"
         ))
         .execute(&pool)
         .await
