@@ -10650,6 +10650,10 @@ mod tests {
             .unwrap();
         let admin = login(&mut client, "admin", PASSWORD).await.unwrap();
         let bob = login(&mut client, "bob", PASSWORD).await.unwrap();
+        sqlx::query("DELETE FROM audit_log")
+            .execute(&pool)
+            .await
+            .unwrap();
         let sh = Interpreter::Sh;
         client
             .create_script(authed(script_req("disk", sh, "secret-ish body", 0), &admin))
