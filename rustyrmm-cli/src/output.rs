@@ -292,11 +292,15 @@ pub fn render_software_matches(matches: &[InstalledSoftwareMatch], json: bool) -
     t.render(json)
 }
 
-/// Software search results counted per version, in API order.
+/// Software search results counted per package and version, in API order.
 pub fn render_software_versions(versions: &[VersionCount], json: bool) -> String {
-    let mut t = Table::new(&["version", "endpoint count"]);
+    let mut t = Table::new(&["package", "version", "endpoint count"]);
     for v in versions {
-        t.row(vec![safe(&v.version), v.endpoint_count.to_string()]);
+        t.row(vec![
+            safe(&v.name),
+            safe(&v.version),
+            v.endpoint_count.to_string(),
+        ]);
     }
     t.render(json)
 }
@@ -559,16 +563,19 @@ mod tests {
 
     #[test]
     fn software_versions_table_and_json() {
-        let v = [("3.0", 2), ("3.1", 1)].map(|(version, n)| VersionCount {
-            version: version.into(),
-            endpoint_count: n,
-        });
+        let v =
+            [("openssl", "3.0", 2), ("libssl3", "3.1", 1)].map(|(name, version, n)| VersionCount {
+                name: name.into(),
+                version: version.into(),
+                endpoint_count: n,
+            });
         let t = render_software_versions(&v, false);
         let mut lines = t.lines();
         let head: Vec<_> = lines.next().unwrap().split_whitespace().collect();
-        assert_eq!(head, ["version", "endpoint", "count"]);
-        assert!(lines.next().unwrap().starts_with("3.0"));
+        assert_eq!(head, ["package", "version", "endpoint", "count"]);
+        assert!(lines.next().unwrap().starts_with("openssl"));
         let j: Value = serde_json::from_str(&render_software_versions(&v, true)).unwrap();
+        assert_eq!(j[0]["package"], "openssl");
         assert_eq!(j[0]["version"], "3.0");
         assert_eq!(j[1]["endpoint_count"], "1");
     }

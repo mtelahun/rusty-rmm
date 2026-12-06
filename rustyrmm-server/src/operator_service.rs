@@ -1635,15 +1635,15 @@ impl OperatorService for OperatorApi {
         let (environment_id, pattern) = self
             .software_filter(&operator, &req.environment, name)
             .await?;
-        let rows: Vec<(String, i64)> = sqlx::query_as(
-            "SELECT s.version, COUNT(DISTINCT s.endpoint_id)
+        let rows: Vec<(String, String, i64)> = sqlx::query_as(
+            "SELECT s.name, s.version, COUNT(DISTINCT s.endpoint_id)
              FROM installed_software s
              JOIN endpoints e ON e.id = s.endpoint_id
              WHERE lower(s.name) LIKE '%' || lower($1) || '%' ESCAPE '\\'
                AND ($2::uuid IS NULL OR e.environment_id = $2)
                AND ($3 OR e.environment_id IN (SELECT environment_id FROM environment_members WHERE operator_id = $4))
-             GROUP BY s.version
-             ORDER BY s.version",
+             GROUP BY s.name, s.version
+             ORDER BY s.name, s.version",
         )
         .bind(&pattern)
         .bind(environment_id)
@@ -1655,7 +1655,8 @@ impl OperatorService for OperatorApi {
         Ok(Response::new(GroupInstalledSoftwareByVersionResponse {
             versions: rows
                 .into_iter()
-                .map(|(version, n)| VersionCount {
+                .map(|(name, version, n)| VersionCount {
+                    name,
                     version,
                     endpoint_count: n as u32,
                 })
@@ -5993,30 +5994,46 @@ mod tests {
                     r.into_inner()
                         .versions
                         .into_iter()
-                        .map(|v| (v.version, v.endpoint_count))
+                        .map(|v| (v.name, v.version, v.endpoint_count))
                         .collect::<Vec<_>>()
                 })
             }
         };
-        let owned = |v: &[(&str, u32)]| -> Vec<(String, u32)> {
-            v.iter().map(|(a, b)| ((*a).to_string(), *b)).collect()
+        let owned = |v: &[(&str, &str, u32)]| -> Vec<(String, String, u32)> {
+            v.iter()
+                .map(|(a, b, c)| ((*a).to_string(), (*b).to_string(), *c))
+                .collect()
         };
 
         assert_eq!(
             group(&admin, "SSL", "").await.unwrap(),
-            owned(&[("2.9", 1), ("3.0", 3), ("3.1", 1)])
+            owned(&[
+                ("libssl3", "3.0", 1),
+                ("libssl3", "3.1", 1),
+                ("openssl", "3.0", 2),
+                ("OpenSSL", "2.9", 1),
+                ("OpenSSL", "3.0", 1),
+            ])
         );
         assert_eq!(
             group(&admin, "ssl", "prod").await.unwrap(),
-            owned(&[("2.9", 1), ("3.0", 1)])
+            owned(&[("OpenSSL", "2.9", 1), ("OpenSSL", "3.0", 1)])
         );
         assert_eq!(
             group(&admin, "ssl", &lab.to_string()).await.unwrap(),
-            owned(&[("3.0", 2), ("3.1", 1)])
+            owned(&[
+                ("libssl3", "3.0", 1),
+                ("libssl3", "3.1", 1),
+                ("openssl", "3.0", 2)
+            ])
         );
         assert_eq!(
             group(&eve, "ssl", "").await.unwrap(),
-            owned(&[("3.0", 2), ("3.1", 1)]),
+            owned(&[
+                ("libssl3", "3.0", 1),
+                ("libssl3", "3.1", 1),
+                ("openssl", "3.0", 2)
+            ]),
             "only her Environment"
         );
         for name in ["", "  "] {
