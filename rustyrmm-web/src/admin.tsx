@@ -831,17 +831,20 @@ function InstallCommands({ created, onDismiss }: { created: CreatePairingTokenRe
 }
 
 /** An email address with an Edit button; saving calls onSaved so the parent can reload. */
-function EmailEditor({ username, email, onSaved, onSessionEnded }: { username: string; email: string; onSaved: () => void; onSessionEnded: () => void }) {
+function EmailEditor({ username, email, onSaved, onSessionEnded, onStart, clearSignal }: { username: string; email: string; onSaved: () => void; onSessionEnded: () => void; onStart: () => void; clearSignal: number }) {
   const [editing, setEditing] = useState(false);
   const [value, setValue] = useState(email);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const failed = failHandler(onSessionEnded, setError);
+  useEffect(() => {
+    setError("");
+  }, [clearSignal]);
 
   const save = (e: Event) => {
     e.preventDefault();
+    onStart();
     setBusy(true);
-    setError("");
     api
       .setOperatorEmail({ username, email: value })
       .then(() => {
@@ -903,13 +906,16 @@ function EmailEditor({ username, email, onSaved, onSessionEnded }: { username: s
 }
 
 /** A Reset password button per Operator; opens an inline form. A successful reset calls onReset. */
-function ResetPassword({ username, isSelf, onReset, onSessionEnded }: { username: string; isSelf: boolean; onReset: () => void; onSessionEnded: () => void }) {
+function ResetPassword({ username, isSelf, onReset, onSessionEnded, onStart, clearSignal }: { username: string; isSelf: boolean; onReset: () => void; onSessionEnded: () => void; onStart: () => void; clearSignal: number }) {
   const [open, setOpen] = useState(false);
   const [value, setValue] = useState("");
   const [shown, setShown] = useState(false);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const failed = failHandler(onSessionEnded, setError);
+  useEffect(() => {
+    setError("");
+  }, [clearSignal]);
 
   const close = () => {
     setOpen(false);
@@ -919,8 +925,8 @@ function ResetPassword({ username, isSelf, onReset, onSessionEnded }: { username
   };
   const submit = (e: Event) => {
     e.preventDefault();
+    onStart();
     setBusy(true);
-    setError("");
     api
       .resetPassword({ username, newPassword: value })
       .then(() => {
@@ -1010,7 +1016,19 @@ export function Operators({ isAdmin, onSessionEnded }: { isAdmin: boolean; onSes
   const [toggled, setToggled] = useState("");
   const [toggleError, setToggleError] = useState("");
   const [toggling, setToggling] = useState("");
+  const [clearSignal, setClearSignal] = useState(0); // Bumped so the child forms clear their own errors.
   const failed = failHandler(onSessionEnded, setError);
+
+  const clearMessages = () => {
+    setError("");
+    setAdded("");
+    setChangeError("");
+    setChanged(false);
+    setResetDone("");
+    setToggled("");
+    setToggleError("");
+    setClearSignal((n) => n + 1);
+  };
 
   const load = () => {
     api
@@ -1032,8 +1050,7 @@ export function Operators({ isAdmin, onSessionEnded }: { isAdmin: boolean; onSes
 
   const changePassword = (e: Event) => {
     e.preventDefault();
-    setChanged(false);
-    setChangeError("");
+    clearMessages();
     if (confirm !== newPassword) {
       setChangeError("New passwords do not match.");
       return;
@@ -1055,8 +1072,7 @@ export function Operators({ isAdmin, onSessionEnded }: { isAdmin: boolean; onSes
 
   const toggle = (o: OperatorInfo) => {
     if (!o.disabled && !window.confirm(`Disable ${o.username}? They will be signed out and unable to sign in.`)) return;
-    setToggled("");
-    setToggleError("");
+    clearMessages();
     setToggling(o.username);
     (o.disabled ? api.enableOperator({ username: o.username }) : api.disableOperator({ username: o.username }))
       .then(() => {
@@ -1075,9 +1091,8 @@ export function Operators({ isAdmin, onSessionEnded }: { isAdmin: boolean; onSes
 
   const submit = (e: Event) => {
     e.preventDefault();
-    setAdded("");
+    clearMessages();
     setBusy(true);
-    setError("");
     api
       .addOperator({ username, password, email })
       .then(() => {
@@ -1097,7 +1112,7 @@ export function Operators({ isAdmin, onSessionEnded }: { isAdmin: boolean; onSes
   return (
     <main>
       <h2>Your email address</h2>
-      {me && <EmailEditor key={me.email} username={me.username} email={me.email} onSaved={load} onSessionEnded={onSessionEnded} />}
+      {me && <EmailEditor key={me.email} username={me.username} email={me.email} onSaved={load} onSessionEnded={onSessionEnded} onStart={clearMessages} clearSignal={clearSignal} />}
       <h2>Change your password</h2>
       <form class="stack" onSubmit={changePassword}>
           <label>
@@ -1175,7 +1190,7 @@ export function Operators({ isAdmin, onSessionEnded }: { isAdmin: boolean; onSes
                   <tr key={o.username}>
                     <td>{o.username}</td>
                     <td>
-                      <EmailEditor key={o.email ?? ""} username={o.username} email={o.email ?? ""} onSaved={load} onSessionEnded={onSessionEnded} />
+                      <EmailEditor key={o.email ?? ""} username={o.username} email={o.email ?? ""} onSaved={load} onSessionEnded={onSessionEnded} onStart={clearMessages} clearSignal={clearSignal} />
                     </td>
                     <td>{o.isAdmin ? "Yes" : ""}</td>
                     <td>{o.disabled ? "Disabled" : "Active"}</td>
@@ -1187,6 +1202,8 @@ export function Operators({ isAdmin, onSessionEnded }: { isAdmin: boolean; onSes
                           setResetDone(o.username);
                         }}
                         onSessionEnded={onSessionEnded}
+                        onStart={clearMessages}
+                        clearSignal={clearSignal}
                       />
                     </td>
                     <td>
