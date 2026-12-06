@@ -147,7 +147,7 @@ export function RunOnEnvironment({ environment, failed }: { environment: Environ
       {confirming ? (
         <div class="stack">
           <p>
-            Run this script on {environment.name} ({interpreterLabel}), {chosenMode ? `${count} chosen Endpoints` : `all ${count} Endpoints`}?
+            Run this script on {environment.name} ({interpreterLabel}), {chosenMode ? (count === 1 ? "the 1 chosen Endpoint" : `${count} chosen Endpoints`) : count === 1 ? "the 1 Endpoint" : `all ${count} Endpoints`}?
           </p>
           <p class="muted">Offline and Revoked Endpoints are skipped, never queued.</p>
           <div>
