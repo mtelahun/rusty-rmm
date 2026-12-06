@@ -4,7 +4,9 @@
 // Every OS's mapping is compiled and unit-tested everywhere, but each OS calls only its own.
 #![allow(dead_code)]
 
-use std::path::{Path, PathBuf};
+#[cfg(not(windows))]
+use std::path::Path;
+use std::path::PathBuf;
 
 /// Searched in order. `/usr/local/bin` is often user-writable on macOS (Homebrew).
 const UNIX_DIRS: &[&str] = if cfg!(target_os = "macos") {
