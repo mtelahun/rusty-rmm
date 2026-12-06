@@ -10650,10 +10650,12 @@ mod tests {
             .unwrap();
         let admin = login(&mut client, "admin", PASSWORD).await.unwrap();
         let bob = login(&mut client, "bob", PASSWORD).await.unwrap();
-        sqlx::query("DELETE FROM audit_log")
-            .execute(&pool)
-            .await
-            .unwrap();
+        // Sign-ins are audited too; this test is about Script changes only.
+        let script_rows = || async {
+            let mut rows = audit_rows(&pool).await;
+            rows.retain(|r| r.1 != audit::LOGIN);
+            rows
+        };
         let sh = Interpreter::Sh;
         client
             .create_script(authed(script_req("disk", sh, "secret-ish body", 0), &admin))
@@ -10668,7 +10670,7 @@ mod tests {
             .create_script(authed(script_req("y", sh, "x", 0), &bob))
             .await
             .is_err());
-        assert_eq!(audit_rows(&pool).await.len(), 1);
+        assert_eq!(script_rows().await.len(), 1);
         client
             .update_script(authed(
                 script_req("disk", Interpreter::Bash, "b", 0),
@@ -10681,7 +10683,7 @@ mod tests {
             .await
             .unwrap();
 
-        let rows = audit_rows(&pool).await;
+        let rows = script_rows().await;
         let actions: Vec<_> = rows.iter().map(|r| r.1.as_str()).collect();
         assert_eq!(
             actions,
@@ -10707,7 +10709,9 @@ mod tests {
                     .unwrap()
                     .into_inner()
                     .entries
-                    .len()
+                    .iter()
+                    .filter(|e| e.action != audit::LOGIN)
+                    .count()
             }
         };
         assert_eq!(seen(&admin).await, 3);
