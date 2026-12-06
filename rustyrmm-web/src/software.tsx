@@ -13,6 +13,7 @@ export function Software({ onSessionEnded }: { onSessionEnded: () => void }) {
   const [query, setQuery] = useState<Query | undefined>(undefined);
   const [matches, setMatches] = useState<InstalledSoftwareMatch[] | undefined>(undefined);
   const [grouped, setGrouped] = useState(false);
+  const [groupedResult, setGroupedResult] = useState(false);
   const [versions, setVersions] = useState<VersionCount[] | undefined>(undefined);
   const [next, setNext] = useState("");
   const [loading, setLoading] = useState(false);
@@ -77,6 +78,7 @@ export function Software({ onSessionEnded }: { onSessionEnded: () => void }) {
     const q = { ...query!, version: v };
     setVersion(v);
     setGrouped(false);
+    setGroupedResult(false);
     setQuery(q);
     setVersions(undefined);
     setMatches(undefined);
@@ -97,6 +99,7 @@ export function Software({ onSessionEnded }: { onSessionEnded: () => void }) {
     setMatches(undefined);
     setVersions(undefined);
     setNext("");
+    setGroupedResult(grouped);
     if (grouped) runGrouped(q);
     else run(q, "");
   };
@@ -129,7 +132,7 @@ export function Software({ onSessionEnded }: { onSessionEnded: () => void }) {
             ))}
           </select>
         </label>
-        <label>
+        <label class="check">
           <input
             type="checkbox"
             checked={grouped}
@@ -153,7 +156,7 @@ export function Software({ onSessionEnded }: { onSessionEnded: () => void }) {
       )}
       {!query ? (
         <p class="muted">Enter a package name to search installed software.</p>
-      ) : grouped ? (
+      ) : groupedResult ? (
         versions === undefined ? (
           loading && <p class="muted">Loading…</p>
         ) : versions.length === 0 ? (
