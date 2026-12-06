@@ -661,6 +661,17 @@ enum EndpointCmd {
         action: TagAction,
         tag: String,
     },
+    /// Set the services this Endpoint watches beyond or despite its Environment's list; replaces
+    /// both lists, so give none to clear them.
+    Watch {
+        endpoint: String,
+        /// Also watch this service (repeatable).
+        #[arg(long)]
+        add: Vec<String>,
+        /// Do not watch this service, even if the Environment does (repeatable).
+        #[arg(long)]
+        exclude: Vec<String>,
+    },
     Revoke {
         endpoint: String,
     },
@@ -1306,8 +1317,33 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     println!("{}", t.render(json));
                 }
                 EndpointCmd::Show { endpoint } => {
-                    let e = endpoint_by_ref(&mut api, &endpoint).await?;
+                    // The list call leaves out the watched services; GetEndpoint has them.
+                    let id = endpoint_by_ref(&mut api, &endpoint).await?.id;
+                    let e = api
+                        .client
+                        .get_endpoint(api.req(GetEndpointRequest { id }))
+                        .await
+                        .map_err(status)?
+                        .into_inner();
                     println!("{}", details(&endpoint_fields(e), json));
+                }
+                EndpointCmd::Watch {
+                    endpoint,
+                    add,
+                    exclude,
+                } => {
+                    let endpoint_id = endpoint_by_ref(&mut api, &endpoint).await?.id;
+                    let e = api
+                        .client
+                        .set_endpoint_watched_services(api.req(SetEndpointWatchedServicesRequest {
+                            endpoint_id,
+                            add,
+                            exclude,
+                        }))
+                        .await
+                        .map_err(status)?
+                        .into_inner();
+                    println!("watched services: {}", e.watched_services.join(", "));
                 }
                 EndpointCmd::Tag {
                     endpoint,
@@ -2695,6 +2731,12 @@ fn endpoint_fields(e: Endpoint) -> Vec<(&'static str, String)> {
         ("online", yes_no(e.online)),
         ("revoked", yes_no(e.revoked)),
         ("tags", e.tags.join(", ")),
+        ("watched services added", e.watched_services_add.join(", ")),
+        (
+            "watched services excluded",
+            e.watched_services_exclude.join(", "),
+        ),
+        ("watched services", e.watched_services.join(", ")),
         ("last seen", time(e.last_seen_at.as_ref())),
         ("paired", time(e.paired_at.as_ref())),
         ("os", format!("{} ({})", os.name, os.family)),
@@ -3194,6 +3236,20 @@ mod tests {
             get(&endpoint_fields(e), "reboot required").as_deref(),
             Some("yes")
         );
+    }
+
+    #[test]
+    fn watched_services_in_endpoint_fields() {
+        let f = endpoint_fields(Endpoint {
+            watched_services_add: vec!["redis".into()],
+            watched_services_exclude: vec!["sshd".into()],
+            watched_services: vec!["nginx".into(), "redis".into()],
+            ..Default::default()
+        });
+        let get = |k: &str| f.iter().find(|(n, _)| *n == k).unwrap().1.clone();
+        assert_eq!(get("watched services added"), "redis");
+        assert_eq!(get("watched services excluded"), "sshd");
+        assert_eq!(get("watched services"), "nginx, redis");
     }
 
     #[test]

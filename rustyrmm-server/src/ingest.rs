@@ -198,7 +198,7 @@ pub async fn sample(pool: &PgPool, endpoint_id: Uuid, s: &Sample) -> sqlx::Resul
 }
 
 /// Keeps the latest state of each watched service the Sample reports and counts consecutive
-/// stopped reports. Names off the Environment's watch list are ignored, and dropped if stored.
+/// stopped reports. Names off the Endpoint's watch list are ignored, and dropped if stored.
 async fn services(pool: &PgPool, endpoint_id: Uuid, states: &[ServiceState]) -> sqlx::Result<()> {
     let (names, statuses): (Vec<&str>, Vec<i16>) = states
         .iter()
@@ -209,8 +209,7 @@ async fn services(pool: &PgPool, endpoint_id: Uuid, states: &[ServiceState]) -> 
         .unzip();
     sqlx::query(
         "WITH watched AS (
-             SELECT env.watched_services AS names FROM endpoints e
-             JOIN environments env ON env.id = e.environment_id WHERE e.id = $1),
+             SELECT endpoint_watched_services($1) AS names),
          gone AS (
              DELETE FROM endpoint_services
              WHERE endpoint_id = $1 AND name <> ALL (SELECT unnest(names) FROM watched))

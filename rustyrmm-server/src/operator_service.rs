@@ -746,6 +746,7 @@ impl OperatorService for OperatorApi {
         .into_iter()
         .map(|(name, status)| ServiceState { name, status })
         .collect();
+        self.fill_watched_services(&mut endpoint).await?;
         Ok(Response::new(endpoint))
     }
 
@@ -814,6 +815,43 @@ impl OperatorService for OperatorApi {
         let mut endpoint = [self.endpoint(row)];
         self.fill_compliance(&mut endpoint).await?;
         let [endpoint] = endpoint;
+        Ok(Response::new(endpoint))
+    }
+
+    async fn set_endpoint_watched_services(
+        &self,
+        req: Request<SetEndpointWatchedServicesRequest>,
+    ) -> Result<Response<Endpoint>, Status> {
+        let operator = authenticate(&self.pool, &req).await?;
+        let req = req.into_inner();
+        let id = parse_id(&req.endpoint_id, "endpoint_id")?;
+        self.require_endpoint(&operator, id).await?;
+        let add = rustyrmm_proto::clean_service_names(req.add).map_err(Status::invalid_argument)?;
+        let exclude =
+            rustyrmm_proto::clean_service_names(req.exclude).map_err(Status::invalid_argument)?;
+        let found = sqlx::query(
+            "UPDATE endpoints SET watched_services_add = $2, watched_services_exclude = $3
+             WHERE id = $1",
+        )
+        .bind(id)
+        .bind(add)
+        .bind(exclude)
+        .execute(&self.pool)
+        .await
+        .map_err(internal)?
+        .rows_affected();
+        if found == 0 {
+            return Err(no_endpoint());
+        }
+        let row: EndpointRow = sqlx::query_as(&format!("{ENDPOINT_SELECT} WHERE e.id = $1"))
+            .bind(id)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(internal)?;
+        let mut endpoint = [self.endpoint(row)];
+        self.fill_compliance(&mut endpoint).await?;
+        let [mut endpoint] = endpoint;
+        self.fill_watched_services(&mut endpoint).await?;
         Ok(Response::new(endpoint))
     }
 
@@ -3524,7 +3562,28 @@ impl OperatorApi {
             latest_agent_update: None,
             tags: Vec::new(),
             services: Vec::new(),
+            watched_services_add: Vec::new(),
+            watched_services_exclude: Vec::new(),
+            watched_services: Vec::new(),
         }
+    }
+
+    /// Fills the Endpoint's watched-service overrides and effective list.
+    async fn fill_watched_services(&self, endpoint: &mut Endpoint) -> Result<(), Status> {
+        let id = parse_id(&endpoint.id, "id")?;
+        (
+            endpoint.watched_services_add,
+            endpoint.watched_services_exclude,
+            endpoint.watched_services,
+        ) = sqlx::query_as(
+            "SELECT watched_services_add, watched_services_exclude, endpoint_watched_services(id)
+             FROM endpoints WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(internal)?;
+        Ok(())
     }
 
     async fn agent_update(&self, id: Uuid) -> Result<AgentUpdateRecord, Status> {
@@ -6836,6 +6895,59 @@ mod tests {
             (e.alerts_enabled, e.offline_threshold_minutes),
             (true, None)
         );
+
+        // Watched services: members only, validated, replaced as a whole.
+        let watch = |token: &str, add: &[&str], exclude: &[&str]| {
+            authed(
+                SetEndpointWatchedServicesRequest {
+                    endpoint_id: ep.to_string(),
+                    add: add.iter().map(|s| s.to_string()).collect(),
+                    exclude: exclude.iter().map(|s| s.to_string()).collect(),
+                },
+                token,
+            )
+        };
+        assert_eq!(
+            code(
+                client
+                    .set_endpoint_watched_services(watch(&carol, &["redis"], &[]))
+                    .await
+            ),
+            tonic::Code::PermissionDenied
+        );
+        for (add, exclude) in [(&["bad name"][..], &[][..]), (&[][..], &["-x"][..])] {
+            assert_eq!(
+                code(
+                    client
+                        .set_endpoint_watched_services(watch(&bob, add, exclude))
+                        .await
+                ),
+                tonic::Code::InvalidArgument
+            );
+        }
+        let many: Vec<String> = (0..1000).map(|i| format!("svc{i}")).collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        assert_eq!(
+            code(
+                client
+                    .set_endpoint_watched_services(watch(&bob, &many, &[]))
+                    .await
+            ),
+            tonic::Code::InvalidArgument
+        );
+        let get = |token: &str| authed(GetEndpointRequest { id: ep.to_string() }, token);
+        let e = client.get_endpoint(get(&bob)).await.unwrap().into_inner();
+        assert!(e.watched_services_add.is_empty() && e.watched_services_exclude.is_empty());
+        let e = client
+            .set_endpoint_watched_services(watch(&bob, &["redis"], &["sshd.service"]))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(e.watched_services_add, ["redis"]);
+        let e = client.get_endpoint(get(&bob)).await.unwrap().into_inner();
+        assert_eq!(e.watched_services_add, ["redis"]);
+        assert_eq!(e.watched_services_exclude, ["sshd.service"]);
+        assert_eq!(e.watched_services, ["redis"]);
     }
 
     #[sqlx::test]

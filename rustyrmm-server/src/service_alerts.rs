@@ -60,7 +60,7 @@ pub async fn check_service_alerts<'a>(
     let open: Vec<Row> = sqlx::query_as(
         "SELECT e.id AS endpoint_id, e.environment_id, env.name AS environment_name, e.hostname,
                 a.detail AS service, a.id AS alert_id,
-                e.alerts_enabled AND e.revoked_at IS NULL AND a.detail = ANY(env.watched_services)
+                e.alerts_enabled AND e.revoked_at IS NULL AND a.detail = ANY(endpoint_watched_services(e.id))
                     AS active,
                 CASE WHEN x.reported_at > $2 THEN x.status END AS status
          FROM alerts a
@@ -76,7 +76,7 @@ pub async fn check_service_alerts<'a>(
     let down: Vec<Row> = sqlx::query_as(
         "SELECT e.id AS endpoint_id, e.environment_id, env.name AS environment_name, e.hostname,
                 s.name AS service, NULL::uuid AS alert_id,
-                e.alerts_enabled AND e.revoked_at IS NULL AND s.name = ANY(env.watched_services)
+                e.alerts_enabled AND e.revoked_at IS NULL AND s.name = ANY(endpoint_watched_services(e.id))
                     AS active,
                 s.status
          FROM endpoint_services s
@@ -354,6 +354,63 @@ mod tests {
             report(&pool, ep, &[("nginx", Stopped)]).await;
         }
         assert_eq!(check(&pool).await, 1);
+    }
+
+    async fn effective(pool: &PgPool, ep: Uuid) -> Vec<String> {
+        sqlx::query_scalar("SELECT endpoint_watched_services($1)")
+            .bind(ep)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    #[sqlx::test]
+    async fn effective_list_is_env_plus_additions_minus_exclusions(pool: PgPool) {
+        let ep = setup(&pool).await;
+        assert_eq!(effective(&pool, ep).await, ["nginx", "sshd"]);
+        sqlx::query(
+            "UPDATE endpoints SET watched_services_add = '{redis,cron}',
+             watched_services_exclude = '{sshd,cron}'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(effective(&pool, ep).await, ["nginx", "redis"]);
+    }
+
+    #[sqlx::test]
+    async fn endpoint_overrides_drive_ingest_and_alerts(pool: PgPool) {
+        let ep = setup(&pool).await;
+        for _ in 0..2 {
+            report(&pool, ep, &[("nginx", Stopped), ("sshd", Stopped)]).await;
+        }
+        assert_eq!(check(&pool).await, 2);
+        sqlx::query(
+            "UPDATE endpoints SET watched_services_add = '{redis}',
+             watched_services_exclude = '{sshd}'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        // The open sshd Alert resolves; the added redis opens one; sshd's state is dropped.
+        for _ in 0..2 {
+            report(&pool, ep, &[("redis", Stopped), ("sshd", Stopped)]).await;
+        }
+        assert_eq!(check(&pool).await, 2);
+        assert_eq!(
+            alerts(&pool).await,
+            [
+                ("nginx".to_string(), true),
+                ("redis".to_string(), true),
+                ("sshd".to_string(), false)
+            ]
+        );
+        let mut names: Vec<String> = sqlx::query_scalar("SELECT name FROM endpoint_services")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        names.sort();
+        assert_eq!(names, ["nginx", "redis"]);
     }
 
     #[sqlx::test]
