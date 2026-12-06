@@ -248,6 +248,7 @@ pub async fn set_admin(
 /// email; the last enabled Admin can't be disabled. Repeating either is a no-op.
 pub async fn set_disabled(
     pool: &PgPool,
+    actor: &str,
     username: &str,
     disabled: bool,
 ) -> Result<(), SetAdminError> {
@@ -261,18 +262,41 @@ pub async fn set_disabled(
     if disabled && admins.len() == 1 && admins[0] == username {
         return Err(SetAdminError::LastAdmin);
     }
-    let id: Option<Uuid> = sqlx::query_scalar(
-        "UPDATE operators
-         SET disabled_at = CASE WHEN $2 THEN coalesce(disabled_at, now()) END
-         WHERE username = $1 RETURNING id",
-    )
-    .bind(username)
-    .bind(disabled)
-    .fetch_optional(&mut *tx)
-    .await?;
-    let Some(id) = id else {
+    let old: Option<(Uuid, bool)> =
+        sqlx::query_as("SELECT id, disabled_at IS NOT NULL FROM operators WHERE username = $1")
+            .bind(username)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some((id, was_disabled)) = old else {
         return Err(SetAdminError::NoSuchOperator(username.to_owned()));
     };
+    sqlx::query(
+        "UPDATE operators
+         SET disabled_at = CASE WHEN $2 THEN coalesce(disabled_at, now()) END
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(disabled)
+    .execute(&mut *tx)
+    .await?;
+    if was_disabled != disabled {
+        crate::audit::record(
+            &mut *tx,
+            crate::audit::Entry {
+                actor,
+                action: if disabled {
+                    crate::audit::DISABLE_OPERATOR
+                } else {
+                    crate::audit::ENABLE_OPERATOR
+                },
+                environment_id: None,
+                target_id: Some(id),
+                target_name: username,
+                detail: serde_json::json!({}),
+            },
+        )
+        .await?;
+    }
     if disabled {
         sqlx::query(
             "UPDATE operator_sessions SET revoked_at = now()

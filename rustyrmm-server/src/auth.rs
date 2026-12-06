@@ -318,7 +318,7 @@ mod tests {
         }
         let bearer_req = |t: &str| with(&[("authorization", &format!("Bearer {t}"))], false);
 
-        crate::operators::set_disabled(&pool, "bob", true)
+        crate::operators::set_disabled(&pool, "admin", "bob", true)
             .await
             .unwrap();
         let live: i64 = sqlx::query_scalar(
@@ -344,7 +344,7 @@ mod tests {
         assert_eq!(err.code(), tonic::Code::Unauthenticated);
         assert_eq!(err.message(), "wrong username or password");
 
-        crate::operators::set_disabled(&pool, "bob", false)
+        crate::operators::set_disabled(&pool, "admin", "bob", false)
             .await
             .unwrap();
         try_login(&pool, &l, "bob", "right password").await.unwrap();

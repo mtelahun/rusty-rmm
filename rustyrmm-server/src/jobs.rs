@@ -1155,7 +1155,7 @@ mod tests {
             .bind(id)
         };
         queued(bob).execute(&pool).await.unwrap();
-        crate::operators::set_disabled(&pool, "bob", true)
+        crate::operators::set_disabled(&pool, "admin", "bob", true)
             .await
             .unwrap();
         assert_eq!(count(&pool, "SELECT count(*) FROM email_outbox").await, 0);
@@ -1177,7 +1177,7 @@ mod tests {
         assert_eq!(per_operator(bob).fetch_one(&pool).await.unwrap(), 0);
         assert_eq!(per_operator(alice).fetch_one(&pool).await.unwrap(), 2);
 
-        crate::operators::set_disabled(&pool, "bob", false)
+        crate::operators::set_disabled(&pool, "admin", "bob", false)
             .await
             .unwrap();
         seen_endpoint(&pool, env, now, 60).await;
