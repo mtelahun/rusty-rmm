@@ -1,0 +1,233 @@
+#!/usr/bin/env python3
+"""A throwaway Server for one job's UI review: the job branch's build, seeded, signed in.
+
+Usage:
+  ui-server up <job-id> <port>     build the job's worktree, start Postgres, the Server and an Agent
+  ui-server down <job-id> <port>   stop all of it and delete its state
+
+Run the main checkout's copy (factory/bin/ui-server), never the worktree's.
+The Operator port (web UI and API) is <port>; the Agent port is <port> + 20000; Postgres
+gets a free port. Everything lives in ~/.cache/rusty-rmm-factory/ui-server/<job-id>-<port>/,
+and `up` writes info.json there for factory/bin/ui-shot. `up` removes a stale instance with
+the same job id and port first, so a killed reviewer never blocks the next one.
+
+Seed: Environments `lab` and `office`, one Agent paired into `lab` (this machine, Online),
+watched services on `lab` (one missing, so a service down Alert opens), a saved Script, and
+Operators `admin` (Admin) and `viewer` (not an Admin, no Environments). Passwords are
+generated and kept in 0600 files next to info.json.
+"""
+
+import base64
+import hashlib
+import json
+import os
+import pty
+import secrets
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+CACHE = Path.home() / ".cache" / "rusty-rmm-factory"
+
+
+def die(msg):
+    print(f"ui-server: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def run(cmd, **kw):
+    r = subprocess.run(cmd, capture_output=True, text=True, **kw)
+    if r.returncode != 0:
+        die(f"{' '.join(map(str, cmd[:4]))} failed:\n{r.stdout[-2000:]}{r.stderr[-2000:]}")
+    return r.stdout
+
+
+def names(job, port):
+    state = CACHE / "ui-server" / f"{job}-{port}"
+    return state, f"rrmm-ui-{job}-{port}"
+
+
+def down(job, port):
+    state, container = names(job, port)
+    info = state / "info.json"
+    if info.exists():
+        for pid in json.loads(info.read_text()).get("pids", []):
+            try:
+                os.killpg(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+    subprocess.run(["docker", "rm", "-f", container], capture_output=True)
+    shutil.rmtree(state, ignore_errors=True)
+
+
+def pty_add_operator(server, env, user, email, password):
+    """`operator add` reads the password from a terminal only."""
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.environ.update(env)
+        os.execv(server, [server, "operator", "add", user, email])
+    out = b""
+    for prompt in (b"Password: ", b"Confirm password: "):
+        while prompt not in out:
+            chunk = os.read(fd, 1024)
+            if not chunk:
+                die(f"operator add {user}: {out.decode(errors='replace')}")
+            out += chunk
+        os.write(fd, (password + "\n").encode())
+    try:
+        while os.read(fd, 1024):
+            pass
+    except OSError:
+        pass
+    _, status = os.waitpid(pid, 0)
+    if status != 0:
+        die(f"operator add {user} failed")
+
+
+def spawn(cmd, log, env=None):
+    return subprocess.Popen(
+        cmd, stdout=open(log, "w"), stderr=subprocess.STDOUT, env=env, start_new_session=True
+    ).pid
+
+
+def wait_for(what, check, secs=60):
+    end = time.time() + secs
+    while time.time() < end:
+        if check():
+            return
+        time.sleep(1)
+    die(f"timed out waiting for {what}")
+
+
+def up(job, port):
+    worktree = REPO / ".worktrees" / job
+    if not worktree.is_dir():
+        die(f"no worktree at {worktree}")
+    down(job, port)
+    state, container = names(job, port)
+    state.mkdir(parents=True)
+    os.chmod(state, 0o700)
+    agent_port = port + 20000
+
+    # The job branch's build, in the same target dir as the gate so it reuses that build.
+    web = worktree / "rustyrmm-web"
+    if not (web / "node_modules").is_dir():
+        run(["npm", "ci", "--no-audit", "--no-fund"], cwd=web)
+    run(["npm", "run", "build"], cwd=web)
+    target = CACHE / "targets" / job
+    env = {**os.environ, "CARGO_TARGET_DIR": str(target)}
+    run(["cargo", "build", "--locked", "-p", "rustyrmm-server", "-p", "rustyrmm-agent",
+         "-p", "rustyrmm-cli"], cwd=worktree, env=env)
+    server, agent, cli = (str(target / "debug" / b) for b in
+                          ("rustyrmm-server", "rustyrmm-agent", "rustyrmm"))
+
+    # A throwaway CA and a leaf for localhost; the browser pins the leaf's key (ui-shot).
+    os.chdir(state)
+    ec = ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes"]
+    run(["openssl", "req", "-x509", *ec, "-keyout", "ca.key", "-out", "ca.pem", "-days", "2",
+         "-subj", "/CN=rustyrmm-ui-review-ca"])
+    run(["openssl", "req", *ec, "-keyout", "key.pem", "-out", "leaf.csr", "-subj", "/CN=localhost"])
+    Path("ext").write_text("subjectAltName=DNS:localhost,IP:127.0.0.1\nbasicConstraints=CA:FALSE\n"
+                           "extendedKeyUsage=serverAuth\n")
+    run(["openssl", "x509", "-req", "-in", "leaf.csr", "-CA", "ca.pem", "-CAkey", "ca.key",
+         "-CAcreateserial", "-out", "leaf.pem", "-days", "2", "-extfile", "ext"])
+    Path("cert.pem").write_text(Path("leaf.pem").read_text() + Path("ca.pem").read_text())
+    spki = run(["openssl", "x509", "-in", "leaf.pem", "-pubkey", "-noout"])
+    der = subprocess.run(["openssl", "pkey", "-pubin", "-outform", "DER"], input=spki.encode(),
+                         capture_output=True, check=True).stdout
+    spki_hash = base64.b64encode(hashlib.sha256(der).digest()).decode()
+
+    pids = []
+
+    def save(**extra):
+        (state / "info.json").write_text(json.dumps({"pids": pids, **extra}, indent=2))
+
+    save()
+    pg_pw = secrets.token_hex(12)
+    run(["docker", "run", "-d", "--rm", "--name", container, "-e", f"POSTGRES_PASSWORD={pg_pw}",
+         "-p", "127.0.0.1::5432", "postgres:17"])
+    pg_port = run(["docker", "port", container, "5432/tcp"]).strip().rsplit(":", 1)[1]
+    wait_for("Postgres", lambda: subprocess.run(
+        ["docker", "exec", container, "pg_isready", "-U", "postgres", "-h", "127.0.0.1"],
+        capture_output=True).returncode == 0)
+    db = {"DATABASE_URL": f"postgres://postgres:{pg_pw}@127.0.0.1:{pg_port}/postgres"}
+
+    log = state / "server.log"
+    pids.append(spawn([server, "serve", "--agent-name", "localhost",
+                       "--agent-listen", f"127.0.0.1:{agent_port}",
+                       "--operator-listen", f"127.0.0.1:{port}",
+                       "--operator-cert", "cert.pem", "--operator-key", "key.pem",
+                       "--state-dir", str(state / "server-state"),
+                       "--heartbeat-secs", "10", "--offline-after-secs", "30", "--sample-secs", "10",
+                       "--public-url", f"https://localhost:{port}"],
+                      log, env={**os.environ, **db}))
+    save()
+    wait_for("the Server", lambda: "Operator port listening" in log.read_text())
+    fingerprint = next(line.split()[-1] for line in log.read_text().splitlines()
+                       if "CA fingerprint" in line)
+
+    users = {}
+    for user, email in (("admin", "admin@example.test"), ("viewer", "viewer@example.test")):
+        pw = secrets.token_urlsafe(18)
+        f = state / f"{user}.pw"
+        f.write_text(pw)
+        os.chmod(f, 0o600)
+        pty_add_operator(server, db, user, email, pw)
+        users[user] = str(f)
+
+    # The CLI keeps its session under HOME; give it its own so the user's is never touched.
+    home = state / "home"
+    home.mkdir()
+    cli_env = {**os.environ, "HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config"),
+               "XDG_DATA_HOME": str(home / ".local/share")}
+    url = f"https://localhost:{port}"
+
+    def rr(*args, **kw):
+        return run([cli, *args], env=cli_env, **kw)
+
+    rr("login", url, "--username", "admin", "--password-stdin", "--ca-cert", "ca.pem",
+       input=Path(users["admin"]).read_text())
+    rr("env", "create", "lab")
+    rr("env", "create", "office")
+    secret = json.loads(rr("--json", "pairing-token", "create", "lab"))["secret"]
+    run([agent, "pair", secret, "--server", f"localhost:{agent_port}",
+         "--ca-fingerprint", fingerprint, "--state-dir", str(state / "agent")])
+    pids.append(spawn([agent, "run", "--state-dir", str(state / "agent")], state / "agent.log"))
+    save()
+    rr("env", "watch-services", "lab", "--watch-service", "cron.service",
+       "--watch-service", "no-such-svc.service")
+    rr("script", "add", "disk-usage", "--interpreter", "sh", "-c", "df -h /")
+    wait_for("the Agent to come Online",
+             lambda: json.loads(rr("--json", "endpoint", "list", "--online")))
+    endpoint_id = json.loads(rr("--json", "endpoint", "list"))[0]["id"]
+    wait_for("the service down Alert", lambda: json.loads(rr("--json", "alert", "list")), 240)
+
+    info = {"url": url, "agent_port": agent_port, "container": container, "endpoint_id": endpoint_id,
+            "spki_sha256": spki_hash, "users": users, "server_log": str(log)}
+    save(**info)
+    print(f"ui-server: {url} is up for {job}")
+    print(f"  sign in as admin or viewer; passwords: {users['admin']}, {users['viewer']}")
+    print(f"  the Endpoint's page is /endpoints/{endpoint_id}")
+    print(f"  screenshots: factory/bin/ui-shot {job} {port} <out-dir> <route>...")
+    print(f"  stop: factory/bin/ui-server down {job} {port}")
+
+
+def main():
+    if len(sys.argv) != 4 or sys.argv[1] not in ("up", "down"):
+        die(__doc__.split("\n\n")[1])
+    job, port = sys.argv[2], int(sys.argv[3])
+    try:
+        up(job, port) if sys.argv[1] == "up" else down(job, port)
+    except SystemExit:
+        if sys.argv[1] == "up":
+            print(f"ui-server: setup failed; logs are in {names(job, port)[0]} until "
+                  f"`ui-server down {job} {port}`", file=sys.stderr)
+        raise
+
+
+if __name__ == "__main__":
+    main()
