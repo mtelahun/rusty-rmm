@@ -165,7 +165,7 @@ rustyrmm pairing-token create Home
 
 After 5 wrong passwords for a username, or 20 wrong passwords from one IP address, further logins from that username or IP address are locked for 15 minutes. Restarting the Server clears the locks.
 
-The command prints one-liners for Linux/macOS and Windows. Run the right one on the Endpoint; it installs the Agent, pairs it and installs its service. On Windows, run it in PowerShell as Administrator: Pairing restricts the state directory (`C:\ProgramData\RustyRMM`) to SYSTEM and Administrators, and fails otherwise. The web UI shows the Endpoint in its Environment within a minute. The token is shown only once.
+The command prints one-liners for Linux/macOS and Windows. Run the right one on the Endpoint; it installs the Agent, pairs it and installs its service. On Windows, run it in PowerShell as Administrator (required): the service runs from `%ProgramFiles%\RustyRMM\rustyrmm-agent.exe`, which only Administrators and SYSTEM can write (`.cargo\bin` holds only the installer's first run), and Pairing restricts the state directory (`C:\ProgramData\RustyRMM`) to SYSTEM and Administrators, and fails otherwise. The web UI shows the Endpoint in its Environment within a minute. The token is shown only once.
 
 ## 11. Upgrading
 
@@ -237,4 +237,7 @@ Windows (PowerShell as Administrator):
 [Net.ServicePointManager]::SecurityProtocol = 'Tls12'; irm https://github.com/mtelahun/rusty-rmm/releases/download/v0.3.0/rustyrmm-agent-installer.ps1 | iex
 & "$env:USERPROFILE\.cargo\bin\rustyrmm-agent.exe" uninstall-service
 & "$env:USERPROFILE\.cargo\bin\rustyrmm-agent.exe" install-service
+sc qc rustyrmm-agent   # BINARY_PATH_NAME should be under Program Files
 ```
+
+On Windows a plain `install-service` also works (the uninstall above is optional): it stops the service, copies the Agent to `%ProgramFiles%\RustyRMM`, re-points the service there and starts it. An old Agent registered from `.cargo\bin` cannot self-update until it has run `install-service` once.

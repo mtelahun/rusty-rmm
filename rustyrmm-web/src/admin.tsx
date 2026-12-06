@@ -801,7 +801,7 @@ function InstallCommands({ created, onDismiss }: { created: CreatePairingTokenRe
   const commands: [string, string][] = [
     ["Linux / macOS", `curl --proto '=https' --tlsv1.2 -LsSf ${RELEASES}/rustyrmm-agent-installer.sh | sh && sudo ~/.cargo/bin/rustyrmm-agent ${pair}`],
     [
-      "Windows (admin PowerShell)",
+      "Windows (admin PowerShell; the Agent runs from %ProgramFiles%\\RustyRMM, .cargo\\bin is only the installer's first run)",
       `[Net.ServicePointManager]::SecurityProtocol = 'Tls12'; irm ${RELEASES}/rustyrmm-agent-installer.ps1 | iex; & "$env:USERPROFILE\\.cargo\\bin\\rustyrmm-agent.exe" ${pair}`,
     ],
   ];

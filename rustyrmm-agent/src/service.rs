@@ -16,10 +16,16 @@ pub const NEEDRESTART_CONF_PATH: &str = "/etc/needrestart/conf.d/rustyrmm.conf";
 /// apt installs): the install runs apart from the Agent, but the Agent reports its outcome.
 pub const NEEDRESTART_CONF: &str = "$nrconf{override_rc}{qr(^rustyrmm-agent\\.service$)} = 0;\n";
 
+/// The Windows service binary under `program_files` (the `ProgramFiles` variable, if set).
+fn windows_installed_binary(program_files: Option<&str>) -> PathBuf {
+    let root = program_files.unwrap_or(r"C:\Program Files");
+    PathBuf::from(format!(r"{root}\RustyRMM\rustyrmm-agent.exe"))
+}
+
 /// Where the service's copy of the binary lives.
 pub fn installed_binary() -> PathBuf {
     if cfg!(windows) {
-        PathBuf::from(r"C:\Program Files\RustyRMM\rustyrmm-agent.exe")
+        windows_installed_binary(std::env::var("ProgramFiles").ok().as_deref())
     } else {
         PathBuf::from("/usr/local/bin/rustyrmm-agent")
     }
@@ -29,6 +35,9 @@ pub fn installed_binary() -> PathBuf {
 pub fn install(state_dir: &Path) -> anyhow::Result<()> {
     Paired::load(state_dir)?; // Only a paired Agent can run as a service.
     let exe = installed_binary();
+    // Before any copy: lock the folder, and stop a service whose exe would be locked.
+    #[cfg(windows)]
+    os::prepare(&exe)?;
     copy_self_to(&exe)?;
     os::install(&exe, state_dir)
 }
@@ -208,6 +217,39 @@ mod os {
     use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
     use windows_service::{define_windows_service, service_dispatcher};
 
+    /// Limits the folder of `exe` to SYSTEM and Administrators, then stops an installed service
+    /// (Windows locks its running exe against replacement).
+    pub fn prepare(exe: &Path) -> anyhow::Result<()> {
+        let dir = exe.parent().expect("absolute path");
+        crate::state::restrict_dir(dir).map_err(|e| {
+            anyhow::anyhow!(
+                "could not limit access to {} to Administrators and SYSTEM: {e:#}",
+                dir.display()
+            )
+        })?;
+        let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
+        if let Ok(service) = manager.open_service(
+            SERVICE_NAME,
+            ServiceAccess::QUERY_STATUS | ServiceAccess::STOP,
+        ) {
+            stop(&service)?;
+        }
+        Ok(())
+    }
+
+    fn stop(service: &windows_service::service::Service) -> anyhow::Result<()> {
+        if service.query_status()?.current_state != ServiceState::Stopped {
+            service.stop()?;
+            for _ in 0..50 {
+                if service.query_status()?.current_state == ServiceState::Stopped {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+        Ok(())
+    }
+
     pub fn install(exe: &Path, state_dir: &Path) -> anyhow::Result<()> {
         // The state directory holds the Agent key: SYSTEM and Administrators only.
         crate::state::restrict_dir(state_dir)?;
@@ -228,8 +270,15 @@ mod os {
             account_name: None, // LocalSystem
             account_password: None,
         };
-        let service =
-            manager.create_service(&info, ServiceAccess::CHANGE_CONFIG | ServiceAccess::START)?;
+        let access = ServiceAccess::CHANGE_CONFIG | ServiceAccess::START;
+        // An existing service (maybe registered from `.cargo\bin`) is re-pointed at `exe`.
+        let service = match manager.open_service(SERVICE_NAME, access) {
+            Ok(service) => {
+                service.change_config(&info)?;
+                service
+            }
+            Err(_) => manager.create_service(&info, access)?,
+        };
         service.set_description("Keeps this Endpoint connected to its RustyRMM Server.")?;
         service.start::<&str>(&[])?;
         Ok(())
@@ -244,15 +293,7 @@ mod os {
             Ok(s) => s,
             Err(_) => return Ok(()), // Not installed.
         };
-        if service.query_status()?.current_state != ServiceState::Stopped {
-            service.stop()?;
-            for _ in 0..50 {
-                if service.query_status()?.current_state == ServiceState::Stopped {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(200));
-            }
-        }
+        stop(&service)?;
         service.delete()?;
         Ok(())
     }
@@ -318,6 +359,21 @@ mod os {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_binary_is_under_program_files() {
+        let exe = |pf| windows_installed_binary(pf).to_string_lossy().into_owned();
+        assert_eq!(
+            exe(Some(r"D:\Apps")),
+            r"D:\Apps\RustyRMM\rustyrmm-agent.exe"
+        );
+        assert_eq!(exe(None), r"C:\Program Files\RustyRMM\rustyrmm-agent.exe");
+        #[cfg(not(windows))]
+        assert_eq!(
+            installed_binary(),
+            PathBuf::from("/usr/local/bin/rustyrmm-agent")
+        );
+    }
 
     #[test]
     fn copies_the_running_binary_byte_for_byte() {
