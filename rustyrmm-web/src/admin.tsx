@@ -1007,6 +1007,9 @@ export function Operators({ isAdmin, onSessionEnded }: { isAdmin: boolean; onSes
   const [changed, setChanged] = useState(false);
   const [changing, setChanging] = useState(false);
   const [resetDone, setResetDone] = useState("");
+  const [toggled, setToggled] = useState("");
+  const [toggleError, setToggleError] = useState("");
+  const [toggling, setToggling] = useState("");
   const failed = failHandler(onSessionEnded, setError);
 
   const load = () => {
@@ -1047,6 +1050,26 @@ export function Operators({ isAdmin, onSessionEnded }: { isAdmin: boolean; onSes
       .catch(failHandler(onSessionEnded, setChangeError))
       .finally(() => {
         setChanging(false);
+      });
+  };
+
+  const toggle = (o: OperatorInfo) => {
+    if (!o.disabled && !window.confirm(`Disable ${o.username}? They will be signed out and unable to sign in.`)) return;
+    setToggled("");
+    setToggleError("");
+    setToggling(o.username);
+    (o.disabled ? api.enableOperator({ username: o.username }) : api.disableOperator({ username: o.username }))
+      .then(() => {
+        if (!o.disabled && o.username === me?.username) {
+          onSessionEnded();
+          return;
+        }
+        setToggled(`${o.disabled ? "Enabled" : "Disabled"} ${o.username}.`);
+        load();
+      })
+      .catch(failHandler(onSessionEnded, setToggleError))
+      .finally(() => {
+        setToggling("");
       });
   };
 
@@ -1128,6 +1151,12 @@ export function Operators({ isAdmin, onSessionEnded }: { isAdmin: boolean; onSes
         <>
           <h2>Operators</h2>
           {resetDone && <p role="status">Password reset for {resetDone}.</p>}
+          {toggled && <p role="status">{toggled}</p>}
+          {toggleError && (
+            <p class="error" role="alert">
+              {toggleError}
+            </p>
+          )}
           {operators && (
             <div class="scroll">
             <table>
@@ -1136,7 +1165,9 @@ export function Operators({ isAdmin, onSessionEnded }: { isAdmin: boolean; onSes
                   <th>Username</th>
                   <th>Email</th>
                   <th>Admin</th>
+                  <th>Status</th>
                   <th>Password</th>
+                  <th>Access</th>
                 </tr>
               </thead>
               <tbody>
@@ -1147,6 +1178,7 @@ export function Operators({ isAdmin, onSessionEnded }: { isAdmin: boolean; onSes
                       <EmailEditor key={o.email ?? ""} username={o.username} email={o.email ?? ""} onSaved={load} onSessionEnded={onSessionEnded} />
                     </td>
                     <td>{o.isAdmin ? "Yes" : ""}</td>
+                    <td>{o.disabled ? "Disabled" : "Active"}</td>
                     <td>
                       <ResetPassword
                         username={o.username}
@@ -1156,6 +1188,18 @@ export function Operators({ isAdmin, onSessionEnded }: { isAdmin: boolean; onSes
                         }}
                         onSessionEnded={onSessionEnded}
                       />
+                    </td>
+                    <td>
+                      <button
+                        type="button"
+                        aria-label={`${o.disabled ? "Enable" : "Disable"} ${o.username}`}
+                        disabled={toggling === o.username}
+                        onClick={() => {
+                          toggle(o);
+                        }}
+                      >
+                        {o.disabled ? "Enable" : "Disable"}
+                      </button>
                     </td>
                   </tr>
                 ))}
