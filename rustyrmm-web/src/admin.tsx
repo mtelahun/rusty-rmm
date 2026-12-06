@@ -1,4 +1,4 @@
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useLayoutEffect, useState } from "preact/hooks";
 import { timestampDate } from "@bufbuild/protobuf/wkt";
 import type { CreatePairingTokenResponse, Environment, EnvironmentWebhook, OperatorInfo, PairingToken } from "./gen/rustyrmm/operator/v1/operator_pb";
 import { AuditLog } from "./audit";
@@ -837,7 +837,7 @@ function EmailEditor({ username, email, onSaved, onSessionEnded, onStart, clearS
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const failed = failHandler(onSessionEnded, setError);
-  useEffect(() => {
+  useLayoutEffect(() => {
     setError("");
   }, [clearSignal]);
 
@@ -913,7 +913,7 @@ function ResetPassword({ username, isSelf, onReset, onSessionEnded, onStart, cle
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const failed = failHandler(onSessionEnded, setError);
-  useEffect(() => {
+  useLayoutEffect(() => {
     setError("");
   }, [clearSignal]);
 
