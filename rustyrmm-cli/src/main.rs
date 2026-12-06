@@ -14,8 +14,8 @@ use tonic::Status;
 
 use output::{
     alert_details, bytes, details, parse_duration, parse_until, render_alerts,
-    render_notifications, render_software, render_software_matches, render_updates, safe, time,
-    watched_services_details, Table,
+    render_notifications, render_software, render_software_matches, render_software_versions,
+    render_updates, safe, time, watched_services_details, Table,
 };
 use session::{connect, server_url, Api, Saved};
 
@@ -204,6 +204,9 @@ enum SoftwareCmd {
         /// Only this Environment (name or id).
         #[arg(long)]
         environment: Option<String>,
+        /// Count Endpoints per version instead of listing them.
+        #[arg(long, conflicts_with = "version")]
+        by_version: bool,
     },
 }
 
@@ -1476,6 +1479,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     name,
                     version,
                     environment,
+                    by_version,
                 },
         } => {
             let mut api = Api::from_saved().await?;
@@ -1483,29 +1487,40 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 Some(e) => environment_id(&mut api, &e).await?,
                 None => String::new(),
             };
-            let mut all = Vec::new();
-            let mut page_token = String::new();
-            loop {
-                let req = api.req(SearchInstalledSoftwareRequest {
-                    name: name.clone(),
-                    version: version.clone().unwrap_or_default(),
-                    environment: environment.clone(),
-                    page_size: 0,
-                    page_token,
-                });
+            if by_version {
+                let req = api.req(GroupInstalledSoftwareByVersionRequest { name, environment });
                 let r = api
                     .client
-                    .search_installed_software(req)
+                    .group_installed_software_by_version(req)
                     .await
                     .map_err(access)?
                     .into_inner();
-                all.extend(r.matches);
-                if r.next_page_token.is_empty() {
-                    break;
+                println!("{}", render_software_versions(&r.versions, json));
+            } else {
+                let mut all = Vec::new();
+                let mut page_token = String::new();
+                loop {
+                    let req = api.req(SearchInstalledSoftwareRequest {
+                        name: name.clone(),
+                        version: version.clone().unwrap_or_default(),
+                        environment: environment.clone(),
+                        page_size: 0,
+                        page_token,
+                    });
+                    let r = api
+                        .client
+                        .search_installed_software(req)
+                        .await
+                        .map_err(access)?
+                        .into_inner();
+                    all.extend(r.matches);
+                    if r.next_page_token.is_empty() {
+                        break;
+                    }
+                    page_token = r.next_page_token;
                 }
-                page_token = r.next_page_token;
+                println!("{}", render_software_matches(&all, json));
             }
-            println!("{}", render_software_matches(&all, json));
         }
         Cmd::Audit {
             command: AuditCmd::List { env },
@@ -3011,6 +3026,16 @@ mod tests {
         ])
         .is_ok());
         assert!(parse(&["software", "search"]).is_err());
+        assert!(parse(&["software", "search", "ssl", "--by-version"]).is_ok());
+        assert!(parse(&[
+            "software",
+            "search",
+            "ssl",
+            "--by-version",
+            "--version",
+            "1"
+        ])
+        .is_err());
     }
 
     #[test]
