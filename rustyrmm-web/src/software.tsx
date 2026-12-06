@@ -74,8 +74,9 @@ export function Software({ onSessionEnded }: { onSessionEnded: () => void }) {
       });
   };
 
-  const pick = (v: string) => {
-    const q = { ...query!, version: v };
+  const pick = (n: string, v: string) => {
+    const q = { ...query!, name: n, version: v };
+    setName(n);
     setVersion(v);
     setGrouped(false);
     setGroupedResult(false);
@@ -166,15 +167,17 @@ export function Software({ onSessionEnded }: { onSessionEnded: () => void }) {
             <table>
               <thead>
                 <tr>
+                  <th>Package</th>
                   <th>Version</th>
                   <th>Endpoints</th>
                 </tr>
               </thead>
               <tbody>
                 {versions.map((v) => (
-                  <tr key={v.version}>
+                  <tr key={`${v.name}\0${v.version}`}>
+                    <td>{v.name}</td>
                     <td>
-                      <button type="button" onClick={() => pick(v.version)}>
+                      <button type="button" onClick={() => pick(v.name, v.version)}>
                         {v.version}
                       </button>
                     </td>

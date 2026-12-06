@@ -818,13 +818,15 @@ message GroupInstalledSoftwareByVersionRequest {
   string environment = 2;
 }
 
+// Distinct Endpoints with the package `name` at `version`.
 message VersionCount {
   string version = 1;
   uint32 endpoint_count = 2;
+  string name = 3;
 }
 
 message GroupInstalledSoftwareByVersionResponse {
-  // Ordered by version.
+  // One row per package name and version, ordered by package name, then version.
   repeated VersionCount versions = 1;
 }
 
