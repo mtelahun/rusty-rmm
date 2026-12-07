@@ -25,7 +25,7 @@ Create the `valencermm` user, then install the binary from the release installer
 ```sh
 useradd --system --no-create-home --shell /usr/sbin/nologin valencermm
 curl --proto '=https' --tlsv1.2 -LsSf \
-  https://github.com/mtelahun/valence-rmm/releases/download/v0.3.0/valencermm-server-installer.sh \
+  https://github.com/mtelahun/valence-rmm/releases/download/v0.4.0/valencermm-server-installer.sh \
   | CARGO_HOME=/opt/valencermm INSTALLER_NO_MODIFY_PATH=1 sh
 /opt/valencermm/bin/valencermm-server --version
 ```
@@ -175,7 +175,7 @@ As root, rerun the installer with the new release's version, then restart. The S
 
 ```sh
 curl --proto '=https' --tlsv1.2 -LsSf \
-  https://github.com/mtelahun/valence-rmm/releases/download/v0.3.0/valencermm-server-installer.sh \
+  https://github.com/mtelahun/valence-rmm/releases/download/v0.4.0/valencermm-server-installer.sh \
   | CARGO_HOME=/opt/valencermm INSTALLER_NO_MODIFY_PATH=1 sh
 systemctl restart valencermm-server
 /opt/valencermm/bin/valencermm-server --version
@@ -225,7 +225,7 @@ Linux/macOS:
 
 ```sh
 curl --proto '=https' --tlsv1.2 -LsSf \
-  https://github.com/mtelahun/valence-rmm/releases/download/v0.3.0/valencermm-agent-installer.sh | sh
+  https://github.com/mtelahun/valence-rmm/releases/download/v0.4.0/valencermm-agent-installer.sh | sh
 sudo ~/.cargo/bin/valencermm-agent uninstall-service
 sudo ~/.cargo/bin/valencermm-agent install-service
 /usr/local/bin/valencermm-agent --version
@@ -234,7 +234,7 @@ sudo ~/.cargo/bin/valencermm-agent install-service
 Windows (PowerShell as Administrator):
 
 ```powershell
-[Net.ServicePointManager]::SecurityProtocol = 'Tls12'; irm https://github.com/mtelahun/valence-rmm/releases/download/v0.3.0/valencermm-agent-installer.ps1 | iex
+[Net.ServicePointManager]::SecurityProtocol = 'Tls12'; irm https://github.com/mtelahun/valence-rmm/releases/download/v0.4.0/valencermm-agent-installer.ps1 | iex
 & "$env:USERPROFILE\.cargo\bin\valencermm-agent.exe" uninstall-service
 & "$env:USERPROFILE\.cargo\bin\valencermm-agent.exe" install-service
 sc qc valencermm-agent   # BINARY_PATH_NAME should be under Program Files
