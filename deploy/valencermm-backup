@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Nightly backup: pg_dump + the Server state dir (holds the CA key) to restic.
+# Needs RESTIC_REPOSITORY, RESTIC_PASSWORD and the S3 keys in the environment.
+set -euo pipefail
+
+dump_dir=/var/backups/valencermm
+install -d -m 0700 "$dump_dir"
+sudo -u postgres pg_dump --format=custom valencermm > "$dump_dir/valencermm.dump"
+
+# Fixed --host so snapshots stay in one group if the VM is rebuilt.
+restic backup --host valencermm "$dump_dir" /var/lib/valencermm
+restic forget --host valencermm --keep-daily 14 --prune

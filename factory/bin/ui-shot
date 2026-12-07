@@ -11,7 +11,7 @@
 // confirm() dialogs. It never clicks anything but the sign-in button.
 //
 // Needs playwright-core (any 1.x with a matching Chromium in ~/.cache/ms-playwright). It is
-// looked up in ~/.cache/rusty-rmm-factory/ui-tools, then in npx's cache.
+// looked up in ~/.cache/valence-rmm-factory/ui-tools, then in npx's cache.
 "use strict";
 const fs = require("fs");
 const os = require("os");
@@ -23,7 +23,7 @@ function die(msg) {
 }
 
 function findPlaywright() {
-  const roots = [path.join(os.homedir(), ".cache/rusty-rmm-factory/ui-tools/node_modules")];
+  const roots = [path.join(os.homedir(), ".cache/valence-rmm-factory/ui-tools/node_modules")];
   const npx = path.join(os.homedir(), ".npm/_npx");
   if (fs.existsSync(npx)) {
     for (const d of fs.readdirSync(npx)) roots.push(path.join(npx, d, "node_modules"));
@@ -33,7 +33,7 @@ function findPlaywright() {
     if (fs.existsSync(path.join(dir, "package.json"))) return require(dir);
   }
   die("playwright-core not found; install it with " +
-    "`npm install --prefix ~/.cache/rusty-rmm-factory/ui-tools playwright-core` (ask the user first)");
+    "`npm install --prefix ~/.cache/valence-rmm-factory/ui-tools playwright-core` (ask the user first)");
 }
 
 async function main() {
@@ -43,7 +43,7 @@ async function main() {
   if (u >= 0) user = args.splice(u, 2)[1];
   const [job, port, outDir, ...routes] = args;
   if (!routes.length) die("usage: ui-shot <job-id> <port> <out-dir> <route>... [--user admin|viewer]");
-  const state = path.join(os.homedir(), ".cache/rusty-rmm-factory/ui-server", `${job}-${port}`);
+  const state = path.join(os.homedir(), ".cache/valence-rmm-factory/ui-server", `${job}-${port}`);
   const infoFile = path.join(state, "info.json");
   if (!fs.existsSync(infoFile)) die(`no running instance: run factory/bin/ui-server up ${job} ${port}`);
   const info = JSON.parse(fs.readFileSync(infoFile, "utf8"));

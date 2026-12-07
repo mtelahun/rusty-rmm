@@ -132,7 +132,7 @@ jobs:
         with:
           "node-version": 24
       - name: "Build the web UI"
-        run: "npm --prefix rustyrmm-web ci && npm --prefix rustyrmm-web run build"
+        run: "npm --prefix valencermm-web ci && npm --prefix valencermm-web run build"
       - name: Install dist
         run: ${{ matrix.install_dist.run }}
       # Get the dist-manifest

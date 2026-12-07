@@ -1,0 +1,1219 @@
+syntax = "proto3";
+
+// Served on the Server's Operator port (public-CA TLS, tonic-web), so every
+// call is unary. Authentication: `authorization: Bearer <token>` metadata, or
+// for grpc-web requests the session cookie set by Login.
+// Errors use standard gRPC codes: UNAVAILABLE (Endpoint Offline),
+// UNAUTHENTICATED, NOT_FOUND, INVALID_ARGUMENT, DEADLINE_EXCEEDED,
+// PERMISSION_DENIED (not an Admin, or not a member of the Environment) and
+// FAILED_PRECONDITION (removing the last Admin).
+// All ids are Server-generated UUIDv7 strings.
+package valencermm.operator.v1;
+
+import "google/protobuf/duration.proto";
+import "google/protobuf/timestamp.proto";
+import "valencermm/common/v1/common.proto";
+
+service OperatorService {
+  rpc Login(LoginRequest) returns (LoginResponse);
+  rpc Logout(LogoutRequest) returns (LogoutResponse);
+  // Admin only.
+  rpc AddOperator(AddOperatorRequest) returns (AddOperatorResponse);
+  // The calling Operator.
+  rpc WhoAmI(WhoAmIRequest) returns (WhoAmIResponse);
+  // The target Operator or an Admin; otherwise PERMISSION_DENIED. INVALID_ARGUMENT for a bad
+  // address, ALREADY_EXISTS when another Operator has it (compared ignoring case), NOT_FOUND for
+  // an unknown username.
+  rpc SetOperatorEmail(SetOperatorEmailRequest) returns (SetOperatorEmailResponse);
+  // The calling Operator. INVALID_ARGUMENT for a wrong current password or a short new one. Ends
+  // the Operator's other sign-in sessions; the calling one stays.
+  rpc ChangePassword(ChangePasswordRequest) returns (ChangePasswordResponse);
+  // The rest of the Operator management RPCs are Admin only.
+  rpc ListOperators(ListOperatorsRequest) returns (ListOperatorsResponse);
+  // Idempotent. FAILED_PRECONDITION when removing the last Admin.
+  rpc SetAdmin(SetAdminRequest) returns (SetAdminResponse);
+  // Disabled Operators can't sign in; disabling ends their sessions and drops their queued email.
+  // Both idempotent. NOT_FOUND for an unknown username, FAILED_PRECONDITION when disabling the
+  // last enabled Admin.
+  rpc DisableOperator(DisableOperatorRequest) returns (DisableOperatorResponse);
+  rpc EnableOperator(EnableOperatorRequest) returns (EnableOperatorResponse);
+  // NOT_FOUND for an unknown username, INVALID_ARGUMENT for a short new password. Ends all of the
+  // Operator's sign-in sessions, the caller's too when it resets its own password.
+  rpc ResetPassword(ResetPasswordRequest) returns (ResetPasswordResponse);
+  // Both idempotent.
+  rpc AddEnvironmentMember(EnvironmentMemberRequest) returns (EnvironmentMemberResponse);
+  rpc RemoveEnvironmentMember(EnvironmentMemberRequest) returns (EnvironmentMemberResponse);
+
+  rpc CreateEnvironment(CreateEnvironmentRequest) returns (Environment);
+  rpc UpdateEnvironment(UpdateEnvironmentRequest) returns (Environment);
+  // Admin only. NOT_FOUND for an unknown id; INVALID_ARGUMENT unless confirm_name equals the
+  // Environment's name exactly; FAILED_PRECONDITION while it has any Endpoint, revoked or not.
+  rpc DeleteEnvironment(DeleteEnvironmentRequest) returns (DeleteEnvironmentResponse);
+  rpc ListEnvironments(ListEnvironmentsRequest) returns (ListEnvironmentsResponse);
+
+  rpc CreatePairingToken(CreatePairingTokenRequest) returns (CreatePairingTokenResponse);
+  rpc ListPairingTokens(ListPairingTokensRequest) returns (ListPairingTokensResponse);
+  rpc RevokePairingToken(RevokePairingTokenRequest) returns (RevokePairingTokenResponse);
+
+  // Admin only. Replaces the offline threshold (5..=43200 minutes) and the recipient list;
+  // recipients must be Operators with access to the Environment (INVALID_ARGUMENT otherwise).
+  rpc SetEnvironmentAlertSettings(SetEnvironmentAlertSettingsRequest) returns (Environment);
+
+  // The Environment's Update policy; one never configured reads as the defaults (disabled).
+  // NOT_FOUND (unknown id), PERMISSION_DENIED (not a member).
+  rpc GetUpdatePolicy(GetUpdatePolicyRequest) returns (UpdatePolicy);
+  // Replaces the Update policy; any Operator with access to the Environment. NOT_FOUND,
+  // PERMISSION_DENIED, INVALID_ARGUMENT (length not 1..=8, bad start time, bad or duplicate
+  // day, no days when enabled, unspecified selection or reboot, unknown timezone).
+  rpc SetUpdatePolicy(SetUpdatePolicyRequest) returns (UpdatePolicy);
+  // The next window, the last closed window rollup and the window in progress. NOT_FOUND,
+  // PERMISSION_DENIED.
+  rpc GetUpdatePolicyStatus(GetUpdatePolicyRequest) returns (UpdatePolicyStatus);
+
+  rpc ListEndpoints(ListEndpointsRequest) returns (ListEndpointsResponse);
+  rpc GetEndpoint(GetEndpointRequest) returns (Endpoint);
+  rpc RevokeEndpoint(RevokeEndpointRequest) returns (RevokeEndpointResponse);
+  rpc DeleteEndpoint(DeleteEndpointRequest) returns (DeleteEndpointResponse);
+  rpc SetEndpointAlertSettings(SetEndpointAlertSettingsRequest) returns (Endpoint);
+  // Replaces the Endpoint's watched-service additions and exclusions; takes effect when the
+  // Agent reconnects.
+  rpc SetEndpointWatchedServices(SetEndpointWatchedServicesRequest) returns (Endpoint);
+  // Tags are labels; adding an existing Tag or removing an absent one succeeds.
+  rpc AddEndpointTag(AddEndpointTagRequest) returns (Endpoint);
+  rpc RemoveEndpointTag(RemoveEndpointTagRequest) returns (Endpoint);
+
+  // The calling Operator's own Notifications, newest first.
+  rpc ListNotifications(ListNotificationsRequest) returns (ListNotificationsResponse);
+  rpc MarkNotificationRead(MarkNotificationReadRequest) returns (MarkNotificationReadResponse);
+  rpc MarkAllNotificationsRead(MarkAllNotificationsReadRequest) returns (MarkAllNotificationsReadResponse);
+
+  // Alerts of the Environments the caller can access (Admins: all); others are NOT_FOUND.
+  rpc ListAlerts(ListAlertsRequest) returns (ListAlertsResponse);
+  // Open, unsnoozed Alerts.
+  rpc CountUnhandledAlerts(CountUnhandledAlertsRequest) returns (CountUnhandledAlertsResponse);
+  // FAILED_PRECONDITION when already resolved.
+  rpc ResolveAlert(AlertIdRequest) returns (Alert);
+  // Hides an open Alert from the unhandled count for 12 hours; FAILED_PRECONDITION when resolved.
+  rpc SnoozeAlert(AlertIdRequest) returns (Alert);
+  // Text is trimmed, 1..=200 characters, one line (INVALID_ARGUMENT otherwise).
+  rpc AddAlertAction(AddAlertActionRequest) returns (Alert);
+
+  rpc ListSamples(ListSamplesRequest) returns (ListSamplesResponse);
+  // Live request over the Endpoint's Session; nothing is stored.
+  // UNAVAILABLE when Offline, DEADLINE_EXCEEDED after 10s without a reply.
+  rpc GetProcessList(GetProcessListRequest) returns (GetProcessListResponse);
+  rpc CheckUpdates(CheckUpdatesRequest) returns (CheckUpdatesResponse);
+
+  // The last known pending Updates of an Endpoint, security first.
+  rpc ListPendingUpdates(ListPendingUpdatesRequest) returns (ListPendingUpdatesResponse);
+
+  // The last known installed software of an Endpoint, by name.
+  rpc ListInstalledSoftware(ListInstalledSoftwareRequest) returns (ListInstalledSoftwareResponse);
+  rpc SearchInstalledSoftware(SearchInstalledSoftwareRequest) returns (SearchInstalledSoftwareResponse);
+  // The same search without the version filter, counted per version: one row per version with the
+  // number of distinct Endpoints that have a matching package at it.
+  rpc GroupInstalledSoftwareByVersion(GroupInstalledSoftwareByVersionRequest) returns (GroupInstalledSoftwareByVersionResponse);
+
+  // UNAVAILABLE when the Endpoint is Offline; Commands are never queued.
+  rpc RunCommand(RunCommandRequest) returns (RunCommandResponse);
+  // One Command per Online Endpoint of the Environment (or of the listed Endpoints). Offline and
+  // Revoked Endpoints are skipped, never queued. INVALID_ARGUMENT or PERMISSION_DENIED for an
+  // endpoint_ids entry that is not in the Environment: nothing runs.
+  rpc RunCommandBatch(RunCommandBatchRequest) returns (RunCommandBatchResponse);
+  rpc GetCommand(GetCommandRequest) returns (CommandRecord);
+  rpc ListCommands(ListCommandsRequest) returns (ListCommandsResponse);
+
+  // Scripts are global and readable by every Operator, so they must not hold secrets. Create,
+  // update and delete are Admin only (PERMISSION_DENIED). ALREADY_EXISTS for a taken name;
+  // NOT_FOUND for an unknown one. Deleting a Script leaves the Commands run from it alone.
+  rpc CreateScript(ScriptRequest) returns (Script);
+  // Replaces interpreter, body and timeout; the name never changes.
+  rpc UpdateScript(ScriptRequest) returns (Script);
+  rpc DeleteScript(GetScriptRequest) returns (DeleteScriptResponse);
+  rpc ListScripts(ListScriptsRequest) returns (ListScriptsResponse);
+  rpc GetScript(GetScriptRequest) returns (Script);
+
+  // Linux (apt, dnf) and Windows only: FAILED_PRECONDITION for other Endpoints. An Offline or
+  // busy Endpoint is not an error: the returned record is Skipped (Offline) or Rejected (busy).
+  rpc InstallUpdates(InstallUpdatesRequest) returns (UpdateInstallRecord);
+  rpc GetUpdateInstall(GetUpdateInstallRequest) returns (UpdateInstallRecord);
+  rpc ListUpdateInstalls(ListUpdateInstallsRequest) returns (ListUpdateInstallsResponse);
+
+  // Exactly one of environment_id and endpoint_id. INVALID_ARGUMENT for an empty glob, a
+  // Windows match that is not a KB number, an empty or multi-line note, or an expiry in the past.
+  rpc CreateHold(CreateHoldRequest) returns (Hold);
+  // For an Endpoint: its own Holds and its Environment's (Hold.endpoint_id unset).
+  rpc ListHolds(ListHoldsRequest) returns (ListHoldsResponse);
+  // Keeps the row and sets ended_at; removing an ended Hold returns it unchanged.
+  rpc RemoveHold(RemoveHoldRequest) returns (Hold);
+
+  // The Agent versions in the Server's Agent releases folder, newest first, each with the
+  // targets it has a binary for.
+  rpc ListAgentReleases(ListAgentReleasesRequest) returns (ListAgentReleasesResponse);
+  // Exactly one of endpoint_id and environment_id. Sends an Agent update to each Online
+  // Endpoint whose Agent is not already on `version`; the others are listed as skipped, each
+  // with why. For one Endpoint, a skip is an error instead: FAILED_PRECONDITION (or NOT_FOUND
+  // for an unknown version).
+  rpc UpdateAgent(UpdateAgentRequest) returns (UpdateAgentResponse);
+  rpc ListAgentUpdates(ListAgentUpdatesRequest) returns (ListAgentUpdatesResponse);
+
+  // Operator actions, newest first. Admins see every entry; other Operators only those of
+  // their Environments (PERMISSION_DENIED for an Environment they are not a member of).
+  rpc ListAuditLog(ListAuditLogRequest) returns (ListAuditLogResponse);
+
+  // Webhooks post each check run's digest for an Environment to a Slack, Teams or generic JSON
+  // endpoint. Admins only. Add needs the Server's --public-url (FAILED_PRECONDITION without it)
+  // and refuses URLs that are not https or that point at a private address (INVALID_ARGUMENT).
+  rpc AddEnvironmentWebhook(AddEnvironmentWebhookRequest) returns (EnvironmentWebhook);
+  rpc ListEnvironmentWebhooks(ListEnvironmentWebhooksRequest) returns (ListEnvironmentWebhooksResponse);
+  rpc RemoveEnvironmentWebhook(EnvironmentWebhookRequest) returns (RemoveEnvironmentWebhookResponse);
+  // Posts a sample digest now, without the outbox. Errors carry only the failure kind.
+  rpc TestEnvironmentWebhook(EnvironmentWebhookRequest) returns (TestEnvironmentWebhookResponse);
+}
+
+// --- Operators ---
+
+message LoginRequest {
+  string username = 1;
+  string password = 2;
+}
+
+message LoginResponse {
+  string session_token = 1;
+  google.protobuf.Timestamp expires_at = 2;
+}
+
+message LogoutRequest {}
+message LogoutResponse {}
+
+message AddOperatorRequest {
+  string username = 1;
+  string password = 2;
+  // Required. INVALID_ARGUMENT if not a plausible address, ALREADY_EXISTS if taken.
+  string email = 3;
+}
+
+message AddOperatorResponse {
+  string operator_id = 1;
+}
+
+message WhoAmIRequest {}
+message WhoAmIResponse {
+  string username = 1;
+  bool is_admin = 2;
+  // Unset for Operators that have none yet.
+  optional string email = 3;
+  // Whether the Server can send email (SMTP is configured).
+  bool email_enabled = 4;
+}
+
+message SetOperatorEmailRequest {
+  string username = 1;
+  string email = 2;
+}
+message SetOperatorEmailResponse {}
+
+message ListOperatorsRequest {}
+message OperatorInfo {
+  string username = 1;
+  bool is_admin = 2;
+  // Environments the Operator is a member of (Admins reach all regardless).
+  repeated string environment_ids = 3;
+  // Unset when the Operator has none yet.
+  optional string email = 4;
+  bool disabled = 5;
+}
+message ListOperatorsResponse {
+  repeated OperatorInfo operators = 1;
+}
+
+message SetAdminRequest {
+  string username = 1;
+  bool is_admin = 2;
+}
+message SetAdminResponse {}
+
+message DisableOperatorRequest {
+  string username = 1;
+}
+message DisableOperatorResponse {}
+message EnableOperatorRequest {
+  string username = 1;
+}
+message EnableOperatorResponse {}
+
+message ChangePasswordRequest {
+  string current_password = 1;
+  string new_password = 2;
+}
+message ChangePasswordResponse {}
+
+message ResetPasswordRequest {
+  string username = 1;
+  string new_password = 2;
+}
+message ResetPasswordResponse {}
+
+message EnvironmentMemberRequest {
+  string environment_id = 1;
+  string username = 2;
+}
+message EnvironmentMemberResponse {}
+
+// --- Environments ---
+
+message Environment {
+  string id = 1;
+  string name = 2;
+  google.protobuf.Timestamp created_at = 3;
+  // Free-text label (customer or site); empty when there is none.
+  string owner = 4;
+  // Minutes Offline before an Endpoint's Alert opens (unless the Endpoint overrides it).
+  uint32 offline_threshold_minutes = 5;
+  // The Operators notified about this Environment's Alerts, and how.
+  repeated AlertRecipient alert_recipients = 6;
+  // Percent at which a resource Alert opens: CPU and memory as a 15-minute average, disk as the
+  // fullest disk's used space. 50..=99, or 0 when that kind of Alert is off.
+  uint32 cpu_threshold_percent = 7;
+  uint32 memory_threshold_percent = 8;
+  uint32 disk_threshold_percent = 9;
+  // systemd units whose Linux Agents report them; a watched service not running opens an Alert.
+  repeated string watched_services = 10;
+}
+
+message AlertRecipient {
+  string username = 1;
+  // Shown in the Notifications panel.
+  bool dashboard = 2;
+  // Emailed a digest; needs the Server's SMTP settings and the Operator's address.
+  bool email = 3;
+}
+
+message SetEnvironmentAlertSettingsRequest {
+  string environment_id = 1;
+  uint32 offline_threshold_minutes = 2;
+  repeated AlertRecipient alert_recipients = 3;
+  // 50..=99, or 0 to turn that kind off; absent keeps the current value.
+  optional uint32 cpu_threshold_percent = 4;
+  optional uint32 memory_threshold_percent = 5;
+  optional uint32 disk_threshold_percent = 6;
+  // Absent keeps the current list; present replaces it (an empty one clears it).
+  optional WatchedServices watched_services = 7;
+}
+
+message WatchedServices {
+  repeated string names = 1;
+}
+
+enum UpdateRebootPolicy {
+  UPDATE_REBOOT_POLICY_UNSPECIFIED = 0;
+  UPDATE_REBOOT_POLICY_NEVER = 1;
+  UPDATE_REBOOT_POLICY_IF_REQUIRED = 2;
+}
+
+message UpdatePolicy {
+  bool enabled = 1;
+  // ISO weekdays, 1 = Monday .. 7 = Sunday.
+  repeated uint32 days = 2;
+  // Local `HH:MM` in the Endpoint's timezone.
+  string start_time = 3;
+  // Window length in whole hours, 1..=8.
+  uint32 length_hours = 4;
+  valencermm.common.v1.UpdateSelection selection = 5;
+  UpdateRebootPolicy reboot = 6;
+  // IANA name, used for Endpoints that report no valid timezone.
+  string timezone = 7;
+  // Compliance thresholds, each 1..=3650. An Endpoint is Behind when a security Update has been
+  // pending longer than `behind_days`, or its Update list is older than `stale_days`.
+  uint32 behind_days = 8;
+  // Consecutive missed scheduled Update windows that make an Endpoint Behind.
+  uint32 behind_windows = 9;
+  uint32 stale_days = 10;
+}
+
+message GetUpdatePolicyRequest {
+  string environment_id = 1;
+}
+
+// A window's identity: the local date of its start and the policy's start time.
+message WindowKey {
+  // YYYY-MM-DD
+  string local_date = 1;
+  // HH:MM
+  string start_time = 2;
+}
+
+// What the runs of one window did. For a window in progress the counts so far.
+message WindowRollup {
+  WindowKey key = 1;
+  uint32 succeeded = 2;
+  uint32 failed = 3;
+  uint32 interrupted = 4;
+  uint32 missed = 5;
+  uint32 missed_busy = 6;
+  // Started, but the install has not finished.
+  uint32 in_progress = 7;
+}
+
+message UpdatePolicyStatus {
+  bool enabled = 1;
+  // The earliest next window across the Environment's tracked Endpoints.
+  optional WindowKey next_window = 2;
+  optional WindowRollup last_closed = 3;
+  // The newest window with runs and no closed rollup.
+  optional WindowRollup in_progress = 4;
+}
+
+message SetUpdatePolicyRequest {
+  string environment_id = 1;
+  UpdatePolicy policy = 2;
+}
+
+message CreateEnvironmentRequest {
+  string name = 1;
+  string owner = 2;
+}
+
+// Only sets the owner; an empty owner clears it.
+message UpdateEnvironmentRequest {
+  string id = 1;
+  string owner = 2;
+}
+
+message DeleteEnvironmentRequest {
+  string id = 1;
+  string confirm_name = 2;
+}
+
+message DeleteEnvironmentResponse {}
+
+message ListEnvironmentsRequest {
+  uint32 page_size = 1;
+  string page_token = 2;
+}
+
+message ListEnvironmentsResponse {
+  repeated Environment environments = 1;
+  string next_page_token = 2;
+}
+
+// --- Pairing Tokens ---
+
+message PairingToken {
+  string id = 1;
+  string environment_id = 2;
+  google.protobuf.Timestamp created_at = 3;
+  google.protobuf.Timestamp expires_at = 4;
+  bool revoked = 5;
+}
+
+message CreatePairingTokenRequest {
+  string environment_id = 1;
+  // Defaults to the Server's setting (7 days) when absent.
+  optional google.protobuf.Duration ttl = 2;
+}
+
+message CreatePairingTokenResponse {
+  PairingToken pairing_token = 1;
+  // The secret itself: shown once, stored by the Server only as a hash.
+  string secret = 2;
+  // Everything the install one-liner needs besides the secret.
+  string agent_address = 3;
+  string ca_fingerprint_sha256 = 4;
+}
+
+message ListPairingTokensRequest {
+  string environment_id = 1;
+  uint32 page_size = 2;
+  string page_token = 3;
+}
+
+message ListPairingTokensResponse {
+  repeated PairingToken pairing_tokens = 1;
+  string next_page_token = 2;
+}
+
+message RevokePairingTokenRequest {
+  string id = 1;
+}
+
+message RevokePairingTokenResponse {}
+
+// --- Endpoints ---
+
+message Endpoint {
+  string id = 1;
+  string environment_id = 2;
+  string hostname = 3;
+  bool online = 4;
+  bool revoked = 5;
+  google.protobuf.Timestamp paired_at = 6;
+  optional google.protobuf.Timestamp last_seen_at = 7;
+  // Latest Inventory; absent until the Agent first sends one.
+  optional valencermm.common.v1.Inventory inventory = 8;
+  bool alerts_enabled = 9;
+  // This Endpoint's own offline threshold in minutes; absent means the Environment's.
+  optional uint32 offline_threshold_minutes = 10;
+  // An Alert is open: the Endpoint has been Offline past its threshold.
+  bool alert_open = 11;
+  // When the Endpoint last booted, as of its latest Session; absent if never reported.
+  optional google.protobuf.Timestamp boot_time = 12;
+  // Absent for revoked and macOS Endpoints.
+  optional Compliance compliance = 13;
+  // The latest Update Install's reboot signal and when the Server stored it; absent until one
+  // arrives and after the Endpoint boots later.
+  optional valencermm.common.v1.RebootRequired reboot_required = 14;
+  optional google.protobuf.Timestamp reboot_required_since = 15;
+  // Absent for revoked and macOS Endpoints.
+  optional ScheduledPatching scheduled_patching = 16;
+  // From the latest Session's Hello; empty until an Agent of protocol 3 or later says hello.
+  string agent_version = 17;
+  string agent_target = 18;
+  // The Endpoint's newest Agent update; only on GetEndpoint.
+  optional AgentUpdateRecord latest_agent_update = 19;
+  // The latest reported state of each watched service; only on GetEndpoint.
+  repeated valencermm.common.v1.ServiceState services = 20;
+  // The Endpoint's Tags, sorted.
+  repeated string tags = 21;
+  // The Endpoint's own additions to and exclusions from the Environment's watched services, and
+  // the resulting list (sorted; an exclusion wins). Only on GetEndpoint and
+  // SetEndpointWatchedServices, empty in ListEndpoints.
+  repeated string watched_services_add = 22;
+  repeated string watched_services_exclude = 23;
+  repeated string watched_services = 24;
+}
+
+message AddEndpointTagRequest {
+  string endpoint_id = 1;
+  string tag = 2;
+}
+
+message RemoveEndpointTagRequest {
+  string endpoint_id = 1;
+  string tag = 2;
+}
+
+enum ScheduledRunState {
+  SCHEDULED_RUN_STATE_UNSPECIFIED = 0;
+  SCHEDULED_RUN_STATE_PENDING = 1;
+  SCHEDULED_RUN_STATE_STARTED = 2;
+  SCHEDULED_RUN_STATE_MISSED = 3;
+  SCHEDULED_RUN_STATE_MISSED_BUSY = 4;
+}
+
+message ScheduledWindow {
+  google.protobuf.Timestamp start = 1;
+  google.protobuf.Timestamp end = 2;
+}
+
+message LastScheduledRun {
+  google.protobuf.Timestamp window_start = 1;
+  ScheduledRunState state = 2;
+  // For a started run: the Update Install's status; absent if its record is gone.
+  optional UpdateInstallStatus install_status = 3;
+}
+
+// When the Update policy next lets Updates install on an Endpoint, and what the last window did.
+message ScheduledPatching {
+  // The Endpoint's timezone (from its Inventory), else the policy's.
+  string timezone = 1;
+  bool policy_enabled = 2;
+  // The window open now, if any.
+  optional ScheduledWindow current_window = 3;
+  // The first window starting after now.
+  optional ScheduledWindow next_window = 4;
+  optional LastScheduledRun last_run = 5;
+}
+
+enum ComplianceState {
+  COMPLIANCE_STATE_UNSPECIFIED = 0;
+  COMPLIANCE_STATE_COMPLIANT = 1;
+  COMPLIANCE_STATE_BEHIND = 2;
+  COMPLIANCE_STATE_UNKNOWN = 3;
+}
+
+enum BehindReason {
+  BEHIND_REASON_UNSPECIFIED = 0;
+  // A non-held security Update has been pending longer than `behind_days`.
+  BEHIND_REASON_PENDING_SECURITY_TOO_LONG = 1;
+  // The latest started scheduled run's Update Install failed, or the last `behind_windows`
+  // scheduled windows in a row were missed.
+  BEHIND_REASON_SCHEDULED_PATCHING = 2;
+  // The Update list was last refreshed more than `stale_days` ago.
+  BEHIND_REASON_LIST_STALE = 3;
+}
+
+message Compliance {
+  ComplianceState state = 1;
+  repeated BehindReason reasons = 2;
+  // The latest Update check failed; the stored list is from an earlier one.
+  bool last_check_failed = 3;
+  // Pending Updates with an active matching Hold.
+  uint32 held_count = 4;
+  // When the Endpoint last had no pending security Update; absent = never.
+  optional google.protobuf.Timestamp behind_since = 5;
+  // The thresholds the state was computed with.
+  uint32 behind_days = 6;
+  uint32 stale_days = 7;
+}
+
+message SetEndpointAlertSettingsRequest {
+  string endpoint_id = 1;
+  bool alerts_enabled = 2;
+  // 5..=43200 minutes; absent clears the override.
+  optional uint32 offline_threshold_minutes = 3;
+}
+
+// Both lists are replaced; empty lists clear them. Names are validated like the Environment's.
+message SetEndpointWatchedServicesRequest {
+  string endpoint_id = 1;
+  repeated string add = 2;
+  repeated string exclude = 3;
+}
+
+// --- Notifications ---
+
+enum NotificationKind {
+  NOTIFICATION_KIND_UNSPECIFIED = 0;
+  NOTIFICATION_KIND_WENT_OFFLINE = 1;
+  NOTIFICATION_KIND_BACK_ONLINE = 2;
+  NOTIFICATION_KIND_WENT_BEHIND = 3;
+  NOTIFICATION_KIND_NO_LONGER_BEHIND = 4;
+  NOTIFICATION_KIND_NOT_BACK_AFTER_REBOOT = 5;
+  NOTIFICATION_KIND_BACK_AFTER_REBOOT = 6;
+  NOTIFICATION_KIND_BACK_WITHOUT_REBOOTING = 7;
+  NOTIFICATION_KIND_HIGH_CPU = 8;
+  NOTIFICATION_KIND_CPU_BACK_TO_NORMAL = 9;
+  NOTIFICATION_KIND_HIGH_MEMORY = 10;
+  NOTIFICATION_KIND_MEMORY_BACK_TO_NORMAL = 11;
+  NOTIFICATION_KIND_DISK_ALMOST_FULL = 12;
+  NOTIFICATION_KIND_DISK_BACK_TO_NORMAL = 13;
+  NOTIFICATION_KIND_SERVICE_DOWN = 14;
+  NOTIFICATION_KIND_SERVICE_BACK_UP = 15;
+}
+
+message Notification {
+  string id = 1;
+  string hostname = 2;
+  string environment_id = 3;
+  NotificationKind kind = 4;
+  // When the Endpoint was last seen; for the reboot kinds, when the Update Install finished; for
+  // the resource kinds, when the Alert opened or resolved.
+  google.protobuf.Timestamp last_seen_at = 5;
+  // How long the Endpoint was Offline; back online only.
+  optional google.protobuf.Duration offline_duration = 6;
+  google.protobuf.Timestamp created_at = 7;
+  // Absent while unread.
+  optional google.protobuf.Timestamp read_at = 8;
+  // The resource kinds: what was measured, e.g. "/var is 95% full"; empty otherwise.
+  string detail = 9;
+  // The Environment's name when the Notification was raised; it survives the Environment.
+  string environment_name = 10;
+}
+
+message ListNotificationsRequest {
+  uint32 page_size = 1;
+  string page_token = 2;
+}
+
+message ListNotificationsResponse {
+  repeated Notification notifications = 1;
+  string next_page_token = 2;
+}
+
+message MarkNotificationReadRequest {
+  string id = 1;
+}
+message MarkNotificationReadResponse {}
+
+message MarkAllNotificationsReadRequest {}
+message MarkAllNotificationsReadResponse {}
+
+// --- Alerts ---
+
+enum AlertSeverity {
+  ALERT_SEVERITY_UNSPECIFIED = 0;
+  ALERT_SEVERITY_INFORMATIONAL = 1;
+  ALERT_SEVERITY_WARNING = 2;
+  ALERT_SEVERITY_ERROR = 3;
+}
+
+enum AlertKind {
+  ALERT_KIND_UNSPECIFIED = 0;
+  ALERT_KIND_OFFLINE = 1;
+  ALERT_KIND_BEHIND = 2;
+  ALERT_KIND_NOT_BACK_AFTER_REBOOT = 3;
+  ALERT_KIND_HIGH_CPU = 4;
+  ALERT_KIND_HIGH_MEMORY = 5;
+  ALERT_KIND_DISK_ALMOST_FULL = 6;
+  ALERT_KIND_SERVICE_DOWN = 7;
+}
+
+message Alert {
+  string id = 1;
+  string endpoint_id = 2;
+  string hostname = 3;
+  string environment_id = 4;
+  string environment_name = 5;
+  string agent_version = 6;
+  reserved 7;
+  AlertSeverity severity = 8;
+  string message = 9;
+  google.protobuf.Timestamp opened_at = 10;
+  optional google.protobuf.Timestamp resolved_at = 11;
+  // Present while snoozed (or once the snooze has lapsed).
+  optional google.protobuf.Timestamp snoozed_until = 12;
+  // The latest action note.
+  optional string last_action = 13;
+  AlertKind kind = 14;
+}
+
+message ListAlertsRequest {
+  optional string environment_id = 1;
+  optional AlertSeverity severity = 2;
+  // Only Alerts opened at or after this; absent means all time.
+  optional google.protobuf.Timestamp opened_after = 3;
+  bool include_snoozed = 4;
+  bool include_resolved = 5;
+  uint32 page_size = 6;
+  string page_token = 7;
+  optional AlertKind kind = 8;
+}
+
+message ListAlertsResponse {
+  repeated Alert alerts = 1;
+  string next_page_token = 2;
+}
+
+message CountUnhandledAlertsRequest {}
+message CountUnhandledAlertsResponse {
+  uint32 count = 1;
+}
+
+message AlertIdRequest {
+  string id = 1;
+}
+
+message AddAlertActionRequest {
+  string id = 1;
+  string text = 2;
+}
+
+message ListEndpointsRequest {
+  optional string environment_id = 1;
+  uint32 page_size = 2;
+  string page_token = 3;
+  // Filters, ANDed: case-insensitive hostname substring, live Session or not, OS family
+  // (case-insensitive, from the latest Inventory), exact Tag, Compliance state (UNSPECIFIED
+  // means no filter; Revoked and macOS Endpoints have no Compliance and match no state).
+  optional string hostname_contains = 4;
+  optional bool online = 5;
+  optional string os_family = 6;
+  optional string tag = 7;
+  optional ComplianceState compliance_state = 8;
+}
+
+message ListEndpointsResponse {
+  repeated Endpoint endpoints = 1;
+  string next_page_token = 2;
+}
+
+message GetEndpointRequest {
+  string id = 1;
+}
+
+message RevokeEndpointRequest {
+  string id = 1;
+}
+
+message RevokeEndpointResponse {}
+
+message DeleteEndpointRequest {
+  string id = 1;
+}
+
+message DeleteEndpointResponse {}
+
+// --- Monitoring ---
+
+message ListSamplesRequest {
+  string endpoint_id = 1;
+  google.protobuf.Timestamp start = 2;
+  google.protobuf.Timestamp end = 3;
+  uint32 page_size = 4;
+  string page_token = 5;
+}
+
+message ListSamplesResponse {
+  repeated valencermm.common.v1.Sample samples = 1;
+  string next_page_token = 2;
+}
+
+message ListPendingUpdatesRequest {
+  string endpoint_id = 1;
+}
+
+message ListPendingUpdatesResponse {
+  // Unset when unknown; the updates are then the last known list.
+  google.protobuf.Timestamp refreshed_at = 1;
+  // True iff refreshed_at is set.
+  bool known = 2;
+  repeated PendingUpdate updates = 3;
+}
+
+message PendingUpdate {
+  string title = 1;
+  optional string installed_version = 2;
+  string new_version = 3;
+  // Unset when unknown.
+  optional bool security = 4;
+  optional string severity = 5;
+  optional string advisory_id = 6;
+  google.protobuf.Timestamp first_seen_at = 7;
+  // The active Hold that matches this Update, if any.
+  optional Hold hold = 8;
+}
+
+message ListInstalledSoftwareRequest {
+  string endpoint_id = 1;
+}
+
+message ListInstalledSoftwareResponse {
+  // When the Agent last reported a list; unset when it never has. The Agent reports the list
+  // when it changes and when its Session starts.
+  google.protobuf.Timestamp reported_at = 1;
+  repeated valencermm.common.v1.SoftwareItem items = 2;
+}
+
+message SearchInstalledSoftwareRequest {
+  // Case-insensitive substring of the package name; required.
+  string name = 1;
+  // Exact version; empty matches any.
+  string version = 2;
+  // Environment id or name; empty searches every Environment the caller can access.
+  string environment = 3;
+  uint32 page_size = 4;
+  // Opaque; empty for the first page.
+  string page_token = 5;
+}
+
+message InstalledSoftwareMatch {
+  string hostname = 1;
+  string endpoint_id = 2;
+  string environment = 3;
+  string name = 4;
+  string version = 5;
+  optional string publisher = 6;
+}
+
+message SearchInstalledSoftwareResponse {
+  repeated InstalledSoftwareMatch matches = 1;
+  string next_page_token = 2;
+}
+
+message GroupInstalledSoftwareByVersionRequest {
+  // Case-insensitive substring of the package name; required.
+  string name = 1;
+  // Environment id or name; empty searches every Environment the caller can access.
+  string environment = 2;
+}
+
+// Distinct Endpoints with the package `name` at `version`.
+message VersionCount {
+  string version = 1;
+  uint32 endpoint_count = 2;
+  string name = 3;
+}
+
+message GroupInstalledSoftwareByVersionResponse {
+  // One row per package name and version, ordered by package name, then version.
+  repeated VersionCount versions = 1;
+}
+
+message GetProcessListRequest {
+  string endpoint_id = 1;
+}
+
+message GetProcessListResponse {
+  repeated valencermm.common.v1.ProcessInfo processes = 1;
+  google.protobuf.Timestamp received_at = 2;
+}
+
+message CheckUpdatesRequest {
+  string endpoint_id = 1;
+}
+
+message CheckUpdatesResponse {
+  uint32 regular = 1;
+  uint32 security = 2;
+  optional google.protobuf.Timestamp metadata_refreshed_at = 3;
+}
+
+// --- Commands ---
+
+message RunCommandRequest {
+  string endpoint_id = 1;
+  valencermm.common.v1.Interpreter interpreter = 2;
+  string script = 3;
+  // 0 uses the Script's timeout when script_name is set.
+  uint32 timeout_seconds = 4;
+  // Alternative to interpreter and script: run the saved Script of that name. INVALID_ARGUMENT
+  // unless exactly one of the two is given; NOT_FOUND for an unknown name.
+  string script_name = 5;
+}
+
+message RunCommandResponse {
+  string command_id = 1;
+}
+
+message RunCommandBatchRequest {
+  string environment_id = 1;
+  // Empty means every Endpoint of the Environment.
+  repeated string endpoint_ids = 2;
+  valencermm.common.v1.Interpreter interpreter = 3;
+  string script = 4;
+  uint32 timeout_seconds = 5;
+  // As in RunCommandRequest.
+  string script_name = 6;
+}
+
+message BatchCommand {
+  string command_id = 1;
+  string endpoint_id = 2;
+  string endpoint_hostname = 3;
+}
+
+message RunCommandBatchResponse {
+  string batch_id = 1;
+  repeated BatchCommand commands = 2;
+  repeated SkippedBatchEndpoint skipped = 3;
+}
+
+message SkippedBatchEndpoint {
+  string endpoint_id = 1;
+  string endpoint_hostname = 2;
+  string reason = 3;
+}
+
+enum CommandStatus {
+  COMMAND_STATUS_UNSPECIFIED = 0;
+  // Sent to the Agent; no result yet.
+  COMMAND_STATUS_DISPATCHED = 1;
+  COMMAND_STATUS_COMPLETED = 2;
+  // No result arrived before the timeout (e.g. the Agent restarted).
+  COMMAND_STATUS_OUTCOME_UNKNOWN = 3;
+}
+
+message CommandRecord {
+  string id = 1;
+  string endpoint_id = 2;
+  // Kept so the record survives DeleteEndpoint.
+  string endpoint_hostname = 3;
+  string operator_username = 4;
+  valencermm.common.v1.Interpreter interpreter = 5;
+  string script = 6;
+  uint32 timeout_seconds = 7;
+  CommandStatus status = 8;
+  google.protobuf.Timestamp created_at = 9;
+  optional valencermm.common.v1.CommandResult result = 10;
+  // Empty unless the Command was started by RunCommandBatch.
+  string batch_id = 11;
+  // Empty unless the Command ran a saved Script (which may have been deleted since).
+  string script_name = 12;
+}
+
+message GetCommandRequest {
+  string id = 1;
+}
+
+message ListCommandsRequest {
+  optional string endpoint_id = 1;
+  uint32 page_size = 2;
+  string page_token = 3;
+  optional string batch_id = 4;
+}
+
+message ListCommandsResponse {
+  repeated CommandRecord commands = 1;
+  string next_page_token = 2;
+}
+// --- Update Installs ---
+
+message InstallUpdatesRequest {
+  string endpoint_id = 1;
+  bool security_only = 2;
+  valencermm.common.v1.RebootPolicy reboot = 3;
+}
+
+enum UpdateInstallStatus {
+  UPDATE_INSTALL_STATUS_UNSPECIFIED = 0;
+  // Sent to the Agent; not started yet.
+  UPDATE_INSTALL_STATUS_REQUESTED = 1;
+  UPDATE_INSTALL_STATUS_RUNNING = 2;
+  // Every selected Update is installed or was not pending.
+  UPDATE_INSTALL_STATUS_SUCCEEDED = 3;
+  UPDATE_INSTALL_STATUS_FAILED = 4;
+  UPDATE_INSTALL_STATUS_INTERRUPTED = 5;
+  // Another Update Install was unfinished, or the package manager was busy.
+  UPDATE_INSTALL_STATUS_REJECTED_BUSY = 6;
+  // The Endpoint had no live Session; nothing was sent.
+  UPDATE_INSTALL_STATUS_SKIPPED_OFFLINE = 7;
+}
+
+message UpdateInstallRecord {
+  string id = 1;
+  string endpoint_id = 2;
+  // Kept so the record survives DeleteEndpoint.
+  string endpoint_hostname = 3;
+  string operator_username = 4;
+  valencermm.common.v1.UpdateSelection selection = 5;
+  valencermm.common.v1.RebootPolicy reboot = 6;
+  UpdateInstallStatus status = 7;
+  google.protobuf.Timestamp created_at = 8;
+  optional google.protobuf.Timestamp started_at = 9;
+  optional google.protobuf.Timestamp finished_at = 10;
+  repeated valencermm.common.v1.UpdateResult results = 11;
+  // The Agent's Update check after the install; absent until it finishes.
+  optional valencermm.common.v1.UpdateStatus updates = 12;
+  UpdateInstallRebootState reboot_state = 13;
+  // When reboot_state was set.
+  optional google.protobuf.Timestamp reboot_state_at = 14;
+  // Why the reboot failed, when reboot_state is reboot failed.
+  string reboot_error = 15;
+  // The install keys the Server held at request time.
+  repeated string held = 16;
+}
+
+enum UpdateInstallRebootState {
+  UPDATE_INSTALL_REBOOT_STATE_UNSPECIFIED = 0;
+  UPDATE_INSTALL_REBOOT_STATE_NOT_NEEDED = 1;
+  UPDATE_INSTALL_REBOOT_STATE_UNKNOWN = 2;
+  UPDATE_INSTALL_REBOOT_STATE_REBOOTING = 3;
+  UPDATE_INSTALL_REBOOT_STATE_REBOOT_FAILED = 4;
+  UPDATE_INSTALL_REBOOT_STATE_BACK = 5;
+  UPDATE_INSTALL_REBOOT_STATE_NOT_BACK = 6;
+  UPDATE_INSTALL_REBOOT_STATE_REBOOT_DEFERRED = 7;
+}
+
+message GetUpdateInstallRequest {
+  string id = 1;
+}
+
+message ListUpdateInstallsRequest {
+  optional string endpoint_id = 1;
+  uint32 page_size = 2;
+  string page_token = 3;
+}
+
+message ListUpdateInstallsResponse {
+  repeated UpdateInstallRecord update_installs = 1;
+  string next_page_token = 2;
+}
+
+// --- Holds ---
+
+enum HoldOs {
+  HOLD_OS_UNSPECIFIED = 0;
+  HOLD_OS_APT = 1;
+  HOLD_OS_DNF = 2;
+  HOLD_OS_WINDOWS = 3;
+}
+
+message Hold {
+  string id = 1;
+  string environment_id = 2;
+  // Unset for a Hold on the whole Environment.
+  optional string endpoint_id = 3;
+  HoldOs os = 4;
+  // A glob (apt, dnf) or a KB number (windows).
+  string match = 5;
+  string note = 6;
+  optional google.protobuf.Timestamp expires_at = 7;
+  string created_by = 8;
+  google.protobuf.Timestamp created_at = 9;
+  optional google.protobuf.Timestamp ended_at = 10;
+}
+
+message CreateHoldRequest {
+  optional string environment_id = 1;
+  optional string endpoint_id = 2;
+  HoldOs os = 3;
+  string match = 4;
+  string note = 5;
+  optional google.protobuf.Timestamp expires_at = 6;
+}
+
+message ListHoldsRequest {
+  optional string environment_id = 1;
+  optional string endpoint_id = 2;
+  // Also return removed and expired Holds.
+  bool include_ended = 3;
+}
+
+message ListHoldsResponse {
+  repeated Hold holds = 1;
+}
+
+message RemoveHoldRequest {
+  string id = 1;
+}
+
+// --- Agent updates ---
+
+message AgentRelease {
+  string version = 1;
+  // Rust target triples, sorted.
+  repeated string targets = 2;
+}
+
+message ListAgentReleasesRequest {}
+
+message ListAgentReleasesResponse {
+  repeated AgentRelease releases = 1;
+}
+
+message UpdateAgentRequest {
+  optional string endpoint_id = 1;
+  optional string environment_id = 2;
+  string version = 3;
+}
+
+message SkippedAgentUpdate {
+  string endpoint_id = 1;
+  string endpoint_hostname = 2;
+  string reason = 3;
+}
+
+message UpdateAgentResponse {
+  repeated AgentUpdateRecord updates = 1;
+  repeated SkippedAgentUpdate skipped = 2;
+}
+
+enum AgentUpdateStatus {
+  AGENT_UPDATE_STATUS_UNSPECIFIED = 0;
+  // Sent; waiting for the Agent to come back on the new version.
+  AGENT_UPDATE_STATUS_PENDING = 1;
+  // The Agent said hello on the new version.
+  AGENT_UPDATE_STATUS_SUCCEEDED = 2;
+  // The Agent reported an error, or did not come back on the new version within 30 minutes.
+  AGENT_UPDATE_STATUS_FAILED = 3;
+}
+
+message AgentUpdateRecord {
+  string id = 1;
+  string endpoint_id = 2;
+  string endpoint_hostname = 3;
+  string operator_username = 4;
+  // The Agent's version when the update was requested.
+  string from_version = 5;
+  string version = 6;
+  string target = 7;
+  AgentUpdateStatus status = 8;
+  string error = 9;
+  google.protobuf.Timestamp created_at = 10;
+  optional google.protobuf.Timestamp finished_at = 11;
+}
+
+message ListAgentUpdatesRequest {
+  // All accessible Endpoints when unset.
+  optional string endpoint_id = 1;
+  // At most this many, newest first; 0 means 50.
+  uint32 limit = 2;
+}
+
+message ListAgentUpdatesResponse {
+  repeated AgentUpdateRecord updates = 1;
+}
+
+message AuditEntry {
+  string id = 1;
+  google.protobuf.Timestamp at = 2;
+  // An Operator's username, or "policy" for an Update Install the Update Policy started.
+  string actor = 3;
+  string action = 4;
+  // Unset for an entry that belongs to no Environment.
+  optional string environment_id = 5;
+  optional string target_id = 6;
+  string target_name = 7;
+  // A JSON object whose fields depend on the action.
+  string detail = 8;
+}
+
+message ListAuditLogRequest {
+  optional string environment_id = 1;
+  uint32 page_size = 2;
+  string page_token = 3;
+}
+
+message ListAuditLogResponse {
+  repeated AuditEntry entries = 1;
+  string next_page_token = 2;
+}
+
+// --- Webhooks ---
+
+message AddEnvironmentWebhookRequest {
+  string environment_id = 1;
+  string url = 2;
+  // "slack", "teams" or "json".
+  string format = 3;
+}
+
+// The URL is never returned: Slack and Teams URLs are credentials.
+message EnvironmentWebhook {
+  string id = 1;
+  string format = 2;
+  string host = 3;
+  google.protobuf.Timestamp created_at = 4;
+  // Only in the AddEnvironmentWebhook response: signs "json" posts, shown once.
+  string secret = 5;
+}
+
+message ListEnvironmentWebhooksRequest {
+  string environment_id = 1;
+}
+
+message ListEnvironmentWebhooksResponse {
+  repeated EnvironmentWebhook webhooks = 1;
+}
+
+message EnvironmentWebhookRequest {
+  string environment_id = 1;
+  string id = 2;
+}
+
+message RemoveEnvironmentWebhookResponse {}
+
+message TestEnvironmentWebhookResponse {}
+
+// --- Scripts ---
+
+message Script {
+  string name = 1;
+  valencermm.common.v1.Interpreter interpreter = 2;
+  string body = 3;
+  uint32 timeout_seconds = 4;
+  string created_by = 5;
+  google.protobuf.Timestamp created_at = 6;
+  google.protobuf.Timestamp updated_at = 7;
+}
+
+// For CreateScript and UpdateScript; timeout_seconds 0 means the 300 s default.
+message ScriptRequest {
+  string name = 1;
+  valencermm.common.v1.Interpreter interpreter = 2;
+  string body = 3;
+  uint32 timeout_seconds = 4;
+}
+
+message GetScriptRequest {
+  string name = 1;
+}
+
+message DeleteScriptResponse {}
+
+message ListScriptsRequest {}
+
+message ListScriptsResponse {
+  repeated Script scripts = 1;
+}
