@@ -1212,7 +1212,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                                 ("expires", time(token.expires_at.as_ref())),
                                 ("secret", r.secret),
                                 ("install (Linux/macOS)", unix),
-                                ("install (Windows, admin PowerShell)", windows),
+                                ("install (Windows, admin PowerShell; the Agent runs from %ProgramFiles%\\RustyRMM, .cargo\\bin is only the installer's first run)", windows),
                             ],
                             json,
                         )
