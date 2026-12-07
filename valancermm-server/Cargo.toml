@@ -1,0 +1,62 @@
+[package]
+name = "valancermm-server"
+version = "0.3.0"
+edition = "2021"
+repository = "https://github.com/mtelahun/valance-rmm"
+authors = ["Michael Telahun Makonnen"]
+homepage = "https://github.com/mtelahun/valance-rmm"
+license = "BSD-2-Clause"
+description = "ValanceRMM server daemon"
+keywords = ["grpc", "network", "server"]
+categories = ["os"]
+readme = "README.md"
+
+[package.metadata.wix]
+upgrade-guid = "D64353A9-640B-4B56-AC83-D92E65A72605"
+path-guid = "55BD66B4-393D-4F83-B454-23E20F7334E6"
+license = false
+eula = false
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[dependencies]
+anyhow = "1.0.104"
+argon2 = "0.6.0"
+axum = { version = "0.8", default-features = false }
+chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
+chrono-tz = "0.10"
+clap = { version = "4.6.8", features = ["derive", "env"] }
+hex = "0.4.3"
+hmac = "0.13"
+http-body-util = "0.1.2"
+hyper = { version = "1.6", default-features = false, features = ["client", "http1"] }
+hyper-util = { version = "0.1.17", default-features = false, features = ["tokio"] }
+lettre = { version = "0.11.24", default-features = false, features = ["builder", "smtp-transport", "tokio1", "tokio1-rustls", "ring", "webpki-roots"] }
+pem = "4.0.0"
+prost = "0.14"
+prost-types = "0.14"
+rand = "0.10.4"
+rcgen = { version = "0.14.10", features = ["x509-parser", "pem"] }
+rpassword = "7.5.5"
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
+rust-embed = { version = "8.14.0", features = ["mime-guess"] }
+valancermm-proto = {path = "../valancermm-proto"}
+serde_json = "1.0.154"
+sha2 = "0.11.1"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "migrate", "uuid", "chrono", "macros"] }
+thiserror = "2.0.21"
+time = "0.3.55"
+tokio = { version = "1.33.0", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring"] }
+tokio-stream = "0.1.19"
+tonic = { version = "0.14", features = ["tls-ring"] }
+tonic-web = "0.14"
+tower = { version = "0.5", features = ["util"] }
+url = "2.5.4"
+uuid = { version = "1.29.3", features = ["v7"] }
+webpki-roots = "1.0.12"
+x509-parser = "0.18.1"
+
+[dev-dependencies]
+rcgen = "0.14.10"
+tempfile = "3.27.0"

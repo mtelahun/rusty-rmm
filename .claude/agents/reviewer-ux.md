@@ -62,7 +62,7 @@ from the code alone, and still run `down`.
 
 - The flow does what the spec promises, with no dead ends.
 - Loading, empty and error states exist and say something useful.
-- Each kind of user the change affects (here, Operators, signed out or signed in, in the web UI or `rustyrmm-cli`)
+- Each kind of user the change affects (here, Operators, signed out or signed in, in the web UI or `valancermm-cli`)
   gets a sensible path, following the patterns the app already uses.
 - The copy is short, plain and consistent with the rest of the app.
 - Accessibility: real buttons and links, labels, focus order, keyboard use, and

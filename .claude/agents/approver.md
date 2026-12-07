@@ -52,14 +52,14 @@ ESCALATE if any of them fails, or if the change:
 - rests on a spec Assumption that is really a product or business decision, such
   as pricing, public copy about the business, or what is free versus paid.
 
-In RustyRMM, also ESCALATE if the change:
+In ValanceRMM, also ESCALATE if the change:
 
 - changes what an Agent runs, installs or updates on an Endpoint, or who can
   send it a Command;
 - touches Pairing, the CA, certificate pinning or TLS between Agent and Server;
 - changes the Agent's installer, uninstaller, service setup or the files it
   writes as root/SYSTEM;
-- changes the protos in `rustyrmm-proto` in a way older Agents or CLIs can't
+- changes the protos in `valancermm-proto` in a way older Agents or CLIs can't
   read.
 
 ## Write decision.md

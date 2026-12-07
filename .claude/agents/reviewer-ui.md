@@ -29,7 +29,7 @@ below).
 3. The change: `git log --oneline <base>..HEAD` and `git diff <base>...HEAD`.
 4. The styling the change should match: the theme or design-token config, the
    global stylesheets, and the neighbouring components. Here: the Preact app in
-   `rustyrmm-web/src/`, styled by `rustyrmm-web/src/style.css`.
+   `valancermm-web/src/`, styled by `valancermm-web/src/style.css`.
 5. From round 2 on, your own review from the last round that had reviews
    (`round-<M>/review-ui.md`). Check whether each finding was fixed.
 

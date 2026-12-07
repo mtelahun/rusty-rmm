@@ -1,7 +1,7 @@
-# RustyRMM
+# ValanceRMM
 
-A Rust workspace (`rustyrmm-server`, `rustyrmm-agent`, `rustyrmm-cli`,
-`rustyrmm-proto`) plus a Preact web UI in `rustyrmm-web`. Domain terms are in
+A Rust workspace (`valancermm-server`, `valancermm-agent`, `valancermm-cli`,
+`valancermm-proto`) plus a Preact web UI in `valancermm-web`. Domain terms are in
 `CONTEXT.md`; deployment is in `doc/deploy.md`.
 
 ## Setup
@@ -10,7 +10,7 @@ A fresh checkout needs a Rust stable toolchain (with rustfmt and clippy),
 Node 24 and Docker. Then:
 
 ```bash
-(cd rustyrmm-web && npm ci)
+(cd valancermm-web && npm ci)
 ```
 
 Server tests use `sqlx::test`, which needs a Postgres server in `DATABASE_URL`
@@ -22,18 +22,18 @@ Server tests use `sqlx::test`, which needs a Postgres server in `DATABASE_URL`
 The web UI alone, on a given port:
 
 ```bash
-cd rustyrmm-web && npm run dev -- --port <port> --strictPort
+cd valancermm-web && npm run dev -- --port <port> --strictPort
 ```
 
 It shows the sign-in page; anything past that needs a running Server
-(`rustyrmm-server serve`, which needs Postgres and a TLS certificate; see
+(`valancermm-server serve`, which needs Postgres and a TLS certificate; see
 `doc/deploy.md`).
 
 ## Conventions
 
 The Agent spawns system tools only by the absolute path from `system_tool`
-(`rustyrmm-agent/src/system_tool.rs`), never by a bare name;
-`rustyrmm-agent/tests/system_tool_scan.rs` enforces this.
+(`valancermm-agent/src/system_tool.rs`), never by a bare name;
+`valancermm-agent/tests/system_tool_scan.rs` enforces this.
 
 ## Validation
 
@@ -44,7 +44,7 @@ The Agent spawns system tools only by the absolute path from `system_tool`
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
-(cd rustyrmm-web && npm ci && npm run build)
+(cd valancermm-web && npm ci && npm run build)
 ```
 
 ## Software factory

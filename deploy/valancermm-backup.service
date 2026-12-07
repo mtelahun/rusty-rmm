@@ -1,0 +1,8 @@
+[Unit]
+Description=ValanceRMM backup (pg_dump + state dir to restic)
+After=postgresql.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/valancermm/backup.env
+ExecStart=/usr/local/sbin/valancermm-backup

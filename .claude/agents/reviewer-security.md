@@ -40,7 +40,7 @@ is in the main checkout; your one file goes there.
   into the DOM, URLs or meta tags.
 - **Data exposure**: responses, logs or public documents that leak ids, emails,
   tokens or internal errors.
-- **Operator auth**: `rustyrmm-server/src/auth.rs`, `operators.rs` and
+- **Operator auth**: `valancermm-server/src/auth.rs`, `operators.rs` and
   `operator_service.rs`. Every Operator RPC must authenticate; secrets go
   through `hash_secret`.
 - **Agent trust**: Pairing (`pairing.rs`), the CA (`ca.rs`) and the Agent's
