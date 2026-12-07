@@ -407,8 +407,8 @@ header button {
   }
 
   /* Keep each cell on one line; .scroll scrolls sideways instead of clipping. */
-  .scroll th,
-  .scroll td {
+  table.endpoints th,
+  table.endpoints td {
     white-space: nowrap;
   }
 }

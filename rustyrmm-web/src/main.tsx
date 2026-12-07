@@ -293,7 +293,7 @@ function Endpoints({ onSessionEnded }: { onSessionEnded: () => void }) {
         <p class="muted">No Endpoints match the filter.</p>
       ) : (
         <div class="scroll">
-          <table>
+          <table class="endpoints">
             <thead>
               <tr>
                 <th>Status</th>
