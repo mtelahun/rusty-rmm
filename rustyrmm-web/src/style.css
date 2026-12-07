@@ -393,3 +393,22 @@ td.detail {
   max-width: 24rem;
   overflow-wrap: anywhere;
 }
+
+nav a,
+nav strong,
+header button {
+  white-space: nowrap;
+}
+
+@media (max-width: 600px) {
+  header {
+    flex-wrap: wrap;
+    gap: 0.5rem 1rem;
+  }
+
+  /* Keep each cell on one line; .scroll scrolls sideways instead of clipping. */
+  table.endpoints th,
+  table.endpoints td {
+    white-space: nowrap;
+  }
+}
