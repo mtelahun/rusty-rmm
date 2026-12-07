@@ -11,7 +11,7 @@ set -euo pipefail
 
 # One cargo target dir per worktree: jobs that change the protos overwrite each
 # other's generated code in a shared dir. Costs one cold build per job.
-export CARGO_TARGET_DIR="${FACTORY_CARGO_TARGET_DIR:-$HOME/.cache/valance-rmm-factory/targets/$(basename "$(git rev-parse --show-toplevel)")}"
+export CARGO_TARGET_DIR="${FACTORY_CARGO_TARGET_DIR:-$HOME/.cache/valence-rmm-factory/targets/$(basename "$(git rev-parse --show-toplevel)")}"
 
 # sqlx::test needs a Postgres server; start a throwaway one unless DATABASE_URL is set.
 if [[ -z "${DATABASE_URL:-}" ]]; then
@@ -28,6 +28,6 @@ cargo test --workspace --locked
 # Web UI: generates the client from the protos (into gitignored src/gen), type-checks, bundles.
 # One web step at a time on this machine: the builder's Stop hook and the gate can run this
 # script at once, and concurrent `npm ci` runs (same worktree, or sharing ~/.npm) break each other.
-mkdir -p "$HOME/.cache/valance-rmm-factory"
-(cd valancermm-web && flock "$HOME/.cache/valance-rmm-factory/web.lock" \
+mkdir -p "$HOME/.cache/valence-rmm-factory"
+(cd valencermm-web && flock "$HOME/.cache/valence-rmm-factory/web.lock" \
   sh -c 'npm ci --prefer-offline --no-audit --no-fund && npm run build')

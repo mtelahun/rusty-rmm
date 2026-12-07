@@ -3096,7 +3096,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "valancermm-agent"
+name = "valencermm-agent"
 version = "0.3.0"
 dependencies = [
  "anyhow",
@@ -3122,14 +3122,14 @@ dependencies = [
  "tokio-stream",
  "tonic",
  "uuid",
- "valancermm-proto",
- "valancermm-server",
+ "valencermm-proto",
+ "valencermm-server",
  "windows-service",
  "x509-parser",
 ]
 
 [[package]]
-name = "valancermm-cli"
+name = "valencermm-cli"
 version = "0.3.0"
 dependencies = [
  "anyhow",
@@ -3147,13 +3147,13 @@ dependencies = [
  "tokio",
  "tonic",
  "uuid",
- "valancermm-agent",
- "valancermm-proto",
- "valancermm-server",
+ "valencermm-agent",
+ "valencermm-proto",
+ "valencermm-server",
 ]
 
 [[package]]
-name = "valancermm-proto"
+name = "valencermm-proto"
 version = "0.3.0"
 dependencies = [
  "prost",
@@ -3165,7 +3165,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "valancermm-server"
+name = "valencermm-server"
 version = "0.3.0"
 dependencies = [
  "anyhow",
@@ -3202,7 +3202,7 @@ dependencies = [
  "tower",
  "url",
  "uuid",
- "valancermm-proto",
+ "valencermm-proto",
  "webpki-roots 1.0.12",
  "x509-parser",
 ]

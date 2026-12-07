@@ -27,7 +27,7 @@ that, scoped so it can land as one small pull request.
 
 ## Decide
 
-ValanceRMM is a self-hosted remote monitoring and management tool: a Server, an
+ValenceRMM is a self-hosted remote monitoring and management tool: a Server, an
 Agent on each Endpoint (Linux, Windows, macOS), and a CLI and web UI for
 Operators. Its vocabulary is in `CONTEXT.md`.
 

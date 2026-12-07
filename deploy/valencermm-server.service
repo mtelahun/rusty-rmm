@@ -1,0 +1,31 @@
+[Unit]
+Description=ValenceRMM Server
+After=network-online.target postgresql.service
+Wants=network-online.target
+Requires=postgresql.service
+
+[Service]
+User=valencermm
+Group=valencermm
+EnvironmentFile=/etc/valencermm/server.env
+ExecStart=/opt/valencermm/bin/valencermm-server serve \
+    --agent-name ${VALENCERMM_HOSTNAME} \
+    --operator-listen 0.0.0.0:443 \
+    --operator-cert /etc/valencermm/operator.crt \
+    --operator-key /etc/valencermm/operator.key \
+    --state-dir /var/lib/valencermm
+# Bind 443 without running as root.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+# Holds the Agent CA key.
+StateDirectory=valencermm
+StateDirectoryMode=0700
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

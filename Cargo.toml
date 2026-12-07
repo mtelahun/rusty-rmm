@@ -1,10 +1,10 @@
 [workspace]
 resolver = "2"
 members = [
-    "valancermm-proto",
-    "valancermm-server",
-    "valancermm-agent",
-    "valancermm-cli"
+    "valencermm-proto",
+    "valencermm-server",
+    "valencermm-agent",
+    "valencermm-cli"
 ]
 
 [workspace.metadata.release]

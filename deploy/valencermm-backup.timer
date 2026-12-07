@@ -1,0 +1,10 @@
+[Unit]
+Description=Nightly ValenceRMM backup
+
+[Timer]
+OnCalendar=*-*-* 03:00:00
+RandomizedDelaySec=15min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

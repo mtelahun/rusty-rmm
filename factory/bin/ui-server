@@ -7,7 +7,7 @@ Usage:
 
 Run the main checkout's copy (factory/bin/ui-server), never the worktree's.
 The Operator port (web UI and API) is <port>; the Agent port is <port> + 20000; Postgres
-gets a free port. Everything lives in ~/.cache/valance-rmm-factory/ui-server/<job-id>-<port>/,
+gets a free port. Everything lives in ~/.cache/valence-rmm-factory/ui-server/<job-id>-<port>/,
 and `up` writes info.json there for factory/bin/ui-shot. `up` removes a stale instance with
 the same job id and port first, so a killed reviewer never blocks the next one.
 
@@ -31,7 +31,7 @@ import time
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
-CACHE = Path.home() / ".cache" / "valance-rmm-factory"
+CACHE = Path.home() / ".cache" / "valence-rmm-factory"
 
 
 def die(msg):
@@ -114,22 +114,22 @@ def up(job, port):
     agent_port = port + 20000
 
     # The job branch's build, in the same target dir as the gate so it reuses that build.
-    web = worktree / "valancermm-web"
+    web = worktree / "valencermm-web"
     if not (web / "node_modules").is_dir():
         run(["npm", "ci", "--no-audit", "--no-fund"], cwd=web)
     run(["npm", "run", "build"], cwd=web)
     target = CACHE / "targets" / job
     env = {**os.environ, "CARGO_TARGET_DIR": str(target)}
-    run(["cargo", "build", "--locked", "-p", "valancermm-server", "-p", "valancermm-agent",
-         "-p", "valancermm-cli"], cwd=worktree, env=env)
+    run(["cargo", "build", "--locked", "-p", "valencermm-server", "-p", "valencermm-agent",
+         "-p", "valencermm-cli"], cwd=worktree, env=env)
     server, agent, cli = (str(target / "debug" / b) for b in
-                          ("valancermm-server", "valancermm-agent", "valancermm"))
+                          ("valencermm-server", "valencermm-agent", "valencermm"))
 
     # A throwaway CA and a leaf for localhost; the browser pins the leaf's key (ui-shot).
     os.chdir(state)
     ec = ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes"]
     run(["openssl", "req", "-x509", *ec, "-keyout", "ca.key", "-out", "ca.pem", "-days", "2",
-         "-subj", "/CN=valancermm-ui-review-ca"])
+         "-subj", "/CN=valencermm-ui-review-ca"])
     run(["openssl", "req", *ec, "-keyout", "key.pem", "-out", "leaf.csr", "-subj", "/CN=localhost"])
     Path("ext").write_text("subjectAltName=DNS:localhost,IP:127.0.0.1\nbasicConstraints=CA:FALSE\n"
                            "extendedKeyUsage=serverAuth\n")
