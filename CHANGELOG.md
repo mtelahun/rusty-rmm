@@ -8,15 +8,16 @@
   installers, proto packages, service and unit names, install and state paths,
   environment variables, the session cookie and the webhook header all change.
   A 0.3.0 Server or Agent cannot upgrade in place: install the 0.4.0 Server
-  fresh (`doc/deploy.md`) and re-pair each Agent.
+  fresh by `doc/deploy.md`, then install and pair each Agent again.
 
 ### Patching
 
 - Enforce Holds in Update Installs.
 - Update policy scheduler starts Update Installs in each window, defers late
   scheduled reboots and retries scheduled installs when the Agent is busy.
-- Behind reason 2 for scheduled patching, update window rollups, and each
-  Endpoint's next window and last scheduled result in the web UI and CLI.
+- An Endpoint is Behind after missing K scheduled windows in a row or when its
+  last scheduled run failed; update window rollups, and each Endpoint's next
+  window and last scheduled result in the web UI and CLI.
 - Reboot Windows Endpoints after Update Installs per the reboot policy.
 - Push Agent updates from the Server.
 

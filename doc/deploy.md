@@ -169,6 +169,8 @@ The command prints one-liners for Linux/macOS and Windows. Run the right one on 
 
 ## 11. Upgrading
 
+These steps upgrade within ValenceRMM. A RustyRMM 0.3.0 deployment cannot upgrade in place to 0.4.0, because the rename changed the protocol, service names, paths and environment variables: install the Server fresh from section 1 and install and pair each Agent again.
+
 ### Server
 
 As root, rerun the installer with the new release's version, then restart. The Server applies new migrations on startup.
