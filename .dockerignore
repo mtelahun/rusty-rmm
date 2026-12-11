@@ -1,0 +1,9 @@
+.git
+target
+.worktrees
+.claude
+scratchpad
+factory/jobs
+**/node_modules
+valencermm-web/dist
+valencermm-web/src/gen
