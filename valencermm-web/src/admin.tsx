@@ -545,7 +545,7 @@ function AlertSettings({ environment, saved, failed }: { environment: Environmen
           ))}
         </fieldset>
         <label>
-          Watched services (systemd units on Linux, separated by commas or new lines)
+          Watched services (systemd units on Linux, Windows services, launchd jobs on macOS; separated by commas or new lines)
           <textarea
             rows={3}
             value={services}

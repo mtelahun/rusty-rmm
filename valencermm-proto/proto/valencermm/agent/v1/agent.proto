@@ -104,7 +104,8 @@ message HelloAck {
   google.protobuf.Duration inventory_interval = 1;
   google.protobuf.Duration sample_interval = 2;
   google.protobuf.Duration heartbeat_interval = 3;
-  // The Environment's watched systemd units (Linux Agents report their state in each Sample).
+  // The Endpoint's watched services: systemd units on Linux, Windows services, launchd system
+  // jobs on macOS. The Agent reports their state in each Sample.
   repeated string watched_services = 4;
 }
 

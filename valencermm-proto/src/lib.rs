@@ -21,7 +21,7 @@ pub mod operator {
 /// Most services one Environment may watch.
 pub const MAX_WATCHED_SERVICES: usize = 50;
 
-/// Why `name` cannot be a watched systemd unit, or None when it can: 1 to 256 characters of
+/// Why `name` cannot be a watched service name, or None when it can: 1 to 256 characters of
 /// `A-Z a-z 0-9 : _ . \ @ -`, not starting with `-` (it would read as an option).
 pub fn service_name_error(name: &str) -> Option<&'static str> {
     if name.is_empty() || name.len() > 256 {

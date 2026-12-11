@@ -1,4 +1,4 @@
-//! Service down Alerts: a watched systemd unit that Samples report as not running.
+//! Service down Alerts: a watched service (a systemd unit on Linux, a Windows service or a launchd system job on macOS) that Samples report as not running.
 
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;
