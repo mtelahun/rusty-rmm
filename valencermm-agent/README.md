@@ -1,16 +1,22 @@
-# ValenceRMM Server Daemon
-[![License](https://img.shields.io/badge/License-BSD_2--Clause-orange.svg)](https://opensource.org/licenses/BSD-2-Clause)
+# valencermm-agent
 
-ValenceRMM - the Open Source Remote Management and Monitoring Agent
+The ValenceRMM Agent. It runs as a service on each Endpoint (Linux, Windows, macOS), keeps a Session open with the Server's Agent port over mutual TLS, reports inventory and Samples, and carries out Commands, Update Installs and Agent updates.
 
 ## Usage
-```
-Usage: valencermm-agent [OPTIONS]
 
-OPTIONS:
--s, --server                 The IP address of the ValenceRMM server daemon
--p, --port                   The TCP port the ValenceRMM server is listening on [default: 50052]
 ```
+valencermm-agent [--state-dir <dir>] <command>
+
+pair <token> --server <host:port> --ca-fingerprint <sha256> [--install-service]
+                     Pair this Endpoint with a Server using a Pairing Token
+install-service      Install and start the Agent as an OS service (needs root/Administrator)
+uninstall-service    Stop and remove the OS service; pairing state is kept
+run                  Keep a Session open with the Server (what the service runs)
+```
+
+You rarely type these: `valencermm pairing-token create` prints a one-liner that installs the Agent, pairs it and installs its service (see [doc/deploy.md](../doc/deploy.md#10-first-endpoint)).
+
+`--state-dir` holds the Agent's key, certificate and Server details. It defaults to `/var/lib/valencermm-agent` on Linux, `/Library/Application Support/ValenceRMM` on macOS and `C:\ProgramData\ValenceRMM` on Windows.
 
 ## Update Installs (Linux)
 
