@@ -150,6 +150,13 @@ button.danger {
   overflow-wrap: anywhere;
 }
 
+/* Side by side when there is room, stacked on narrow screens. */
+.columns {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 22rem), 1fr));
+  gap: 0 2rem;
+}
+
 .charts {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 22rem), 1fr));

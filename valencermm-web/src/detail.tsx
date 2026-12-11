@@ -133,8 +133,10 @@ export function EndpointDetail({ id, tab = "overview", onSessionEnded }: { id: s
         <Software id={id} failed={failed} />
       ) : (
         <>
-          <Compliance endpoint={endpoint} />
-          <Agent endpoint={endpoint} updated={load} failed={failed} />
+          <div class="columns">
+            <Compliance endpoint={endpoint} />
+            <Agent endpoint={endpoint} updated={load} failed={failed} />
+          </div>
           <Charts id={id} failed={failed} />
           <Services endpoint={endpoint} />
           <Processes id={id} failed={failed} />
