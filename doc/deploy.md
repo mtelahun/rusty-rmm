@@ -243,3 +243,36 @@ sc qc valencermm-agent   # BINARY_PATH_NAME should be under Program Files
 ```
 
 On Windows a plain `install-service` also works (the uninstall above is optional): it stops the service, copies the Agent to `%ProgramFiles%\ValenceRMM`, re-points the service there and starts it. An old Agent registered from `.cargo\bin` cannot self-update until it has run `install-service` once.
+
+## Docker
+
+The [`Dockerfile`](../Dockerfile) builds the Server, with the web UI embedded, into a small image that runs as a non-root user (uid 65532). The steps above still apply for Postgres, the certificate and backups; only how the Server runs changes.
+
+```sh
+docker build -t valencermm-server .
+```
+
+Give the container the database URL, the Operator certificate and key, and a volume for `/var/lib/valencermm`. That volume holds the Agent CA and its key: lose it and every Agent must pair again, so back it up with the database.
+
+```sh
+install -d -m 0750 -o 65532 /etc/valencermm/docker
+install -m 0600 -o 65532 /etc/letsencrypt/live/$RMM_HOST/fullchain.pem /etc/valencermm/docker/operator.crt
+install -m 0600 -o 65532 /etc/letsencrypt/live/$RMM_HOST/privkey.pem /etc/valencermm/docker/operator.key
+
+docker run -d --name valencermm-server --restart unless-stopped \
+  --env-file /etc/valencermm/server.env \
+  -p 443:8443 -p 7443:7443 \
+  -v valencermm-state:/var/lib/valencermm \
+  -v /etc/valencermm/docker:/etc/valencermm:ro \
+  valencermm-server serve --agent-name $RMM_HOST \
+    --operator-cert /etc/valencermm/operator.crt --operator-key /etc/valencermm/operator.key
+docker logs valencermm-server
+```
+
+`DATABASE_URL` in `server.env` must name a host the container can reach: `localhost` there is the container itself. The first Operator:
+
+```sh
+docker exec -it valencermm-server /usr/local/bin/valencermm-server operator add admin admin@example.com
+```
+
+The Server reads the certificate only at startup: after a renewal, copy the files again as above and run `docker restart valencermm-server`. To upgrade, rebuild the image from the new release's tag and recreate the container with the same volume.

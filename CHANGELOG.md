@@ -11,6 +11,11 @@
 - Edit the whole Update policy in the web UI. An Edit policy link opens the
   Environment's Update policy tab.
 
+### Added
+
+- A `Dockerfile` that builds the Server, with the web UI, into a non-root image;
+  `doc/deploy.md` says how to run it.
+
 ### Fixed
 
 - A revoked or deleted Endpoint can no longer keep a Session by holding back its Hello.
