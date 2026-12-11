@@ -46,4 +46,4 @@ real-time monitoring:
 ## Security
 
 - Operators change their own password (`valencermm operator password`, or the Change your password form on the web UI Operators page; ends their other sign-in sessions) and Admins reset another Operator's password (`valencermm operator reset-password <username>`, or Reset password in the web UI Operators table; ends all of that Operator's sign-in sessions)
-- Operator logins are locked for 15 minutes after 5 failures per username or 20 per IP address
+- Operator logins are locked for 15 minutes after 5 failures per username from one IP address (for that IP address only) or 20 per IP address

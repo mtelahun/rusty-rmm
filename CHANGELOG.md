@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- A revoked or deleted Endpoint can no longer keep a Session by holding back its Hello.
+- A Command that leaves a background process running reports the output it wrote, within
+  5 seconds of ending, instead of empty output after its whole timeout.
+- Failed logins lock a username only for the IP address they came from, so nobody can lock
+  an Operator out from elsewhere.
+
 ## 0.4.0 - 2026-12-07
 
 ### Breaking

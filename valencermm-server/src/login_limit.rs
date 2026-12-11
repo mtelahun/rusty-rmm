@@ -1,4 +1,5 @@
-//! Limits failed Operator logins per username and per client IP.
+//! Limits failed Operator logins per username from one client IP, and per client IP.
+//! A username is locked only for the IP that failed, so nobody can lock another Operator out.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -45,7 +46,7 @@ impl Entry {
 
 #[derive(Default)]
 struct State {
-    usernames: HashMap<String, Entry>,
+    usernames: HashMap<(String, Option<IpAddr>), Entry>,
     ips: HashMap<IpAddr, Entry>,
 }
 
@@ -71,7 +72,7 @@ pub struct Attempt<'a> {
 
 impl LoginLimiter {
     /// Checks the limits and, if allowed, registers the attempt in flight, in one step.
-    /// Returns `None` when the username or the IP is locked.
+    /// Returns `None` when the username (from this IP) or the IP is locked.
     pub fn begin(&self, now: Instant, ip: Option<IpAddr>, username: &str) -> Option<Attempt<'_>> {
         let mut state = self.state.lock().unwrap();
         state.usernames.retain(|_, e| {
@@ -84,7 +85,7 @@ impl LoginLimiter {
         });
         let user_locked = state
             .usernames
-            .get(username)
+            .get(&(username.to_string(), ip))
             .is_some_and(|e| e.at_limit(MAX_FAILURES_PER_USERNAME));
         let ip_locked = ip
             .and_then(|ip| state.ips.get(&ip))
@@ -94,7 +95,7 @@ impl LoginLimiter {
         }
         state
             .usernames
-            .entry(username.to_string())
+            .entry((username.to_string(), ip))
             .or_default()
             .in_flight += 1;
         if let Some(ip) = ip {
@@ -133,7 +134,7 @@ impl Drop for Attempt<'_> {
         let mut state = self.limiter.state.lock().unwrap();
         let State { usernames, ips } = &mut *state;
         let entries = usernames
-            .get_mut(&self.username)
+            .get_mut(&(self.username.clone(), self.ip))
             .into_iter()
             .chain(self.ip.and_then(|ip| ips.get_mut(&ip)));
         for (i, e) in entries.enumerate() {
@@ -178,8 +179,12 @@ mod tests {
         }
         assert!(l.begin(t, ip(1), "a").is_some());
         fail(&l, t, ip(1), "a");
-        assert!(l.begin(t, ip(2), "a").is_none());
-        assert!(l.begin(t, ip(2), "b").is_some());
+        assert!(l.begin(t, ip(1), "a").is_none());
+        assert!(l.begin(t, ip(1), "b").is_some());
+        assert!(
+            l.begin(t, ip(2), "a").is_some(),
+            "another IP can still log in as a"
+        );
     }
 
     #[test]
@@ -268,7 +273,7 @@ mod tests {
         fail(&l, t, ip(1), "a");
         drop(l.begin(t + WINDOW, ip(2), "b"));
         let s = l.state.lock().unwrap();
-        assert!(!s.usernames.contains_key("a"));
+        assert!(!s.usernames.contains_key(&("a".to_string(), ip(1))));
         assert!(!s.ips.contains_key(&ip(1).unwrap()));
     }
 

@@ -68,6 +68,19 @@ pub enum LiveError {
     Timeout,
 }
 
+/// A waiting request's entry, removed on drop: also when the caller gives up and the request is
+/// cancelled before the reply or the timeout.
+struct Slot<'a, T> {
+    map: &'a Mutex<HashMap<(Uuid, String), T>>,
+    key: (Uuid, String),
+}
+
+impl<T> Drop for Slot<'_, T> {
+    fn drop(&mut self) {
+        self.map.lock().unwrap().remove(&self.key);
+    }
+}
+
 /// A registered Session: `close` fires when it is replaced or disconnected.
 pub struct Registration {
     pub id: u64,
@@ -130,20 +143,22 @@ impl Sessions {
             .lock()
             .unwrap()
             .insert(key.clone(), tx);
+        let _slot = Slot {
+            map: &self.pending_process_lists,
+            key,
+        };
         let request = ServerMessage {
             message: Some(server_message::Message::ProcessListRequest(
                 ProcessListRequest { request_id },
             )),
         };
-        let result = match outbound.send(Ok(request)).await {
+        match outbound.send(Ok(request)).await {
             Err(_) => Err(LiveError::Offline),
             Ok(()) => match tokio::time::timeout(wait, rx).await {
                 Ok(Ok(processes)) => Ok(processes),
                 Ok(Err(_)) | Err(_) => Err(LiveError::Timeout),
             },
-        };
-        self.pending_process_lists.lock().unwrap().remove(&key);
-        result
+        }
     }
 
     /// Delivers an Agent's process list to the request waiting for it, if any.
@@ -171,20 +186,22 @@ impl Sessions {
             .lock()
             .unwrap()
             .insert(key.clone(), tx);
+        let _slot = Slot {
+            map: &self.pending_update_checks,
+            key,
+        };
         let request = ServerMessage {
             message: Some(server_message::Message::CheckUpdatesRequest(
                 CheckUpdatesRequest { request_id },
             )),
         };
-        let result = match outbound.send(Ok(request)).await {
+        match outbound.send(Ok(request)).await {
             Err(_) => Err(LiveError::Offline),
             Ok(()) => match tokio::time::timeout(wait, rx).await {
                 Ok(Ok(ok)) => Ok(ok),
                 Ok(Err(_)) | Err(_) => Err(LiveError::Timeout),
             },
-        };
-        self.pending_update_checks.lock().unwrap().remove(&key);
-        result
+        }
     }
 
     /// Delivers an Agent's Done to the check waiting for it, if any.
@@ -242,6 +259,21 @@ mod tests {
 
         sessions.remove(ep, second.id);
         assert!(!sessions.is_online(ep));
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_request_leaves_no_waiting_entry() {
+        let sessions = Sessions::default();
+        let ep = Uuid::now_v7();
+        let (tx, _rx) = mpsc::channel(4);
+        let _reg = sessions.register(ep, tx, 2);
+        let long = Duration::from_secs(60);
+        let short = Duration::from_millis(50);
+        // The caller gives up long before the reply or the request's own timeout.
+        let _ = tokio::time::timeout(short, sessions.request_process_list(ep, long)).await;
+        let _ = tokio::time::timeout(short, sessions.request_check_updates(ep, long)).await;
+        assert!(sessions.pending_process_lists.lock().unwrap().is_empty());
+        assert!(sessions.pending_update_checks.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
