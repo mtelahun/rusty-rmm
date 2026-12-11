@@ -31,7 +31,18 @@ const rate = (n: number) => `${bytes(n)}/s`;
 const pct = (n: number) => `${n.toFixed(0)}%`;
 const ms = (ts: Timestamp | undefined) => (ts ? timestampDate(ts).getTime() : 0);
 
-export function EndpointDetail({ id, onSessionEnded }: { id: string; onSessionEnded: () => void }) {
+const TABS: [string, string][] = [
+  ["overview", "Overview"],
+  ["inventory", "Inventory"],
+  ["tags", "Tags"],
+  ["patching", "Scheduled patching"],
+  ["updates", "Updates"],
+  ["alerts", "Alerts"],
+  ["software", "Software"],
+  ["monitors", "Monitors"],
+];
+
+export function EndpointDetail({ id, tab = "overview", onSessionEnded }: { id: string; tab?: string; onSessionEnded: () => void }) {
   const [endpoint, setEndpoint] = useState<Endpoint | undefined>(undefined);
   const [error, setError] = useState("");
 
@@ -99,18 +110,38 @@ export function EndpointDetail({ id, onSessionEnded }: { id: string; onSessionEn
         </div>
       </div>
       {error && <p class="error" role="alert">{error}</p>}
-      <Compliance endpoint={endpoint} />
-      <Tags endpoint={endpoint} setEndpoint={setEndpoint} failed={failed} />
-      <ScheduledPatching endpoint={endpoint} />
-      <Updates endpoint={endpoint} failed={failed} />
-      <Agent endpoint={endpoint} updated={load} failed={failed} />
-      <AlertSettings key={endpoint.id} endpoint={endpoint} saved={load} failed={failed} />
-      <Services endpoint={endpoint} />
-      <Inventory endpoint={endpoint} />
-      <Software id={id} failed={failed} />
-      <Charts id={id} failed={failed} />
-      <Processes id={id} failed={failed} />
-      <Commands endpoint={endpoint} failed={failed} />
+      <nav class="tabs" aria-label="Endpoint sections">
+        {TABS.map(([key, label]) => (
+          <a key={key} href={`#/endpoints/${id}/${key}`} aria-current={tab === key ? "page" : undefined}>
+            {label}
+          </a>
+        ))}
+      </nav>
+      {tab === "inventory" ? (
+        <Inventory endpoint={endpoint} />
+      ) : tab === "tags" ? (
+        <Tags endpoint={endpoint} setEndpoint={setEndpoint} failed={failed} />
+      ) : tab === "patching" ? (
+        <ScheduledPatching endpoint={endpoint} />
+      ) : tab === "updates" ? (
+        <Updates endpoint={endpoint} failed={failed} />
+      ) : tab === "alerts" ? (
+        <AlertSettings key={endpoint.id} endpoint={endpoint} saved={load} failed={failed} />
+      ) : tab === "software" ? (
+        <Software id={id} failed={failed} />
+      ) : tab === "monitors" ? (
+        <>
+          <Charts id={id} failed={failed} />
+          <Services endpoint={endpoint} />
+          <Processes id={id} failed={failed} />
+        </>
+      ) : (
+        <>
+          <Compliance endpoint={endpoint} />
+          <Agent endpoint={endpoint} updated={load} failed={failed} />
+          <Commands endpoint={endpoint} failed={failed} />
+        </>
+      )}
     </main>
   );
 }

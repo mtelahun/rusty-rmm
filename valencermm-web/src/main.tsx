@@ -77,7 +77,7 @@ function App() {
 
   if (loggedIn === undefined) return <p class="muted">Loading…</p>;
   if (!loggedIn) return <Login onDone={check} />;
-  const detailId = /^#\/endpoints\/([^/]+)$/.exec(hash)?.[1];
+  const [, detailId, detailTab] = /^#\/endpoints\/([^/]+)(?:\/([a-z]+))?$/.exec(hash) ?? [];
   const endSession = () => {
     setLoggedIn(false);
   };
@@ -109,7 +109,7 @@ function App() {
         </div>
       </header>
       {detailId ? (
-        <EndpointDetail id={detailId} onSessionEnded={endSession} />
+        <EndpointDetail id={detailId} tab={detailTab} onSessionEnded={endSession} />
       ) : hash === "#/environments" ? (
         <Environments isAdmin={isAdmin} onSessionEnded={endSession} />
       ) : hash === "#/alerts" ? (

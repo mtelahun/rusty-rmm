@@ -245,6 +245,12 @@ nav a[aria-current="page"] {
   text-decoration: underline;
 }
 
+nav.tabs {
+  margin-top: 1rem;
+  padding-bottom: 0.5rem;
+  border-bottom: 1px solid var(--line);
+}
+
 form.inline {
   display: flex;
   flex-wrap: wrap;
