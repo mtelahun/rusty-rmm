@@ -4,7 +4,7 @@ Open source remote monitoring and management (RMM). A central Server watches and
 
 ![The Overview tab of an Endpoint in the web UI](doc/endpoint-overview.png)
 
-**Status:** version 0.4.0. ValenceRMM is early software: it is used, but not yet production-hardened. Read [CHANGELOG.md](CHANGELOG.md) before upgrading.
+**Status:** version 0.4.2. ValenceRMM is early software: it is used, but not yet production-hardened. Read [CHANGELOG.md](CHANGELOG.md) before upgrading.
 
 ## The pieces
 
