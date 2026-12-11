@@ -39,7 +39,6 @@ const TABS: [string, string][] = [
   ["updates", "Updates"],
   ["alerts", "Alerts"],
   ["software", "Software"],
-  ["monitors", "Monitors"],
 ];
 
 export function EndpointDetail({ id, tab = "overview", onSessionEnded }: { id: string; tab?: string; onSessionEnded: () => void }) {
@@ -82,6 +81,9 @@ export function EndpointDetail({ id, tab = "overview", onSessionEnded }: { id: s
       })
       .catch(failed);
   };
+
+  // An unknown tab (e.g. an old link) shows Overview.
+  if (!TABS.some(([key]) => key === tab)) tab = "overview";
 
   if (!endpoint) {
     return (
@@ -129,16 +131,13 @@ export function EndpointDetail({ id, tab = "overview", onSessionEnded }: { id: s
         <AlertSettings key={endpoint.id} endpoint={endpoint} saved={load} failed={failed} />
       ) : tab === "software" ? (
         <Software id={id} failed={failed} />
-      ) : tab === "monitors" ? (
-        <>
-          <Charts id={id} failed={failed} />
-          <Services endpoint={endpoint} />
-          <Processes id={id} failed={failed} />
-        </>
       ) : (
         <>
           <Compliance endpoint={endpoint} />
           <Agent endpoint={endpoint} updated={load} failed={failed} />
+          <Charts id={id} failed={failed} />
+          <Services endpoint={endpoint} />
+          <Processes id={id} failed={failed} />
           <Commands endpoint={endpoint} failed={failed} />
         </>
       )}
