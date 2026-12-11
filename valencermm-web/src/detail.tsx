@@ -198,6 +198,7 @@ function ScheduledPatching({ endpoint }: { endpoint: Endpoint }) {
   return (
     <section>
       <h3>Scheduled patching</h3>
+      <p><a href="#/environments">Edit policy</a></p>
       {!sp ? (
         <p class="muted">Not tracked</p>
       ) : (
