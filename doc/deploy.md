@@ -246,33 +246,48 @@ On Windows a plain `install-service` also works (the uninstall above is optional
 
 ## Docker
 
-The [`Dockerfile`](../Dockerfile) builds the Server, with the web UI embedded, into a small image that runs as a non-root user (uid 65532). The steps above still apply for Postgres, the certificate and backups; only how the Server runs changes.
+The [`Dockerfile`](../Dockerfile) builds the Server, with the web UI embedded, into a small image that runs as a non-root user (uid 65532). [`compose.yaml`](../compose.yaml) runs it with its own Postgres 17, so the VM needs only Docker: skip sections 2, 3, 4 and 6. The firewall (section 1) and the certificate (section 5) still apply.
+
+From the repository root, checked out at the release's tag:
 
 ```sh
-docker build -t valencermm-server .
+install -m 0600 deploy/compose.env.example .env
+$EDITOR .env   # POSTGRES_PASSWORD (letters and digits), VALENCERMM_HOSTNAME, optional email
+install -d -m 0750 -o 65532 certs
+install -m 0600 -o 65532 /etc/letsencrypt/live/$RMM_HOST/fullchain.pem certs/operator.crt
+install -m 0600 -o 65532 /etc/letsencrypt/live/$RMM_HOST/privkey.pem certs/operator.key
+docker compose up -d --build
+docker compose logs server
 ```
 
-Give the container the database URL, the Operator certificate and key, and a volume for `/var/lib/valencermm`. That volume holds the Agent CA and its key: lose it and every Agent must pair again, so back it up with the database.
+Postgres is reachable only by the Server, on the Compose network. Two volumes hold the data: `postgres` (the database) and `state` (the Agent CA and its key; lose it and every Agent must pair again). The first Operator:
 
 ```sh
-install -d -m 0750 -o 65532 /etc/valencermm/docker
-install -m 0600 -o 65532 /etc/letsencrypt/live/$RMM_HOST/fullchain.pem /etc/valencermm/docker/operator.crt
-install -m 0600 -o 65532 /etc/letsencrypt/live/$RMM_HOST/privkey.pem /etc/valencermm/docker/operator.key
+docker compose exec server /usr/local/bin/valencermm-server operator add admin admin@example.com
+```
 
+**Certificates.** The Server reads the certificate only at startup: after a renewal, copy the two files into `certs/` again as above and run `docker compose restart server`.
+
+**Backups.** Back up a database dump and the `state` volume, and keep them off the VM:
+
+```sh
+docker compose exec -T postgres pg_dump -U valencermm -Fc valencermm > valencermm.dump
+docker run --rm -v valence-rmm_state:/state:ro -v "$PWD":/backup busybox tar czf /backup/state.tgz -C /state .
+```
+
+The volume name starts with the Compose project name, which is the checkout's folder name (`docker volume ls` shows it).
+
+**Upgrading.** Check out the new release's tag, then `docker compose up -d --build`. The Server applies new migrations on startup.
+
+**Your own Postgres.** To run only the Server container against an existing database, build the image with `docker build -t valencermm-server .` and run it with `DATABASE_URL`, the certificate folder and a volume for `/var/lib/valencermm`:
+
+```sh
 docker run -d --name valencermm-server --restart unless-stopped \
-  --env-file /etc/valencermm/server.env \
+  -e DATABASE_URL=postgres://valencermm:CHANGE_ME@db.example.com/valencermm \
   -p 443:8443 -p 7443:7443 \
-  -v valencermm-state:/var/lib/valencermm \
-  -v /etc/valencermm/docker:/etc/valencermm:ro \
+  -v valencermm-state:/var/lib/valencermm -v "$PWD/certs":/etc/valencermm:ro \
   valencermm-server serve --agent-name $RMM_HOST \
     --operator-cert /etc/valencermm/operator.crt --operator-key /etc/valencermm/operator.key
-docker logs valencermm-server
 ```
 
-`DATABASE_URL` in `server.env` must name a host the container can reach: `localhost` there is the container itself. The first Operator:
-
-```sh
-docker exec -it valencermm-server /usr/local/bin/valencermm-server operator add admin admin@example.com
-```
-
-The Server reads the certificate only at startup: after a renewal, copy the files again as above and run `docker restart valencermm-server`. To upgrade, rebuild the image from the new release's tag and recreate the container with the same volume.
+`localhost` in `DATABASE_URL` is the container itself, not the VM.

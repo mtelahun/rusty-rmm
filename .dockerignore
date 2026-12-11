@@ -7,3 +7,5 @@ factory/jobs
 **/node_modules
 valencermm-web/dist
 valencermm-web/src/gen
+.env
+certs
