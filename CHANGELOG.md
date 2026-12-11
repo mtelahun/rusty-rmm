@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `compose.yaml` runs the Server with its own Postgres 17 container
+  (`docker compose up -d --build`); `doc/deploy.md` covers setup, backups and upgrades.
+
 ## 0.4.2 - 2026-12-11
 
 ### Web UI

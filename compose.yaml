@@ -1,0 +1,51 @@
+# The Server and its Postgres, from the repository root:
+#   cp deploy/compose.env.example .env && $EDITOR .env
+#   docker compose up -d --build
+# doc/deploy.md ("Docker") has the certificate, first Operator and backup steps.
+
+services:
+  postgres:
+    image: postgres:17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: valencermm
+      POSTGRES_DB: valencermm
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    volumes:
+      - postgres:/var/lib/postgresql/data
+    # No published port: only the Server reaches it, on the Compose network.
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "valencermm", "-d", "valencermm"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  server:
+    build: .
+    image: valencermm-server
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    # Optional settings (email, public URL, webhooks) come from the same .env.
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DATABASE_URL: postgres://valencermm:${POSTGRES_PASSWORD}@postgres/valencermm
+    command:
+      - serve
+      - --agent-name=${VALENCERMM_HOSTNAME:?set VALENCERMM_HOSTNAME in .env}
+      - --operator-cert=/etc/valencermm/operator.crt
+      - --operator-key=/etc/valencermm/operator.key
+    ports:
+      - "${VALENCERMM_OPERATOR_PORT:-443}:8443"
+      - "7443:7443"
+    volumes:
+      # The Agent CA and its key: lose this and every Agent must pair again.
+      - state:/var/lib/valencermm
+      - ${VALENCERMM_CERT_DIR:-./certs}:/etc/valencermm:ro
+
+volumes:
+  postgres:
+  state:
