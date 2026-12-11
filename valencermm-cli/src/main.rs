@@ -324,12 +324,13 @@ enum EnvCmd {
         #[command(subcommand)]
         command: MemberCmd,
     },
-    /// Show an Environment's watched services, or replace them (Admins only). Linux Agents
+    /// Show an Environment's watched services, or replace them (Admins only). Agents
     /// report each one; one that stays not running opens a service down Alert.
     WatchServices {
         /// Environment name or id.
         environment: String,
-        /// A systemd unit to watch, e.g. nginx or nginx.service; repeat for more. Replaces the list.
+        /// A service to watch (a systemd unit on Linux, a Windows service or a launchd system
+        /// job on macOS), e.g. nginx; repeat for more. Replaces the list.
         #[arg(long = "watch-service")]
         services: Vec<String>,
         /// Watch nothing.

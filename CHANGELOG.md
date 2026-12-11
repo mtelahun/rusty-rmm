@@ -4,6 +4,8 @@
 
 ### Added
 
+- An Operator guide (`doc/guide/`), a security document (`doc/security.md`), a
+  documentation index (`doc/README.md`) and `SECURITY.md` for reporting vulnerabilities.
 - `compose.yaml` runs the Server with its own Postgres 17 container
   (`docker compose up -d --build`); `doc/deploy.md` covers setup, backups and upgrades.
 

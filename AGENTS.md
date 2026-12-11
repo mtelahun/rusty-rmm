@@ -4,6 +4,11 @@ A Rust workspace (`valencermm-server`, `valencermm-agent`, `valencermm-cli`,
 `valencermm-proto`) plus a Preact web UI in `valencermm-web`. Domain terms are in
 `CONTEXT.md`; deployment is in `doc/deploy.md`.
 
+User docs are in `doc/` (index: `doc/README.md`). A change to what Operators can
+do or see updates its page in `doc/guide/` (web UI steps and the CLI command),
+and a change to authentication, the Agent connection, roles, stored data or
+retention updates `doc/security.md`.
+
 ## Setup
 
 A fresh checkout needs a Rust stable toolchain (with rustfmt and clippy),

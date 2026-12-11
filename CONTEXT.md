@@ -119,7 +119,7 @@ A free-text label on an Endpoint, such as `db` or `kiosk`, for finding Endpoints
 _Avoid_: Label, group
 
 **Hold**:
-A rule that stops ValenceRMM installing matching Updates on an Environment's Endpoints or on one Endpoint, until it is removed or expires. An Update Install the Server requests skips the held Updates (each ends _held_) and the Updates that would pull in a held package (each ends _blocked by hold_); neither is a failure. An Endpoint whose Agent is too old to honour Holds is refused an Update Install while a Hold matches. An Operator can still install a held Update by name.
+A rule that stops ValenceRMM installing matching Updates on an Environment's Endpoints or on one Endpoint, until it is removed or expires. An Update Install the Server requests skips the held Updates (each ends _held_) and the Updates that would pull in a held package (each ends _blocked by hold_); neither is a failure. An Endpoint whose Agent is too old to honour Holds is refused an Update Install while a Hold matches.
 _Avoid_: Exclusion, deferral, pin
 
 **Installed software**:

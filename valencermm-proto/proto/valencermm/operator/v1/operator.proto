@@ -277,7 +277,8 @@ message Environment {
   uint32 cpu_threshold_percent = 7;
   uint32 memory_threshold_percent = 8;
   uint32 disk_threshold_percent = 9;
-  // systemd units whose Linux Agents report them; a watched service not running opens an Alert.
+  // Services the Agents report on (systemd units on Linux, Windows services, launchd system jobs
+  // on macOS); a watched service not running opens an Alert.
   repeated string watched_services = 10;
 }
 

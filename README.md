@@ -53,8 +53,12 @@ The CLI's commands are in [valencermm-cli/README.md](valencermm-cli/README.md).
 
 ## Documentation
 
+Start at [doc/README.md](doc/README.md), the index.
+
 | Document | For |
 |---|---|
+| [doc/guide/](doc/README.md#using-valencermm) | Using ValenceRMM: pairing, patching, Alerts, Commands, Operators, in the web UI and CLI |
+| [doc/security.md](doc/security.md) | The trust model, what each role can do, stored data, hardening and known limits |
 | [doc/deploy.md](doc/deploy.md) | Installing, backing up, restoring and upgrading the Server and Agents |
 | [doc/feature-list.md](doc/feature-list.md) | Everything ValenceRMM does |
 | [valencermm-cli/README.md](valencermm-cli/README.md) | The `valencermm` commands |
