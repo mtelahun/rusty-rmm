@@ -1,9 +1,9 @@
-# Open MM Feature List
+# ValenceRMM Feature List
 
 ## Pairing
 Download client installer from specially crafted url to associate an endpoint with a specific environment
 
-## Tunneling
+## Tunneling (planned, not built yet)
 Create local or remote tunnels through an endpoint. A local tunnel talks to a port on the endpoint. A remote tunnel talks to a host on a network reachable by the endpoint but not directly accessable from the management server.
 
 ## Endpoint Information
