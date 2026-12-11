@@ -150,6 +150,13 @@ button.danger {
   overflow-wrap: anywhere;
 }
 
+/* Side by side when there is room, stacked on narrow screens. */
+.columns {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 22rem), 1fr));
+  gap: 0 2rem;
+}
+
 .charts {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 22rem), 1fr));
@@ -243,6 +250,12 @@ nav a {
 
 nav a[aria-current="page"] {
   text-decoration: underline;
+}
+
+nav.tabs {
+  margin-top: 1rem;
+  padding-bottom: 0.5rem;
+  border-bottom: 1px solid var(--line);
 }
 
 form.inline {

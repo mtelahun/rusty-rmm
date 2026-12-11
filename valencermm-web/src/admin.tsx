@@ -15,6 +15,37 @@ const EXPIRIES: [number, string][] = [
   [30 * 86400, "30 days"],
 ];
 
+const ENVIRONMENT_TABS: [string, string][] = [
+  ["overview", "Overview"],
+  ["policy", "Update policy"],
+  ["alerts", "Alerts"],
+  ["webhooks", "Webhooks"],
+  ["tokens", "Pairing Tokens"],
+  ["audit", "Audit"],
+];
+const ADMIN_ONLY_TABS = ["alerts", "webhooks"];
+
+const OPERATOR_TABS: [string, string][] = [
+  ["account", "Your account"],
+  ["operators", "Operators"],
+];
+
+function Tabs({ tabs, current, href }: { tabs: [string, string][]; current: string; href: (key: string) => string }) {
+  return (
+    <nav class="tabs" aria-label="Sections">
+      {tabs.map(([key, label]) => (
+        <a
+          key={key}
+          href={href(key)}
+          aria-current={key === current ? "page" : undefined}
+        >
+          {label}
+        </a>
+      ))}
+    </nav>
+  );
+}
+
 function failHandler(onSessionEnded: () => void, setError: (m: string) => void) {
   return (e: unknown) => {
     if (needsLogin(e)) onSessionEnded();
@@ -22,9 +53,11 @@ function failHandler(onSessionEnded: () => void, setError: (m: string) => void) 
   };
 }
 
-export function Environments({ isAdmin, onSessionEnded }: { isAdmin: boolean; onSessionEnded: () => void }) {
+export function Environments({ isAdmin, selected, tab: wanted, onSessionEnded }: { isAdmin: boolean; selected: string; tab?: string; onSessionEnded: () => void }) {
+  const tabs = ENVIRONMENT_TABS.filter(([key]) => isAdmin || !ADMIN_ONLY_TABS.includes(key));
+  // An unknown tab, or one this Operator can't see, shows Overview.
+  const tab = tabs.some(([key]) => key === wanted) ? (wanted as string) : "overview";
   const [environments, setEnvironments] = useState<Environment[] | undefined>(undefined);
-  const [selected, setSelected] = useState("");
   const [name, setName] = useState("");
   const [owner, setOwner] = useState("");
   const [error, setError] = useState("");
@@ -50,7 +83,7 @@ export function Environments({ isAdmin, onSessionEnded }: { isAdmin: boolean; on
       .then((env) => {
         setName("");
         setOwner("");
-        setSelected(env.id);
+        location.hash = `#/environments/${env.id}`;
         load();
       })
       .catch(failed);
@@ -105,15 +138,7 @@ export function Environments({ isAdmin, onSessionEnded }: { isAdmin: boolean; on
               {environments.map((env) => (
                 <tr key={env.id} class={env.id === selected ? "selected" : ""}>
                   <td>
-                    <a
-                      href="#/environments"
-                      onClick={(e) => {
-                        e.preventDefault();
-                        setSelected(env.id);
-                      }}
-                    >
-                      {env.name}
-                    </a>
+                    <a href={`#/environments/${env.id}/${tab}`}>{env.name}</a>
                   </td>
                   <td>{env.owner}</td>
                   <td>{when(env.createdAt)}</td>
@@ -123,24 +148,29 @@ export function Environments({ isAdmin, onSessionEnded }: { isAdmin: boolean; on
         </table>
         </div>
       )}
-      {current && <OwnerForm key={current.id} environment={current} saved={load} failed={failed} />}
-      {current && <UpdatePolicySettings key={current.id} environment={current} failed={failed} />}
-      {current && isAdmin && <AlertSettings key={current.id} environment={current} saved={load} failed={failed} />}
-      {current && isAdmin && <Webhooks key={current.id} environment={current} failed={failed} />}
-      {current && <PairingTokens key={current.id} environment={current} failed={failed} />}
-      {current && <RunOnEnvironment key={current.id} environment={current} failed={failed} />}
-      {current && isAdmin && (
-        <DeleteEnvironment
-          key={current.id}
-          environment={current}
-          deleted={() => {
-            setSelected("");
-            load();
-          }}
-          onSessionEnded={onSessionEnded}
-        />
+      {current && <Tabs tabs={tabs} current={tab} href={(key) => `#/environments/${current.id}/${key}`} />}
+      {current && tab === "overview" && (
+        <>
+          <OwnerForm key={current.id} environment={current} saved={load} failed={failed} />
+          <RunOnEnvironment key={current.id} environment={current} failed={failed} />
+          {isAdmin && (
+            <DeleteEnvironment
+              key={current.id}
+              environment={current}
+              deleted={() => {
+                location.hash = "#/environments";
+                load();
+              }}
+              onSessionEnded={onSessionEnded}
+            />
+          )}
+        </>
       )}
-      {current && (
+      {current && tab === "policy" && <UpdatePolicySettings key={current.id} environment={current} failed={failed} />}
+      {current && isAdmin && tab === "alerts" && <AlertSettings key={current.id} environment={current} saved={load} failed={failed} />}
+      {current && isAdmin && tab === "webhooks" && <Webhooks key={current.id} environment={current} failed={failed} />}
+      {current && tab === "tokens" && <PairingTokens key={current.id} environment={current} failed={failed} />}
+      {current && tab === "audit" && (
         <section>
           <h3>Audit</h3>
           <AuditLog key={current.id} environmentId={current.id} onSessionEnded={onSessionEnded} />
@@ -998,7 +1028,9 @@ function ResetPassword({ username, isSelf, onReset, onSessionEnded, onStart, cle
   );
 }
 
-export function Operators({ isAdmin, onSessionEnded }: { isAdmin: boolean; onSessionEnded: () => void }) {
+export function Operators({ isAdmin, tab: wanted, onSessionEnded }: { isAdmin: boolean; tab?: string; onSessionEnded: () => void }) {
+  // Non-Admins, and an unknown tab, get Your account.
+  const tab = isAdmin && wanted === "operators" ? "operators" : "account";
   const [username, setUsername] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -1113,6 +1145,9 @@ export function Operators({ isAdmin, onSessionEnded }: { isAdmin: boolean; onSes
 
   return (
     <main>
+      {isAdmin && <Tabs tabs={OPERATOR_TABS} current={tab} href={(key) => `#/operators/${key}`} />}
+      {(!isAdmin || tab === "account") && (
+        <>
       <h2>Your email address</h2>
       {me && <EmailEditor key={me.email} username={me.username} email={me.email} onSaved={load} onSessionEnded={onSessionEnded} onStart={clearMessages} clearSignal={clearSignal} />}
       <h2>Change your password</h2>
@@ -1164,7 +1199,9 @@ export function Operators({ isAdmin, onSessionEnded }: { isAdmin: boolean; onSes
         )}
         {changed && <p role="status">Password changed. Your other sign-in sessions were ended.</p>}
       </form>
-      {isAdmin && (
+        </>
+      )}
+      {isAdmin && tab === "operators" && (
         <>
           <h2>Operators</h2>
           {resetDone && <p role="status">Password reset for {resetDone}.</p>}
@@ -1228,8 +1265,8 @@ export function Operators({ isAdmin, onSessionEnded }: { isAdmin: boolean; onSes
           )}
         </>
       )}
-      <h2>Add an Operator</h2>
-      {isAdmin ? (
+      {isAdmin && tab === "operators" && <h2>Add an Operator</h2>}
+      {isAdmin && tab === "operators" && (
         <form class="stack" onSubmit={submit}>
           <label>
             Username
@@ -1283,8 +1320,6 @@ export function Operators({ isAdmin, onSessionEnded }: { isAdmin: boolean; onSes
             {busy ? "Adding…" : "Add Operator"}
           </button>
         </form>
-      ) : (
-        <p class="muted">Only Administrators can add Operators.</p>
       )}
     </main>
   );
