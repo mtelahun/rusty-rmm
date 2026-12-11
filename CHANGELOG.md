@@ -1,6 +1,15 @@
 # Changelog
 
-## Unreleased
+## 0.4.2 - 2026-12-11
+
+### Web UI
+
+- The Endpoint page is split into tabs. Overview shows Monitoring, with
+  Compliance and Agent side by side.
+- The Environments and Operators pages are split into tabs. The selected
+  Environment and tab are in the URL, so links and Back work.
+- Edit the whole Update policy in the web UI. An Edit policy link opens the
+  Environment's Update policy tab.
 
 ### Fixed
 
@@ -9,6 +18,15 @@
   5 seconds of ending, instead of empty output after its whole timeout.
 - Failed logins lock a username only for the IP address they came from, so nobody can lock
   an Operator out from elsewhere.
+- Cancelled process-list and check-updates requests no longer leave an entry behind on
+  the Server.
+- `SMTP_FROM` is quoted in `server.env.example`, so sourcing the file no longer fails.
+
+### Documentation
+
+- A README and LICENSE (BSD 2-Clause) for the project. The Agent README
+  describes the Agent's commands, and the Update policy entry in `CONTEXT.md`
+  says the Server starts Update Installs in each window.
 
 ## 0.4.0 - 2026-12-07
 

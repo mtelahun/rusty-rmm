@@ -3097,7 +3097,7 @@ dependencies = [
 
 [[package]]
 name = "valencermm-agent"
-version = "0.4.0"
+version = "0.4.2"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3130,7 +3130,7 @@ dependencies = [
 
 [[package]]
 name = "valencermm-cli"
-version = "0.4.0"
+version = "0.4.2"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3154,7 +3154,7 @@ dependencies = [
 
 [[package]]
 name = "valencermm-proto"
-version = "0.4.0"
+version = "0.4.2"
 dependencies = [
  "prost",
  "prost-types",
@@ -3166,7 +3166,7 @@ dependencies = [
 
 [[package]]
 name = "valencermm-server"
-version = "0.4.0"
+version = "0.4.2"
 dependencies = [
  "anyhow",
  "argon2",

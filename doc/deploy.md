@@ -25,7 +25,7 @@ Create the `valencermm` user, then install the binary from the release installer
 ```sh
 useradd --system --no-create-home --shell /usr/sbin/nologin valencermm
 curl --proto '=https' --tlsv1.2 -LsSf \
-  https://github.com/mtelahun/valence-rmm/releases/download/v0.4.0/valencermm-server-installer.sh \
+  https://github.com/mtelahun/valence-rmm/releases/download/v0.4.2/valencermm-server-installer.sh \
   | CARGO_HOME=/opt/valencermm INSTALLER_NO_MODIFY_PATH=1 sh
 /opt/valencermm/bin/valencermm-server --version
 ```
@@ -177,7 +177,7 @@ As root, rerun the installer with the new release's version, then restart. The S
 
 ```sh
 curl --proto '=https' --tlsv1.2 -LsSf \
-  https://github.com/mtelahun/valence-rmm/releases/download/v0.4.0/valencermm-server-installer.sh \
+  https://github.com/mtelahun/valence-rmm/releases/download/v0.4.2/valencermm-server-installer.sh \
   | CARGO_HOME=/opt/valencermm INSTALLER_NO_MODIFY_PATH=1 sh
 systemctl restart valencermm-server
 /opt/valencermm/bin/valencermm-server --version
@@ -192,7 +192,7 @@ From a non-root shell, put `sudo` on the `sh` side of the pipe, with the variabl
 The Server pushes Agent updates from its Agent releases folder, `/var/lib/valencermm/agent-releases` (set another with `--agent-releases-dir`). Each release is a folder named for its version, with one folder per Rust target triple holding the Agent binary: `valencermm-agent`, or `valencermm-agent.exe` for Windows. As root, unpack a GitHub release into it:
 
 ```sh
-VERSION=0.4.0
+VERSION=0.4.2
 REL=/var/lib/valencermm/agent-releases/$VERSION
 URL=https://github.com/mtelahun/valence-rmm/releases/download/v$VERSION
 for t in x86_64-unknown-linux-gnu x86_64-apple-darwin aarch64-apple-darwin; do
@@ -227,7 +227,7 @@ Linux/macOS:
 
 ```sh
 curl --proto '=https' --tlsv1.2 -LsSf \
-  https://github.com/mtelahun/valence-rmm/releases/download/v0.4.0/valencermm-agent-installer.sh | sh
+  https://github.com/mtelahun/valence-rmm/releases/download/v0.4.2/valencermm-agent-installer.sh | sh
 sudo ~/.cargo/bin/valencermm-agent uninstall-service
 sudo ~/.cargo/bin/valencermm-agent install-service
 /usr/local/bin/valencermm-agent --version
@@ -236,7 +236,7 @@ sudo ~/.cargo/bin/valencermm-agent install-service
 Windows (PowerShell as Administrator):
 
 ```powershell
-[Net.ServicePointManager]::SecurityProtocol = 'Tls12'; irm https://github.com/mtelahun/valence-rmm/releases/download/v0.4.0/valencermm-agent-installer.ps1 | iex
+[Net.ServicePointManager]::SecurityProtocol = 'Tls12'; irm https://github.com/mtelahun/valence-rmm/releases/download/v0.4.2/valencermm-agent-installer.ps1 | iex
 & "$env:USERPROFILE\.cargo\bin\valencermm-agent.exe" uninstall-service
 & "$env:USERPROFILE\.cargo\bin\valencermm-agent.exe" install-service
 sc qc valencermm-agent   # BINARY_PATH_NAME should be under Program Files
