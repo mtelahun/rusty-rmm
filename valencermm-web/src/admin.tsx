@@ -30,19 +30,22 @@ const OPERATOR_TABS: [string, string][] = [
   ["operators", "Operators"],
 ];
 
-// Tabs kept in component state: these pages keep their selection in state too.
-function Tabs({ tabs, current, select }: { tabs: [string, string][]; current: string; select: (key: string) => void }) {
+// `select` keeps the tab in component state instead of following `href`.
+function Tabs({ tabs, current, href, select }: { tabs: [string, string][]; current: string; href: (key: string) => string; select?: (key: string) => void }) {
   return (
     <nav class="tabs" aria-label="Sections">
       {tabs.map(([key, label]) => (
         <a
           key={key}
-          href={location.hash}
+          href={href(key)}
           aria-current={key === current ? "page" : undefined}
-          onClick={(e) => {
-            e.preventDefault();
-            select(key);
-          }}
+          onClick={
+            select &&
+            ((e) => {
+              e.preventDefault();
+              select(key);
+            })
+          }
         >
           {label}
         </a>
@@ -58,10 +61,11 @@ function failHandler(onSessionEnded: () => void, setError: (m: string) => void) 
   };
 }
 
-export function Environments({ isAdmin, onSessionEnded }: { isAdmin: boolean; onSessionEnded: () => void }) {
-  const [tab, setTab] = useState("overview");
+export function Environments({ isAdmin, selected, tab: wanted, onSessionEnded }: { isAdmin: boolean; selected: string; tab?: string; onSessionEnded: () => void }) {
+  const tabs = ENVIRONMENT_TABS.filter(([key]) => isAdmin || !ADMIN_ONLY_TABS.includes(key));
+  // An unknown tab, or one this Operator can't see, shows Overview.
+  const tab = tabs.some(([key]) => key === wanted) ? (wanted as string) : "overview";
   const [environments, setEnvironments] = useState<Environment[] | undefined>(undefined);
-  const [selected, setSelected] = useState("");
   const [name, setName] = useState("");
   const [owner, setOwner] = useState("");
   const [error, setError] = useState("");
@@ -87,7 +91,7 @@ export function Environments({ isAdmin, onSessionEnded }: { isAdmin: boolean; on
       .then((env) => {
         setName("");
         setOwner("");
-        setSelected(env.id);
+        location.hash = `#/environments/${env.id}`;
         load();
       })
       .catch(failed);
@@ -142,15 +146,7 @@ export function Environments({ isAdmin, onSessionEnded }: { isAdmin: boolean; on
               {environments.map((env) => (
                 <tr key={env.id} class={env.id === selected ? "selected" : ""}>
                   <td>
-                    <a
-                      href="#/environments"
-                      onClick={(e) => {
-                        e.preventDefault();
-                        setSelected(env.id);
-                      }}
-                    >
-                      {env.name}
-                    </a>
+                    <a href={`#/environments/${env.id}/${tab}`}>{env.name}</a>
                   </td>
                   <td>{env.owner}</td>
                   <td>{when(env.createdAt)}</td>
@@ -160,7 +156,7 @@ export function Environments({ isAdmin, onSessionEnded }: { isAdmin: boolean; on
         </table>
         </div>
       )}
-      {current && <Tabs tabs={ENVIRONMENT_TABS.filter(([key]) => isAdmin || !ADMIN_ONLY_TABS.includes(key))} current={tab} select={setTab} />}
+      {current && <Tabs tabs={tabs} current={tab} href={(key) => `#/environments/${current.id}/${key}`} />}
       {current && tab === "overview" && (
         <>
           <OwnerForm key={current.id} environment={current} saved={load} failed={failed} />
@@ -170,7 +166,7 @@ export function Environments({ isAdmin, onSessionEnded }: { isAdmin: boolean; on
               key={current.id}
               environment={current}
               deleted={() => {
-                setSelected("");
+                location.hash = "#/environments";
                 load();
               }}
               onSessionEnded={onSessionEnded}
@@ -1156,7 +1152,7 @@ export function Operators({ isAdmin, onSessionEnded }: { isAdmin: boolean; onSes
 
   return (
     <main>
-      {isAdmin && <Tabs tabs={OPERATOR_TABS} current={tab} select={setTab} />}
+      {isAdmin && <Tabs tabs={OPERATOR_TABS} current={tab} href={() => "#/operators"} select={setTab} />}
       {(!isAdmin || tab === "account") && (
         <>
       <h2>Your email address</h2>

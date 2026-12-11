@@ -78,6 +78,7 @@ function App() {
   if (loggedIn === undefined) return <p class="muted">Loading…</p>;
   if (!loggedIn) return <Login onDone={check} />;
   const [, detailId, detailTab] = /^#\/endpoints\/([^/]+)(?:\/([a-z]+))?$/.exec(hash) ?? [];
+  const envRoute = /^#\/environments(?:\/([^/]+)(?:\/([a-z]+))?)?$/.exec(hash);
   const endSession = () => {
     setLoggedIn(false);
   };
@@ -92,7 +93,7 @@ function App() {
         <nav>
           <strong>ValenceRMM</strong>
           {nav("#", "Endpoints", hash === "" || hash === "#" || detailId !== undefined)}
-          {nav("#/environments", "Environments", hash === "#/environments")}
+          {nav("#/environments", "Environments", envRoute !== null)}
           {nav("#/operators", "Operators", hash === "#/operators")}
           {nav("#/software", "Software", hash === "#/software")}
           {isAdmin && nav("#/audit", "Audit", hash === "#/audit")}
@@ -110,8 +111,8 @@ function App() {
       </header>
       {detailId ? (
         <EndpointDetail id={detailId} tab={detailTab} onSessionEnded={endSession} />
-      ) : hash === "#/environments" ? (
-        <Environments isAdmin={isAdmin} onSessionEnded={endSession} />
+      ) : envRoute ? (
+        <Environments isAdmin={isAdmin} selected={envRoute[1] ?? ""} tab={envRoute[2]} onSessionEnded={endSession} />
       ) : hash === "#/alerts" ? (
         <AlertsOverview onSessionEnded={endSession} onChanged={refreshAlertCount} />
       ) : hash === "#/notifications" ? (
