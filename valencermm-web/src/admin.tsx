@@ -30,8 +30,7 @@ const OPERATOR_TABS: [string, string][] = [
   ["operators", "Operators"],
 ];
 
-// `select` keeps the tab in component state instead of following `href`.
-function Tabs({ tabs, current, href, select }: { tabs: [string, string][]; current: string; href: (key: string) => string; select?: (key: string) => void }) {
+function Tabs({ tabs, current, href }: { tabs: [string, string][]; current: string; href: (key: string) => string }) {
   return (
     <nav class="tabs" aria-label="Sections">
       {tabs.map(([key, label]) => (
@@ -39,13 +38,6 @@ function Tabs({ tabs, current, href, select }: { tabs: [string, string][]; curre
           key={key}
           href={href(key)}
           aria-current={key === current ? "page" : undefined}
-          onClick={
-            select &&
-            ((e) => {
-              e.preventDefault();
-              select(key);
-            })
-          }
         >
           {label}
         </a>
@@ -1036,8 +1028,9 @@ function ResetPassword({ username, isSelf, onReset, onSessionEnded, onStart, cle
   );
 }
 
-export function Operators({ isAdmin, onSessionEnded }: { isAdmin: boolean; onSessionEnded: () => void }) {
-  const [tab, setTab] = useState("account");
+export function Operators({ isAdmin, tab: wanted, onSessionEnded }: { isAdmin: boolean; tab?: string; onSessionEnded: () => void }) {
+  // Non-Admins, and an unknown tab, get Your account.
+  const tab = isAdmin && wanted === "operators" ? "operators" : "account";
   const [username, setUsername] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -1152,7 +1145,7 @@ export function Operators({ isAdmin, onSessionEnded }: { isAdmin: boolean; onSes
 
   return (
     <main>
-      {isAdmin && <Tabs tabs={OPERATOR_TABS} current={tab} href={() => "#/operators"} select={setTab} />}
+      {isAdmin && <Tabs tabs={OPERATOR_TABS} current={tab} href={(key) => `#/operators/${key}`} />}
       {(!isAdmin || tab === "account") && (
         <>
       <h2>Your email address</h2>

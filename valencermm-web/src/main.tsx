@@ -79,6 +79,7 @@ function App() {
   if (!loggedIn) return <Login onDone={check} />;
   const [, detailId, detailTab] = /^#\/endpoints\/([^/]+)(?:\/([a-z]+))?$/.exec(hash) ?? [];
   const envRoute = /^#\/environments(?:\/([^/]+)(?:\/([a-z]+))?)?$/.exec(hash);
+  const operatorsRoute = /^#\/operators(?:\/([a-z]+))?$/.exec(hash);
   const endSession = () => {
     setLoggedIn(false);
   };
@@ -94,7 +95,7 @@ function App() {
           <strong>ValenceRMM</strong>
           {nav("#", "Endpoints", hash === "" || hash === "#" || detailId !== undefined)}
           {nav("#/environments", "Environments", envRoute !== null)}
-          {nav("#/operators", "Operators", hash === "#/operators")}
+          {nav("#/operators", "Operators", operatorsRoute !== null)}
           {nav("#/software", "Software", hash === "#/software")}
           {isAdmin && nav("#/audit", "Audit", hash === "#/audit")}
         </nav>
@@ -117,8 +118,8 @@ function App() {
         <AlertsOverview onSessionEnded={endSession} onChanged={refreshAlertCount} />
       ) : hash === "#/notifications" ? (
         <Notifications onSessionEnded={endSession} onChanged={refreshNotificationCount} />
-      ) : hash === "#/operators" ? (
-        <Operators isAdmin={isAdmin} onSessionEnded={endSession} />
+      ) : operatorsRoute ? (
+        <Operators isAdmin={isAdmin} tab={operatorsRoute[1]} onSessionEnded={endSession} />
       ) : isAdmin && hash === "#/audit" ? (
         <Audit onSessionEnded={endSession} />
       ) : hash === "#/software" ? (
