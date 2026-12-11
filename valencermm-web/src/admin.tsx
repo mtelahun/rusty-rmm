@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useState } from "preact/hooks";
 import { timestampDate } from "@bufbuild/protobuf/wkt";
-import type { CreatePairingTokenResponse, Environment, EnvironmentWebhook, OperatorInfo, PairingToken } from "./gen/valencermm/operator/v1/operator_pb";
+import { UpdateSelection } from "./gen/valencermm/common/v1/common_pb";
+import { UpdateRebootPolicy, type CreatePairingTokenResponse, type Environment, type EnvironmentWebhook, type OperatorInfo, type PairingToken, type UpdatePolicy } from "./gen/valencermm/operator/v1/operator_pb";
 import { AuditLog } from "./audit";
 import { RunOnEnvironment } from "./batch";
 import { all, api, message, needsLogin, PERCENT_ERROR, POLICY_DAYS_ERROR, policyDays, policyStatusLines, THRESHOLD_ERROR, thresholdMinutes, thresholdPercent, when } from "./api";
@@ -257,8 +258,36 @@ function OwnerForm({ environment, saved, failed }: { environment: Environment; s
   );
 }
 
+const WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+
+type PolicyForm = {
+  enabled: boolean;
+  days: number[];
+  startTime: string;
+  lengthHours: string;
+  selection: UpdateSelection;
+  reboot: UpdateRebootPolicy;
+  timezone: string;
+  behindDays: string;
+  behindWindows: string;
+  staleDays: string;
+};
+
+const EMPTY_POLICY: PolicyForm = {
+  enabled: false,
+  days: [],
+  startTime: "",
+  lengthHours: "",
+  selection: UpdateSelection.ALL,
+  reboot: UpdateRebootPolicy.NEVER,
+  timezone: "",
+  behindDays: "",
+  behindWindows: "",
+  staleDays: "",
+};
+
 function UpdatePolicySettings({ environment, failed }: { environment: Environment; failed: (e: unknown) => void }) {
-  const [days, setDays] = useState({ behindDays: "", behindWindows: "", staleDays: "" });
+  const [form, setForm] = useState<PolicyForm>(EMPTY_POLICY);
   const [loaded, setLoaded] = useState(false);
   const [invalid, setInvalid] = useState(false);
   const [error, setError] = useState("");
@@ -274,8 +303,20 @@ function UpdatePolicySettings({ environment, failed }: { environment: Environmen
       .getUpdatePolicyStatus({ environmentId: environment.id })
       .then((st) => { setLines(policyStatusLines(st)); })
       .catch(fail);
-  const show = (p: { behindDays: number; behindWindows: number; staleDays: number }) => {
-    setDays({ behindDays: p.behindDays.toString(), behindWindows: p.behindWindows.toString(), staleDays: p.staleDays.toString() });
+  const show = (p: UpdatePolicy) => {
+    setForm({
+      enabled: p.enabled,
+      days: p.days,
+      startTime: p.startTime,
+      lengthHours: p.lengthHours.toString(),
+      // A never-configured policy has unspecified enums; default them so a save is not refused for that.
+      selection: p.selection || UpdateSelection.ALL,
+      reboot: p.reboot || UpdateRebootPolicy.NEVER,
+      timezone: p.timezone,
+      behindDays: p.behindDays.toString(),
+      behindWindows: p.behindWindows.toString(),
+      staleDays: p.staleDays.toString(),
+    });
   };
   useEffect(() => {
     api
@@ -288,27 +329,40 @@ function UpdatePolicySettings({ environment, failed }: { environment: Environmen
     void loadStatus();
   }, []);
 
-  const edit = (field: keyof typeof days, value: string) => {
-    setDays({ ...days, [field]: value });
+  const edit = (change: Partial<PolicyForm>) => {
+    setForm({ ...form, ...change });
     setDone(false);
     setError("");
     setInvalid(false);
+  };
+  const toggleDay = (d: number, on: boolean) => {
+    edit({ days: on ? [...form.days, d].sort() : form.days.filter((x) => x !== d) });
   };
   const save = (e: Event) => {
     e.preventDefault();
     setDone(false);
     setError("");
-    const behindDays = policyDays(days.behindDays);
-    const behindWindows = policyDays(days.behindWindows);
-    const staleDays = policyDays(days.staleDays);
+    const behindDays = policyDays(form.behindDays);
+    const behindWindows = policyDays(form.behindWindows);
+    const staleDays = policyDays(form.staleDays);
     setInvalid(behindDays === undefined || behindWindows === undefined || staleDays === undefined);
     if (behindDays === undefined || behindWindows === undefined || staleDays === undefined) return;
-    // Re-read so the schedule fields are sent exactly as stored.
+    const policy = {
+      enabled: form.enabled,
+      days: form.days,
+      startTime: form.startTime,
+      lengthHours: Number(form.lengthHours),
+      selection: form.selection,
+      reboot: form.reboot,
+      timezone: form.timezone,
+      behindDays,
+      behindWindows,
+      staleDays,
+    };
     api
-      .getUpdatePolicy({ environmentId: environment.id })
+      .setUpdatePolicy({ environmentId: environment.id, policy })
       .then(async (r) => {
-        const policy = { ...r, behindDays, behindWindows, staleDays };
-        show(await api.setUpdatePolicy({ environmentId: environment.id, policy }));
+        show(r);
         setDone(true);
         await loadStatus();
       })
@@ -323,17 +377,56 @@ function UpdatePolicySettings({ environment, failed }: { environment: Environmen
         <p key={l}>{l}</p>
       ))}
       <form class="stack" onSubmit={save}>
+        <label class="check">
+          <input type="checkbox" checked={form.enabled} onChange={(e) => { edit({ enabled: e.currentTarget.checked }); }} /> On
+        </label>
+        <fieldset>
+          <legend>Days</legend>
+          {WEEKDAYS.map((name, i) => (
+            <label key={name} class="check">
+              <input type="checkbox" checked={form.days.includes(i + 1)} onChange={(e) => { toggleDay(i + 1, e.currentTarget.checked); }} /> {name}
+            </label>
+          ))}
+        </fieldset>
+        <label>
+          Start time
+          <input type="time" value={form.startTime} onInput={(e) => { edit({ startTime: e.currentTarget.value }); }} />
+        </label>
+        <label>
+          Length (hours)
+          <input type="number" min={1} max={8} value={form.lengthHours} onInput={(e) => { edit({ lengthHours: e.currentTarget.value }); }} />
+        </label>
+        <fieldset>
+          <legend>Updates</legend>
+          <label class="check">
+            <input type="radio" name="selection" checked={form.selection === UpdateSelection.ALL} onChange={() => { edit({ selection: UpdateSelection.ALL }); }} /> All Updates
+          </label>
+          <label class="check">
+            <input type="radio" name="selection" checked={form.selection === UpdateSelection.SECURITY} onChange={() => { edit({ selection: UpdateSelection.SECURITY }); }} /> Security only
+          </label>
+        </fieldset>
+        <label>
+          Reboot
+          <select value={form.reboot} onChange={(e) => { edit({ reboot: Number(e.currentTarget.value) }); }}>
+            <option value={UpdateRebootPolicy.NEVER}>Never</option>
+            <option value={UpdateRebootPolicy.IF_REQUIRED}>If required</option>
+          </select>
+        </label>
+        <label>
+          Fallback timezone
+          <input value={form.timezone} onInput={(e) => { edit({ timezone: e.currentTarget.value }); }} />
+        </label>
         <label>
           Days a security Update may stay pending before the Endpoint is Behind
-          <input inputMode="numeric" value={days.behindDays} onInput={(e) => { edit("behindDays", e.currentTarget.value); }} />
+          <input inputMode="numeric" value={form.behindDays} onInput={(e) => { edit({ behindDays: e.currentTarget.value }); }} />
         </label>
         <label>
           Missed Update windows in a row that make an Endpoint Behind
-          <input inputMode="numeric" value={days.behindWindows} onInput={(e) => { edit("behindWindows", e.currentTarget.value); }} />
+          <input inputMode="numeric" value={form.behindWindows} onInput={(e) => { edit({ behindWindows: e.currentTarget.value }); }} />
         </label>
         <label>
           Days before the Update list is stale
-          <input inputMode="numeric" value={days.staleDays} onInput={(e) => { edit("staleDays", e.currentTarget.value); }} />
+          <input inputMode="numeric" value={form.staleDays} onInput={(e) => { edit({ staleDays: e.currentTarget.value }); }} />
         </label>
         <button type="submit" disabled={!loaded}>
           Save
