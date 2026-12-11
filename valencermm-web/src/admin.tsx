@@ -377,13 +377,13 @@ function UpdatePolicySettings({ environment, failed }: { environment: Environmen
         <p key={l}>{l}</p>
       ))}
       <form class="stack" onSubmit={save}>
-        <label>
+        <label class="check">
           <input type="checkbox" checked={form.enabled} onChange={(e) => { edit({ enabled: e.currentTarget.checked }); }} /> On
         </label>
         <fieldset>
           <legend>Days</legend>
           {WEEKDAYS.map((name, i) => (
-            <label key={name}>
+            <label key={name} class="check">
               <input type="checkbox" checked={form.days.includes(i + 1)} onChange={(e) => { toggleDay(i + 1, e.currentTarget.checked); }} /> {name}
             </label>
           ))}
@@ -398,10 +398,10 @@ function UpdatePolicySettings({ environment, failed }: { environment: Environmen
         </label>
         <fieldset>
           <legend>Updates</legend>
-          <label>
+          <label class="check">
             <input type="radio" name="selection" checked={form.selection === UpdateSelection.ALL} onChange={() => { edit({ selection: UpdateSelection.ALL }); }} /> All Updates
           </label>
-          <label>
+          <label class="check">
             <input type="radio" name="selection" checked={form.selection === UpdateSelection.SECURITY} onChange={() => { edit({ selection: UpdateSelection.SECURITY }); }} /> Security only
           </label>
         </fieldset>
