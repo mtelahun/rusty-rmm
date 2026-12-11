@@ -229,11 +229,10 @@ async fn send_new_results(
     outbox: &Outbox,
     sent: &mut HashSet<String>,
 ) -> anyhow::Result<()> {
-    for result in outbox.retained() {
-        if sent.insert(result.id.clone()) {
-            tx.send(message(agent_message::Message::CommandResult(result)))
-                .await?;
-        }
+    for result in outbox.unsent(sent) {
+        sent.insert(result.id.clone());
+        tx.send(message(agent_message::Message::CommandResult(result)))
+            .await?;
     }
     Ok(())
 }

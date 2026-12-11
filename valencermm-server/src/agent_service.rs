@@ -16,6 +16,7 @@ use valencermm_proto::agent::v1::{
     ServerMessage,
 };
 
+use crate::auth::internal;
 use crate::ca::{Ca, IssuedCert};
 use crate::sessions::{Registration, Sessions, Settings};
 use crate::{agent_updates, commands, ingest, pairing, update_installs};
@@ -143,6 +144,21 @@ impl AgentService for AgentApi {
         let registration = self
             .sessions
             .register(endpoint_id, outbound, hello.protocol_version);
+        // Revoking marks the Endpoint, then disconnects its Session. A Session registered after
+        // that disconnect (the Agent held back its Hello) must see the mark here.
+        let current: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM endpoints WHERE id = $1 AND revoked_at IS NULL)",
+        )
+        .bind(endpoint_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(internal)?;
+        if !current {
+            self.sessions.remove(endpoint_id, registration.id);
+            return Err(Status::unauthenticated(
+                "a valid Agent certificate is required",
+            ));
+        }
         tokio::spawn(run_session(
             self.pool.clone(),
             self.sessions.clone(),
@@ -355,12 +371,6 @@ async fn record_cert(
 
 fn to_chrono(t: time::OffsetDateTime) -> chrono::DateTime<chrono::Utc> {
     chrono::DateTime::from_timestamp(t.unix_timestamp(), 0).expect("certificate dates are in range")
-}
-
-fn internal(e: impl std::fmt::Display) -> Status {
-    // shortcut: logs to stderr; switch to structured logging when the Server gets tracing.
-    eprintln!("internal error: {e}");
-    Status::internal("internal error")
 }
 
 /// TLS for the Agent port: Server identity from our CA; client certificates optional at the TLS
@@ -881,6 +891,28 @@ mod tests {
 
         let (_tx, resp) = open(&h, identity, hello(1)).await;
         assert_eq!(resp.unwrap_err().code(), tonic::Code::Unauthenticated);
+    }
+
+    #[sqlx::test]
+    async fn revoked_while_waiting_for_hello_gets_no_session(pool: PgPool) {
+        let h = start(pool).await;
+        let (ep, identity) = paired_endpoint(&h).await;
+        let (tx, rx) = mpsc::channel(16);
+        let mut client = h.client(Some(identity)).await;
+        let call = tokio::spawn(async move { client.open_session(ReceiverStream::new(rx)).await });
+        // Let the certificate check pass, then revoke before the Hello arrives.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        sqlx::query("UPDATE endpoints SET revoked_at = now() WHERE id = $1")
+            .bind(ep)
+            .execute(&h.pool)
+            .await
+            .unwrap();
+        h.sessions.disconnect(ep);
+        tx.send(hello(1)).await.unwrap();
+
+        let resp = call.await.unwrap();
+        assert_eq!(resp.unwrap_err().code(), tonic::Code::Unauthenticated);
+        assert!(!h.sessions.is_online(ep));
     }
 
     // --- Commands and process lists ---

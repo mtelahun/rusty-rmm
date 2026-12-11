@@ -1,8 +1,9 @@
 //! Running Commands, per Grilling: Command execution limits.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -16,8 +17,12 @@ pub const OUTPUT_CAP: usize = 1 << 20;
 /// How long finished results are kept for resending after a reconnect. Longer than the
 /// Server's 5-minute "outcome unknown" grace, and a late result still completes those.
 const RETAIN_RESULTS: Duration = Duration::from_secs(15 * 60);
-/// After killing a timed-out tree, how long to wait for its output pipes to close.
-const DRAIN_AFTER_KILL: Duration = Duration::from_secs(5);
+/// After the script ends (or its tree is killed), how long to wait for its output pipes to close.
+/// A child it left running can hold them open.
+const DRAIN: Duration = Duration::from_secs(5);
+
+/// Output read so far, and whether some was cut at OUTPUT_CAP.
+type Captured = Arc<Mutex<(Vec<u8>, bool)>>;
 
 /// Runs one Command and returns its result. Never fails: problems become the result.
 pub async fn run(state_dir: &Path, cmd: Command) -> CommandResult {
@@ -62,8 +67,15 @@ async fn execute(state_dir: &Path, cmd: &Command) -> anyhow::Result<CommandResul
     command.process_group(0); // Its own group, so a timeout kills the whole tree.
     let mut child = command.spawn()?;
     let pid = child.id();
-    let stdout = tokio::spawn(read_capped(child.stdout.take().expect("piped")));
-    let stderr = tokio::spawn(read_capped(child.stderr.take().expect("piped")));
+    let (out, err) = (Captured::default(), Captured::default());
+    let mut stdout = tokio::spawn(read_capped(
+        child.stdout.take().expect("piped"),
+        out.clone(),
+    ));
+    let mut stderr = tokio::spawn(read_capped(
+        child.stderr.take().expect("piped"),
+        err.clone(),
+    ));
 
     let timeout = Duration::from_secs(cmd.timeout_seconds.max(1).into());
     let (exit_code, timed_out) = match tokio::time::timeout(timeout, child.wait()).await {
@@ -76,24 +88,22 @@ async fn execute(state_dir: &Path, cmd: &Command) -> anyhow::Result<CommandResul
             (None, true)
         }
     };
-    // A finished script can leave children holding the pipes open; don't wait on them forever.
-    let drain = if timed_out { DRAIN_AFTER_KILL } else { timeout };
-    let (stdout, out_cut) = tokio::time::timeout(drain, stdout)
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .unwrap_or_default();
-    let (stderr, err_cut) = tokio::time::timeout(drain, stderr)
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .unwrap_or_default();
+    // A child the script left running can hold the pipes open: report what was read by then.
+    // Readers still running stay detached and keep draining, so that child never gets SIGPIPE.
+    let drained = tokio::time::timeout(DRAIN, async {
+        let _ = (&mut stdout).await;
+        let _ = (&mut stderr).await;
+    })
+    .await
+    .is_ok();
+    let (stdout, out_cut) = std::mem::take(&mut *out.lock().unwrap());
+    let (stderr, err_cut) = std::mem::take(&mut *err.lock().unwrap());
 
     Ok(CommandResult {
         exit_code,
         stdout,
         stderr,
-        truncated: out_cut || err_cut,
+        truncated: out_cut || err_cut || !drained,
         timed_out,
         ..Default::default()
     })
@@ -121,17 +131,15 @@ fn invocation(
     })
 }
 
-/// Reads a stream to the end, keeping at most OUTPUT_CAP bytes. Returns (kept, was cut).
-async fn read_capped(mut reader: impl AsyncRead + Unpin) -> (Vec<u8>, bool) {
-    let mut kept = Vec::new();
-    let mut cut = false;
+/// Reads a stream to the end into `out`, keeping at most OUTPUT_CAP bytes.
+async fn read_capped(mut reader: impl AsyncRead + Unpin, out: Captured) {
     let mut buf = [0u8; 8192];
     while let Ok(n @ 1..) = reader.read(&mut buf).await {
+        let (kept, cut) = &mut *out.lock().unwrap();
         let room = OUTPUT_CAP - kept.len();
         kept.extend_from_slice(&buf[..n.min(room)]);
-        cut |= n > room;
+        *cut |= n > room;
     }
-    (kept, cut)
 }
 
 #[cfg(unix)]
@@ -195,11 +203,15 @@ impl Outbox {
         self.added.notify_one();
     }
 
-    /// The results still retained, oldest first.
-    pub fn retained(&self) -> Vec<CommandResult> {
+    /// The results still retained whose ids are not in `sent`, oldest first.
+    pub fn unsent(&self, sent: &HashSet<String>) -> Vec<CommandResult> {
         let mut results = self.results.lock().unwrap();
         results.retain(|(at, _)| at.elapsed() < RETAIN_RESULTS);
-        results.iter().map(|(_, r)| r.clone()).collect()
+        results
+            .iter()
+            .filter(|(_, r)| !sent.contains(&r.id))
+            .map(|(_, r)| r.clone())
+            .collect()
     }
 }
 
@@ -244,6 +256,17 @@ mod tests {
         assert_eq!(r.stdout.len(), OUTPUT_CAP);
         assert!(r.truncated);
         assert_eq!(r.exit_code, Some(0));
+    }
+
+    #[tokio::test]
+    async fn a_child_left_holding_the_pipes_keeps_the_output() {
+        let started = Instant::now();
+        let r = sh("sleep 30 & echo started", 60).await;
+        assert!(started.elapsed() < Duration::from_secs(15));
+        assert_eq!(r.exit_code, Some(0));
+        assert!(!r.timed_out);
+        assert_eq!(r.stdout, b"started\n");
+        assert!(r.truncated, "the still-open pipe may hold more");
     }
 
     #[tokio::test]
@@ -307,9 +330,12 @@ mod tests {
             id: "b".into(),
             ..Default::default()
         });
-        let ids: Vec<String> = outbox.retained().into_iter().map(|r| r.id).collect();
-        assert_eq!(ids, ["a", "b"]);
-        assert_eq!(outbox.retained().len(), 2, "reading does not consume");
+        let ids = |sent: &HashSet<String>| -> Vec<String> {
+            outbox.unsent(sent).into_iter().map(|r| r.id).collect()
+        };
+        assert_eq!(ids(&HashSet::new()), ["a", "b"]);
+        assert_eq!(ids(&HashSet::new()), ["a", "b"], "reading does not consume");
+        assert_eq!(ids(&HashSet::from(["a".to_string()])), ["b"]);
     }
 }
 
