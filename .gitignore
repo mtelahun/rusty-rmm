@@ -3,3 +3,4 @@
 /.worktrees/
 /.env
 /certs/
+.claude/launch.json
