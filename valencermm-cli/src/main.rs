@@ -5,7 +5,7 @@ use std::io::Read;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use tonic::Status;
 use valencermm_proto::common::v1::{
     Interpreter, RebootPolicy, RebootRequired, UpdateResultStatus, UpdateSelection,
@@ -676,6 +676,25 @@ enum EndpointCmd {
         #[arg(long)]
         exclude: Vec<String>,
     },
+    /// Show an Endpoint's effective Alert thresholds, or set or clear its own overrides.
+    Alerts {
+        endpoint: String,
+        /// Offline threshold in minutes; the Server checks the range.
+        #[arg(long)]
+        offline_minutes: Option<u32>,
+        /// CPU threshold in percent: 0 (off) or 50 to 99.
+        #[arg(long, value_parser = percent)]
+        cpu: Option<u32>,
+        /// Memory threshold in percent: 0 (off) or 50 to 99.
+        #[arg(long, value_parser = percent)]
+        memory: Option<u32>,
+        /// Disk threshold in percent: 0 (off) or 50 to 99.
+        #[arg(long, value_parser = percent)]
+        disk: Option<u32>,
+        /// Go back to the Environment's value for this threshold (repeatable).
+        #[arg(long, value_enum)]
+        clear: Vec<ThresholdKind>,
+    },
     Revoke {
         endpoint: String,
     },
@@ -689,6 +708,125 @@ enum EndpointCmd {
         #[arg(long)]
         name: Option<String>,
     },
+}
+
+#[derive(Clone, Copy, PartialEq, ValueEnum)]
+enum ThresholdKind {
+    Offline,
+    Cpu,
+    Memory,
+    Disk,
+}
+
+fn percent(s: &str) -> Result<u32, String> {
+    match s.parse::<u32>() {
+        Ok(n) if n == 0 || (50..=99).contains(&n) => Ok(n),
+        _ => Err(format!(
+            "{s:?} is not 0 (off) or a whole percent from 50 to 99"
+        )),
+    }
+}
+
+/// Parses the arguments, also rejecting a threshold that is both set and cleared.
+fn parse_cli(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Cli, clap::Error> {
+    let cli = Cli::try_parse_from(args)?;
+    if let Cmd::Endpoint {
+        command:
+            EndpointCmd::Alerts {
+                offline_minutes,
+                cpu,
+                memory,
+                disk,
+                clear,
+                ..
+            },
+    } = &cli.command
+    {
+        for (kind, name, set) in [
+            (ThresholdKind::Offline, "offline-minutes", offline_minutes),
+            (ThresholdKind::Cpu, "cpu", cpu),
+            (ThresholdKind::Memory, "memory", memory),
+            (ThresholdKind::Disk, "disk", disk),
+        ] {
+            if set.is_some() && clear.contains(&kind) {
+                return Err(Cli::command().error(
+                    clap::error::ErrorKind::ArgumentConflict,
+                    format!("--{name} cannot be used with --clear {name}"),
+                ));
+            }
+        }
+    }
+    Ok(cli)
+}
+
+/// The request that applies the given changes to an Endpoint's current Alert settings.
+fn alert_settings_request(
+    e: &Endpoint,
+    offline: Option<u32>,
+    cpu: Option<u32>,
+    memory: Option<u32>,
+    disk: Option<u32>,
+    clear: &[ThresholdKind],
+) -> SetEndpointAlertSettingsRequest {
+    let pick = |kind: ThresholdKind, new: Option<u32>, old: Option<u32>| {
+        if clear.contains(&kind) {
+            None
+        } else {
+            new.or(old)
+        }
+    };
+    SetEndpointAlertSettingsRequest {
+        endpoint_id: e.id.clone(),
+        alerts_enabled: e.alerts_enabled,
+        offline_threshold_minutes: pick(
+            ThresholdKind::Offline,
+            offline,
+            e.offline_threshold_minutes,
+        ),
+        cpu_threshold_percent: pick(ThresholdKind::Cpu, cpu, e.cpu_threshold_percent),
+        memory_threshold_percent: pick(ThresholdKind::Memory, memory, e.memory_threshold_percent),
+        disk_threshold_percent: pick(ThresholdKind::Disk, disk, e.disk_threshold_percent),
+    }
+}
+
+/// The effective thresholds of an Endpoint and where each comes from.
+fn alert_threshold_fields(e: &Endpoint, env: &Environment) -> Vec<(&'static str, String)> {
+    let show = |own: Option<u32>, inherited: u32, unit: &str| {
+        let (value, source) = match own {
+            Some(v) => (v, "Endpoint"),
+            None => (inherited, "Environment"),
+        };
+        match unit {
+            "%" if value == 0 => format!("off ({source})"),
+            _ => format!("{value}{unit} ({source})"),
+        }
+    };
+    vec![
+        (
+            "offline",
+            show(
+                e.offline_threshold_minutes,
+                env.offline_threshold_minutes,
+                " minutes",
+            ),
+        ),
+        (
+            "cpu",
+            show(e.cpu_threshold_percent, env.cpu_threshold_percent, "%"),
+        ),
+        (
+            "memory",
+            show(
+                e.memory_threshold_percent,
+                env.memory_threshold_percent,
+                "%",
+            ),
+        ),
+        (
+            "disk",
+            show(e.disk_threshold_percent, env.disk_threshold_percent, "%"),
+        ),
+    ]
 }
 
 #[derive(Subcommand)]
@@ -861,7 +999,7 @@ impl From<Shell> for Interpreter {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = parse_cli(std::env::args_os()).unwrap_or_else(|e| e.exit());
     match run(cli).await {
         Ok(code) => code,
         Err(e) => {
@@ -1330,6 +1468,44 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                         .map_err(status)?
                         .into_inner();
                     println!("{}", details(&endpoint_fields(e), json));
+                }
+                EndpointCmd::Alerts {
+                    endpoint,
+                    offline_minutes,
+                    cpu,
+                    memory,
+                    disk,
+                    clear,
+                } => {
+                    let id = endpoint_by_ref(&mut api, &endpoint).await?.id;
+                    let mut e = api
+                        .client
+                        .get_endpoint(api.req(GetEndpointRequest { id }))
+                        .await
+                        .map_err(status)?
+                        .into_inner();
+                    if offline_minutes.is_some()
+                        || cpu.is_some()
+                        || memory.is_some()
+                        || disk.is_some()
+                        || !clear.is_empty()
+                    {
+                        // The request replaces every setting, so it carries the current ones.
+                        let req =
+                            alert_settings_request(&e, offline_minutes, cpu, memory, disk, &clear);
+                        e = api
+                            .client
+                            .set_endpoint_alert_settings(api.req(req))
+                            .await
+                            .map_err(status)?
+                            .into_inner();
+                    }
+                    let env = environments(&mut api)
+                        .await?
+                        .into_iter()
+                        .find(|env| env.id == e.environment_id)
+                        .ok_or_else(|| anyhow::anyhow!("Environment of the Endpoint not found"))?;
+                    println!("{}", details(&alert_threshold_fields(&e, &env), json));
                 }
                 EndpointCmd::Watch {
                     endpoint,
@@ -2945,7 +3121,80 @@ mod tests {
     use super::*;
 
     fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
-        Cli::try_parse_from(std::iter::once("valencermm").chain(args.iter().copied()))
+        parse_cli(
+            std::iter::once("valencermm")
+                .chain(args.iter().copied())
+                .map(Into::into),
+        )
+    }
+
+    #[test]
+    fn endpoint_alerts_flags() {
+        assert!(parse(&["endpoint", "alerts", "h"]).is_ok());
+        assert!(parse(&[
+            "endpoint",
+            "alerts",
+            "h",
+            "--cpu",
+            "80",
+            "--offline-minutes",
+            "10"
+        ])
+        .is_ok());
+        assert!(parse(&["endpoint", "alerts", "h", "--clear", "cpu", "--clear", "disk"]).is_ok());
+        assert!(parse(&["endpoint", "alerts", "h", "--cpu", "80", "--clear", "cpu"]).is_err());
+        assert!(parse(&["endpoint", "alerts", "h", "--cpu", "80", "--clear", "disk"]).is_ok());
+        assert!(parse(&["endpoint", "alerts", "h", "--clear", "bogus"]).is_err());
+        for ok in ["0", "50", "99"] {
+            assert!(parse(&["endpoint", "alerts", "h", "--cpu", ok]).is_ok());
+        }
+        for bad in ["49", "100", "7", "x", "5.5"] {
+            assert!(parse(&["endpoint", "alerts", "h", "--memory", bad]).is_err());
+            assert!(parse(&["endpoint", "alerts", "h", "--disk", bad]).is_err());
+        }
+    }
+
+    #[test]
+    fn alert_settings_request_changes_only_given() {
+        let e = Endpoint {
+            id: "e1".into(),
+            alerts_enabled: false,
+            offline_threshold_minutes: Some(30),
+            cpu_threshold_percent: Some(90),
+            memory_threshold_percent: Some(70),
+            disk_threshold_percent: None,
+            ..Default::default()
+        };
+        let r = alert_settings_request(&e, None, Some(80), None, None, &[]);
+        assert_eq!(r.endpoint_id, "e1");
+        assert!(!r.alerts_enabled);
+        assert_eq!(r.offline_threshold_minutes, Some(30));
+        assert_eq!(r.cpu_threshold_percent, Some(80));
+        assert_eq!(r.memory_threshold_percent, Some(70));
+        assert_eq!(r.disk_threshold_percent, None);
+        let r = alert_settings_request(&e, None, None, Some(0), Some(60), &[ThresholdKind::Cpu]);
+        assert_eq!(r.cpu_threshold_percent, None);
+        assert_eq!(r.memory_threshold_percent, Some(0));
+        assert_eq!(r.disk_threshold_percent, Some(60));
+        assert_eq!(r.offline_threshold_minutes, Some(30));
+    }
+
+    #[test]
+    fn alert_threshold_fields_show_source() {
+        let e = Endpoint {
+            cpu_threshold_percent: Some(0),
+            ..Default::default()
+        };
+        let env = Environment {
+            offline_threshold_minutes: 15,
+            memory_threshold_percent: 85,
+            ..Default::default()
+        };
+        let f = alert_threshold_fields(&e, &env);
+        assert_eq!(f[0].1, "15 minutes (Environment)");
+        assert_eq!(f[1].1, "off (Endpoint)");
+        assert_eq!(f[2].1, "85% (Environment)");
+        assert_eq!(f[3].1, "off (Environment)");
     }
 
     #[test]

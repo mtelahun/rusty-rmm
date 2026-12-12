@@ -27,7 +27,7 @@ The page has tabs:
 | **Tags** | The Endpoint's Tags |
 | **Scheduled patching** | The next Update window and the last scheduled run ([Patching](patching.md)) |
 | **Updates** | Pending Updates, Install, and the Update Install history |
-| **Alerts** | This Endpoint's alert thresholds |
+| **Alerts** | Alerts on or off, and this Endpoint's offline, CPU, memory and disk thresholds (empty uses the Environment's); see [Monitoring and alerts](monitoring-and-alerts.md) |
 | **Software** | Installed software, with a filter |
 
 **CLI:** `valencermm endpoint show <endpoint>` prints the same facts in one place: Inventory, Compliance, scheduled patching and watched services.

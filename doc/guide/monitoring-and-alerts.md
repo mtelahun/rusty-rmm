@@ -37,7 +37,17 @@ Changes apply when the Agent next reconnects. The Endpoint's **Overview** shows 
 
 There is at most one open Alert of each kind per Endpoint (per service, for service down), so one outage is one Alert.
 
-**Thresholds:** an Admin sets the Environment's offline threshold (minutes) and resource thresholds (%) on its **Alerts** tab; 0 turns a resource kind off. One Endpoint can override the offline threshold on its own **Alerts** tab; an empty field means the Environment default. An Endpoint can also override each resource threshold (CPU, memory, disk): empty is the Environment's, 0 is off for this Endpoint, otherwise 50 to 99. The override wins both ways, so it can turn a kind on where the Environment's is 0. For now the resource overrides are set through the Server API only, not the web UI or the CLI.
+**Thresholds:** an Admin sets the Environment's offline threshold (minutes) and resource thresholds (%) on its **Alerts** tab; 0 turns a resource kind off. One Endpoint can override the offline threshold on its own **Alerts** tab; an empty field means the Environment default. An Endpoint can also override each resource threshold (CPU, memory, disk): empty is the Environment's, 0 is off for this Endpoint, otherwise 50 to 99. The override wins both ways, so it can turn a kind on where the Environment's is 0. On the Endpoint's **Alerts** tab, the CPU, memory and disk fields show the Environment's value as a hint while empty. Type a percent and **Save** to override, or empty a field and **Save** to go back to the Environment's. Saving keeps **Alerts on** and the other fields as they are.
+
+**CLI:** `valencermm endpoint alerts` shows an Endpoint's effective thresholds, each with its source (Endpoint or Environment), and sets or clears its overrides:
+
+```sh
+valencermm endpoint alerts web-01
+valencermm endpoint alerts web-01 --cpu 85 --memory 0 --offline-minutes 30
+valencermm endpoint alerts web-01 --clear cpu --clear offline
+```
+
+`--cpu`, `--memory` and `--disk` take 0 (off) or 50 to 99. `--clear` takes `offline`, `cpu`, `memory` or `disk`, and can't be combined with the flag for the same kind. Thresholds you don't mention stay as they were.
 
 ## Handle an Alert
 
