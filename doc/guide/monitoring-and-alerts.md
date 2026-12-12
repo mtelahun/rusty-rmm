@@ -37,7 +37,7 @@ Changes apply when the Agent next reconnects. The Endpoint's **Overview** shows 
 
 There is at most one open Alert of each kind per Endpoint (per service, for service down), so one outage is one Alert.
 
-**Thresholds:** an Admin sets the Environment's offline threshold (minutes) and resource thresholds (%) on its **Alerts** tab; 0 turns a resource kind off. One Endpoint can override them on its own **Alerts** tab; an empty field means the Environment default.
+**Thresholds:** an Admin sets the Environment's offline threshold (minutes) and resource thresholds (%) on its **Alerts** tab; 0 turns a resource kind off. One Endpoint can override the offline threshold on its own **Alerts** tab; an empty field means the Environment default. An Endpoint can also override each resource threshold (CPU, memory, disk): empty is the Environment's, 0 is off for this Endpoint, otherwise 50 to 99. The override wins both ways, so it can turn a kind on where the Environment's is 0. For now the resource overrides are set through the Server API only, not the web UI or the CLI.
 
 ## Handle an Alert
 

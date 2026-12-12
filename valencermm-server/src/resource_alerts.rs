@@ -48,7 +48,7 @@ impl Resource {
     }
 }
 
-/// An Endpoint with its Environment's thresholds and its recent Samples.
+/// An Endpoint with its effective thresholds (its own override, else its Environment's) and its recent Samples.
 #[derive(sqlx::FromRow)]
 struct Candidate {
     id: Uuid,
@@ -175,7 +175,11 @@ pub async fn check_resource_alerts<'a>(
     let candidates: Vec<Candidate> = sqlx::query_as(
         "SELECT e.id, e.environment_id, env.name AS environment_name, e.hostname, e.alerts_enabled,
                 e.revoked_at IS NOT NULL AS revoked,
-                env.cpu_threshold_percent, env.memory_threshold_percent, env.disk_threshold_percent,
+                coalesce(e.cpu_threshold_percent, env.cpu_threshold_percent) AS cpu_threshold_percent,
+                coalesce(e.memory_threshold_percent, env.memory_threshold_percent)
+                    AS memory_threshold_percent,
+                coalesce(e.disk_threshold_percent, env.disk_threshold_percent)
+                    AS disk_threshold_percent,
                 s.samples, s.cpu_avg, s.memory_avg,
                 (SELECT l.disks FROM samples l WHERE l.endpoint_id = e.id AND l.received_at > $1
                  ORDER BY l.received_at DESC LIMIT 1) AS disks,
@@ -608,5 +612,107 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(open_kinds(&pool).await, [4]);
+    }
+
+    async fn second_endpoint(pool: &PgPool, env: Uuid) -> Uuid {
+        let b = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO endpoints (id, environment_id, hostname, last_seen_at)
+             VALUES ($1, $2, 'b', now())",
+        )
+        .bind(b)
+        .bind(env)
+        .execute(pool)
+        .await
+        .unwrap();
+        b
+    }
+
+    async fn set_override(pool: &PgPool, ep: Uuid, column: &str, value: i32) {
+        sqlx::query(&format!("UPDATE endpoints SET {column} = $2 WHERE id = $1"))
+            .bind(ep)
+            .bind(value)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    #[sqlx::test]
+    async fn an_endpoint_override_beats_the_environments_threshold(pool: PgPool) {
+        let (env, a) = setup(&pool).await;
+        let b = second_endpoint(&pool, env).await;
+        sqlx::query("UPDATE environments SET cpu_threshold_percent = 90 WHERE id = $1")
+            .bind(env)
+            .execute(&pool)
+            .await
+            .unwrap();
+        set_override(&pool, a, "cpu_threshold_percent", 97).await;
+        samples(&pool, a, 12, 95.0, 10, 100).await;
+        samples(&pool, b, 12, 95.0, 10, 100).await;
+        check_resource_alerts(&pool, Utc::now(), None)
+            .await
+            .unwrap();
+        let alerts: Vec<(Uuid, i16)> =
+            sqlx::query_as("SELECT endpoint_id, kind FROM alerts WHERE resolved_at IS NULL")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(alerts, [(b, 4)]);
+    }
+
+    #[sqlx::test]
+    async fn an_override_of_zero_is_off_and_a_value_is_on_where_the_environment_is_off(
+        pool: PgPool,
+    ) {
+        let (env, ep) = setup(&pool).await;
+        sqlx::query("UPDATE environments SET cpu_threshold_percent = 0 WHERE id = $1")
+            .bind(env)
+            .execute(&pool)
+            .await
+            .unwrap();
+        set_override(&pool, ep, "memory_threshold_percent", 0).await;
+        set_override(&pool, ep, "cpu_threshold_percent", 80).await;
+        samples(&pool, ep, 12, 85.0, 99, 100).await;
+        check_resource_alerts(&pool, Utc::now(), None)
+            .await
+            .unwrap();
+        assert_eq!(open_kinds(&pool).await, [4]);
+    }
+
+    #[sqlx::test]
+    async fn hysteresis_follows_the_override(pool: PgPool) {
+        let (_, ep) = setup(&pool).await;
+        set_override(&pool, ep, "cpu_threshold_percent", 80).await;
+        samples(&pool, ep, 12, 85.0, 10, 100).await;
+        check_resource_alerts(&pool, Utc::now(), None)
+            .await
+            .unwrap();
+        assert_eq!(open_kinds(&pool).await, [4]);
+        samples(&pool, ep, 12, 76.0, 10, 100).await;
+        check_resource_alerts(&pool, Utc::now(), None)
+            .await
+            .unwrap();
+        assert_eq!(open_kinds(&pool).await, [4]);
+        samples(&pool, ep, 12, 74.0, 10, 100).await;
+        check_resource_alerts(&pool, Utc::now(), None)
+            .await
+            .unwrap();
+        assert!(open_kinds(&pool).await.is_empty());
+    }
+
+    #[sqlx::test]
+    async fn an_override_of_zero_resolves_an_open_alert_silently(pool: PgPool) {
+        let (_, ep) = setup(&pool).await;
+        samples(&pool, ep, 12, 99.0, 10, 100).await;
+        check_resource_alerts(&pool, Utc::now(), None)
+            .await
+            .unwrap();
+        assert_eq!(open_kinds(&pool).await, [4]);
+        set_override(&pool, ep, "cpu_threshold_percent", 0).await;
+        check_resource_alerts(&pool, Utc::now(), None)
+            .await
+            .unwrap();
+        assert!(open_kinds(&pool).await.is_empty());
+        assert_eq!(count(&pool, "SELECT count(*) FROM notifications").await, 1);
     }
 }
