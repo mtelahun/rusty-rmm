@@ -482,6 +482,10 @@ message Endpoint {
   repeated string watched_services_add = 22;
   repeated string watched_services_exclude = 23;
   repeated string watched_services = 24;
+  // This Endpoint's own resource thresholds in percent; absent means the Environment's.
+  optional uint32 cpu_threshold_percent = 25;
+  optional uint32 memory_threshold_percent = 26;
+  optional uint32 disk_threshold_percent = 27;
 }
 
 message AddEndpointTagRequest {
@@ -563,6 +567,10 @@ message SetEndpointAlertSettingsRequest {
   bool alerts_enabled = 2;
   // 5..=43200 minutes; absent clears the override.
   optional uint32 offline_threshold_minutes = 3;
+  // 0 (off) or 50..=99 percent; absent clears the override.
+  optional uint32 cpu_threshold_percent = 4;
+  optional uint32 memory_threshold_percent = 5;
+  optional uint32 disk_threshold_percent = 6;
 }
 
 // Both lists are replaced; empty lists clear them. Names are validated like the Environment's.

@@ -866,14 +866,23 @@ impl OperatorService for OperatorApi {
         let id = parse_id(&req.endpoint_id, "endpoint_id")?;
         self.require_endpoint(&operator, id).await?;
         let minutes = req.offline_threshold_minutes.map(threshold).transpose()?;
+        let cpu = req.cpu_threshold_percent.map(percent).transpose()?;
+        let memory = req.memory_threshold_percent.map(percent).transpose()?;
+        let disk = req.disk_threshold_percent.map(percent).transpose()?;
         let mut tx = self.pool.begin().await.map_err(internal)?;
         let (environment_id, hostname): (Uuid, String) = sqlx::query_as(
-            "UPDATE endpoints SET alerts_enabled = $2, offline_threshold_minutes = $3 WHERE id = $1
+            "UPDATE endpoints SET alerts_enabled = $2, offline_threshold_minutes = $3,
+                    cpu_threshold_percent = $4, memory_threshold_percent = $5,
+                    disk_threshold_percent = $6
+             WHERE id = $1
              RETURNING environment_id, hostname",
         )
         .bind(id)
         .bind(req.alerts_enabled)
         .bind(minutes)
+        .bind(cpu)
+        .bind(memory)
+        .bind(disk)
         .fetch_optional(&mut *tx)
         .await
         .map_err(internal)?
@@ -889,6 +898,9 @@ impl OperatorService for OperatorApi {
                 detail: json!({
                     "alerts_enabled": req.alerts_enabled,
                     "offline_threshold_minutes": minutes,
+                    "cpu_threshold_percent": cpu,
+                    "memory_threshold_percent": memory,
+                    "disk_threshold_percent": disk,
                 }),
             },
         )
@@ -3063,6 +3075,7 @@ const ENDPOINT_SELECT: &str =
         (SELECT i.inventory FROM inventories i WHERE i.endpoint_id = e.id
          ORDER BY i.received_at DESC, i.id DESC LIMIT 1),
         e.alerts_enabled, e.offline_threshold_minutes,
+        ARRAY[e.cpu_threshold_percent, e.memory_threshold_percent, e.disk_threshold_percent],
         EXISTS (SELECT 1 FROM alerts a WHERE a.endpoint_id = e.id AND a.resolved_at IS NULL),
         e.boot_time, e.reboot_required, e.reboot_required_since, e.agent_version, e.agent_target
      FROM endpoints e";
@@ -3086,6 +3099,8 @@ type EndpointRow = (
     Option<Vec<u8>>,
     bool,
     Option<i32>,
+    // The CPU, memory and disk threshold overrides.
+    Vec<Option<i32>>,
     bool,
     Option<DateTime<Utc>>,
     Option<i16>,
@@ -3831,6 +3846,7 @@ impl OperatorApi {
             inventory,
             alerts_enabled,
             offline_threshold_minutes,
+            resource_thresholds,
             alert_open,
             boot_time,
             reboot_required,
@@ -3850,6 +3866,9 @@ impl OperatorApi {
             inventory: inventory.and_then(|b| Inventory::decode(b.as_slice()).ok()),
             alerts_enabled,
             offline_threshold_minutes: offline_threshold_minutes.map(|m| m as u32),
+            cpu_threshold_percent: resource_thresholds[0].map(|p| p as u32),
+            memory_threshold_percent: resource_thresholds[1].map(|p| p as u32),
+            disk_threshold_percent: resource_thresholds[2].map(|p| p as u32),
             alert_open,
             boot_time: boot_time.map(ts),
             compliance: None,
@@ -7309,6 +7328,7 @@ mod tests {
                     endpoint_id: ep.to_string(),
                     alerts_enabled: enabled,
                     offline_threshold_minutes: minutes,
+                    ..Default::default()
                 },
                 token,
             )
@@ -7349,6 +7369,81 @@ mod tests {
             (e.alerts_enabled, e.offline_threshold_minutes),
             (true, None)
         );
+
+        // Resource threshold overrides: 0 or 50..=99 each; absent clears.
+        let resource = |cpu, memory, disk| {
+            authed(
+                SetEndpointAlertSettingsRequest {
+                    endpoint_id: ep.to_string(),
+                    alerts_enabled: true,
+                    cpu_threshold_percent: cpu,
+                    memory_threshold_percent: memory,
+                    disk_threshold_percent: disk,
+                    ..Default::default()
+                },
+                &bob,
+            )
+        };
+        for bad in [1, 49, 100] {
+            for req in [
+                resource(Some(bad), None, None),
+                resource(None, Some(bad), None),
+                resource(None, None, Some(bad)),
+            ] {
+                assert_eq!(
+                    code(client.set_endpoint_alert_settings(req).await),
+                    tonic::Code::InvalidArgument
+                );
+            }
+        }
+        for ok in [0, 50, 99] {
+            let e = client
+                .set_endpoint_alert_settings(resource(Some(ok), Some(ok), Some(ok)))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(
+                (
+                    e.cpu_threshold_percent,
+                    e.memory_threshold_percent,
+                    e.disk_threshold_percent
+                ),
+                (Some(ok), Some(ok), Some(ok))
+            );
+        }
+        let e = client
+            .set_endpoint_alert_settings(resource(None, None, None))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            (
+                e.cpu_threshold_percent,
+                e.memory_threshold_percent,
+                e.disk_threshold_percent
+            ),
+            (None, None, None)
+        );
+        let stored: (Option<i32>, Option<i32>, Option<i32>) = sqlx::query_as(
+            "SELECT cpu_threshold_percent, memory_threshold_percent, disk_threshold_percent
+             FROM endpoints WHERE id = $1",
+        )
+        .bind(ep)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(stored, (None, None, None));
+        for bad in [49, 100] {
+            for col in ["cpu", "memory", "disk"] {
+                sqlx::query(&format!(
+                    "UPDATE endpoints SET {col}_threshold_percent = {bad} WHERE id = $1"
+                ))
+                .bind(ep)
+                .execute(&pool)
+                .await
+                .unwrap_err();
+            }
+        }
 
         // Watched services: members only, validated, replaced as a whole.
         let watch = |token: &str, add: &[&str], exclude: &[&str]| {
@@ -9503,6 +9598,9 @@ mod tests {
                     endpoint_id: id.to_string(),
                     alerts_enabled: false,
                     offline_threshold_minutes: Some(60),
+                    cpu_threshold_percent: Some(80),
+                    memory_threshold_percent: Some(0),
+                    ..Default::default()
                 },
                 token,
             )
@@ -9525,7 +9623,13 @@ mod tests {
         );
         assert_eq!(
             rows[0].4,
-            json!({ "alerts_enabled": false, "offline_threshold_minutes": 60 })
+            json!({
+                "alerts_enabled": false,
+                "offline_threshold_minutes": 60,
+                "cpu_threshold_percent": 80,
+                "memory_threshold_percent": 0,
+                "disk_threshold_percent": null,
+            })
         );
 
         // set_update_policy: a failure writes nothing; a success is listed for a member.
