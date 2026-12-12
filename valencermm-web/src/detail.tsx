@@ -3,7 +3,7 @@ import { useEffect, useState } from "preact/hooks";
 import { timestampDate, timestampFromDate, type Timestamp } from "@bufbuild/protobuf/wkt";
 import { Interpreter, RebootPolicy, RebootRequired, ServiceStatus, UpdateResultStatus, UpdateSelection, type ProcessInfo, type Sample, type SoftwareItem } from "./gen/valencermm/common/v1/common_pb";
 import { AgentUpdateStatus, BehindReason, CommandStatus, ComplianceState, ScheduledRunState, UpdateInstallRebootState, UpdateInstallStatus, type AgentRelease, type CommandRecord, type Endpoint, type Environment, type ScheduledWindow, type ListPendingUpdatesResponse, type UpdateInstallRecord } from "./gen/valencermm/operator/v1/operator_pb";
-import { all, api, COMPLIANCE_LABELS, message, needsLogin, SCHEDULED_RUN_LABELS, THRESHOLD_ERROR, thresholdMinutes, when } from "./api";
+import { all, api, COMPLIANCE_LABELS, message, needsLogin, PERCENT_ERROR, SCHEDULED_RUN_LABELS, THRESHOLD_ERROR, thresholdMinutes, thresholdPercent, when } from "./api";
 
 const RANGES: [number, string][] = [
   [3600, "1 hour"],
@@ -491,10 +491,18 @@ function UpdateInstalls({ id, macos, reloads, failed }: { id: string; macos: boo
   );
 }
 
+const RESOURCES = [
+  { key: "cpuThresholdPercent", envKey: "cpuThresholdPercent", label: "CPU" },
+  { key: "memoryThresholdPercent", envKey: "memoryThresholdPercent", label: "Memory" },
+  { key: "diskThresholdPercent", envKey: "diskThresholdPercent", label: "Disk" },
+] as const;
+
 function AlertSettings({ endpoint, saved, failed }: { endpoint: Endpoint; saved: () => void; failed: (e: unknown) => void }) {
   const [enabled, setEnabled] = useState(endpoint.alertsEnabled);
   const [threshold, setThreshold] = useState(endpoint.offlineThresholdMinutes?.toString() ?? "");
   const [invalid, setInvalid] = useState(false);
+  const [resources, setResources] = useState(RESOURCES.map(({ key }) => endpoint[key]?.toString() ?? ""));
+  const [percentInvalid, setPercentInvalid] = useState(false);
   const [environment, setEnvironment] = useState<Environment | undefined>(undefined);
 
   useEffect(() => {
@@ -513,8 +521,15 @@ function AlertSettings({ endpoint, saved, failed }: { endpoint: Endpoint; saved:
     const blank = threshold.trim() === "";
     const offlineThresholdMinutes = blank ? undefined : thresholdMinutes(threshold);
     setInvalid(!blank && offlineThresholdMinutes === undefined);
-    if (!blank && offlineThresholdMinutes === undefined) return;
-    api.setEndpointAlertSettings({ endpointId: endpoint.id, alertsEnabled: enabled, offlineThresholdMinutes }).then(saved).catch(failed);
+    const percents = resources.map((r) => (r.trim() === "" ? undefined : thresholdPercent(r)));
+    const badPercent = resources.some((r, i) => r.trim() !== "" && percents[i] === undefined);
+    setPercentInvalid(badPercent);
+    if ((!blank && offlineThresholdMinutes === undefined) || badPercent) return;
+    const [cpuThresholdPercent, memoryThresholdPercent, diskThresholdPercent] = percents;
+    api
+      .setEndpointAlertSettings({ endpointId: endpoint.id, alertsEnabled: enabled, offlineThresholdMinutes, cpuThresholdPercent, memoryThresholdPercent, diskThresholdPercent })
+      .then(saved)
+      .catch(failed);
   };
   const effective = endpoint.offlineThresholdMinutes ?? environment?.offlineThresholdMinutes;
   return (
@@ -542,11 +557,30 @@ function AlertSettings({ endpoint, saved, failed }: { endpoint: Endpoint; saved:
             }}
           />
         </label>
+        {RESOURCES.map(({ key, envKey, label }, i) => (
+          <label key={key}>
+            {label} threshold (%){" "}
+            <input
+              inputMode="numeric"
+              placeholder={environment ? (environment[envKey] === 0 ? "Environment: off" : `Environment: ${environment[envKey]}`) : "Environment default"}
+              value={resources[i]}
+              onInput={(e) => {
+                const v = e.currentTarget.value;
+                setResources(resources.map((r, j) => (j === i ? v : r)));
+              }}
+            />
+          </label>
+        ))}
         <button type="submit">Save</button>
       </form>
       {invalid && (
         <p class="error" role="alert">
           {THRESHOLD_ERROR}
+        </p>
+      )}
+      {percentInvalid && (
+        <p class="error" role="alert">
+          {PERCENT_ERROR}
         </p>
       )}
       {effective !== undefined && <p class="muted">Alerts after about {effective} minutes offline.</p>}
