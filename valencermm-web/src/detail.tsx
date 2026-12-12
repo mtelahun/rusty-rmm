@@ -492,9 +492,9 @@ function UpdateInstalls({ id, macos, reloads, failed }: { id: string; macos: boo
 }
 
 const RESOURCES = [
-  { key: "cpuThresholdPercent", envKey: "cpuThresholdPercent", label: "CPU" },
-  { key: "memoryThresholdPercent", envKey: "memoryThresholdPercent", label: "Memory" },
-  { key: "diskThresholdPercent", envKey: "diskThresholdPercent", label: "Disk" },
+  { key: "cpuThresholdPercent", label: "CPU" },
+  { key: "memoryThresholdPercent", label: "Memory" },
+  { key: "diskThresholdPercent", label: "Disk" },
 ] as const;
 
 function AlertSettings({ endpoint, saved, failed }: { endpoint: Endpoint; saved: () => void; failed: (e: unknown) => void }) {
@@ -557,20 +557,22 @@ function AlertSettings({ endpoint, saved, failed }: { endpoint: Endpoint; saved:
             }}
           />
         </label>
-        {RESOURCES.map(({ key, envKey, label }, i) => (
-          <label key={key}>
-            {label} threshold (%){" "}
-            <input
-              inputMode="numeric"
-              placeholder={environment ? (environment[envKey] === 0 ? "Environment: off" : `Environment: ${environment[envKey]}`) : "Environment default"}
-              value={resources[i]}
-              onInput={(e) => {
-                const v = e.currentTarget.value;
-                setResources(resources.map((r, j) => (j === i ? v : r)));
-              }}
-            />
-          </label>
-        ))}
+        <div class="group">
+          {RESOURCES.map(({ key, label }, i) => (
+            <label key={key}>
+              {label} threshold (%){" "}
+              <input
+                inputMode="numeric"
+                placeholder={environment ? (environment[key] === 0 ? "Environment: off" : `Environment: ${environment[key]}`) : "Environment default"}
+                value={resources[i]}
+                onInput={(e) => {
+                  const v = e.currentTarget.value;
+                  setResources(resources.map((r, j) => (j === i ? v : r)));
+                }}
+              />
+            </label>
+          ))}
+        </div>
         <button type="submit">Save</button>
       </form>
       {invalid && (
