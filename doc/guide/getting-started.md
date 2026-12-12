@@ -47,7 +47,7 @@ valencermm pairing-token create "Home" --expires 1d  # or 12h, 30m, ...
 It prints two one-liners. Run the one for the machine's OS on the Endpoint:
 
 - **Linux or macOS:** in a shell, as a user who can `sudo`.
-- **Windows:** in PowerShell as Administrator.
+- **Windows:** in PowerShell as Administrator. Needs Windows 10 or Windows Server 2016 or later, and PowerShell 5 or later. On older Windows, such as Server 2012 R2 (PowerShell 4), the installer fails with `'Write-Information' is not recognized`. Installing WMF 5.1 fixes the installer, but the Agent is not supported there.
 
 The one-liner installs the Agent, pairs it with the Server (checking the Server's identity against the CA fingerprint in the command), and installs it as a service. The Endpoint appears in **Endpoints** within a minute.
 

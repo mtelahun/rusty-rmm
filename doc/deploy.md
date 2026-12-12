@@ -165,7 +165,7 @@ valencermm pairing-token create Home
 
 After 5 wrong passwords for a username from one IP address, that username is locked for 15 minutes from that IP address only, so nobody elsewhere can lock an Operator out. After 20 wrong passwords from one IP address, every login from it is locked for 15 minutes. Restarting the Server clears the locks.
 
-The command prints one-liners for Linux/macOS and Windows. Run the right one on the Endpoint; it installs the Agent, pairs it and installs its service. On Windows, run it in PowerShell as Administrator (required): the service runs from `%ProgramFiles%\ValenceRMM\valencermm-agent.exe`, which only Administrators and SYSTEM can write (`.cargo\bin` holds only the installer's first run), and Pairing restricts the state directory (`C:\ProgramData\ValenceRMM`) to SYSTEM and Administrators, and fails otherwise. The web UI shows the Endpoint in its Environment within a minute. The token is shown only once.
+The command prints one-liners for Linux/macOS and Windows. Run the right one on the Endpoint; it installs the Agent, pairs it and installs its service. The Windows Agent needs Windows 10 or Windows Server 2016 or later (the minimum of Rust's Windows target), and its installer needs PowerShell 5 or later. On Windows, run it in PowerShell as Administrator (required): the service runs from `%ProgramFiles%\ValenceRMM\valencermm-agent.exe`, which only Administrators and SYSTEM can write (`.cargo\bin` holds only the installer's first run), and Pairing restricts the state directory (`C:\ProgramData\ValenceRMM`) to SYSTEM and Administrators, and fails otherwise. The web UI shows the Endpoint in its Environment within a minute. The token is shown only once.
 
 ## 11. Upgrading
 
